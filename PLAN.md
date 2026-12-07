@@ -1,0 +1,151 @@
+# RFC 7932 Brotli GPU Codec (Vulkan 1.3+) — Implementation Plan
+
+## 0. Stack Decision (fixed)
+- **Host:** C++20, CMake ≥ 3.24, `volk` (loader, `VK_NO_PROTOTYPES`), VMA (`VulkanMemoryAllocator`).
+- **Shaders:** GLSL 4.60 compiled with `glslc --target-env=vulkan1.3` to SPIR-V at build time.
+- **Buffer binding model:** no descriptor sets. Every pipeline takes buffers as 64-bit
+  `bufferDeviceAddress` pointers in push constants (`GL_EXT_buffer_reference`).
+- **Oracle:** Google `libbrotli` built from source via CMake `FetchContent` (static), which also exposes the
+  internal `BrotliGetTransforms()` / `BrotliTransformDictionaryWord()` used by the Milestone 0 gate.
+- **Pinned deps:** brotli `v1.2.1`, VMA `v3.3.0`, volk `vulkan-sdk-1.4.341.0` (matches system Vulkan headers 1.4.341).
+- **Tests:** plain executables registered with CTest (no external test framework). Exit code 77 = skipped.
+- **Corpus:** Silesia unpacked into `tests/vectors/silesia/` (gitignored, fetched by `scripts/fetch_silesia.sh`).
+
+## 1. Scope & Hard Constraints
+- **Format:** Strictly compliant RFC 7932 Brotli (`.br`). Every compressed output must decode byte-identically under Google `libbrotli`; every arbitrary `libbrotli` output (levels 0–11, max window 24, metadata blocks, uncompressed blocks, RLE overlaps) must decode byte-identically on GPU.
+- **Target Quality Levels:** Compression levels 9, 10, and 11, plus full RFC 7932 decompression.
+- **GPU-First Mandate:** Both compression and decompression execute end-to-end on Vulkan Compute (no CPU hot-path fallback).
+- **Vulkan Baseline:** Vulkan 1.3, `VK_KHR_shader_non_semantic_info` (debug), `shaderInt64`, `shaderInt16`, `shaderInt8`, `subgroupArithmetic`, `subgroupBallot`, `subgroupShuffle`, `bufferDeviceAddress`, timeline semaphores, VMA.
+- **Oracle & CI Gate:** Link Google `libbrotli` (reference encoder + decoder) in the test harness. No milestone is complete until all differential tests and fuzz vectors pass 0 diffs.
+
+## 2. Repository Structure
+```
+/src
+  /host         # Vulkan context, queue/ring-buffer manager, pipeline cache, CLI/API
+  /common       # Shared C++ & shader header structs (std430), RFC 7932 tables
+  /shaders
+    /common     # bitreader.glsl, huffman.glsl, static_dict.glsl, prefix_sum.glsl
+    /compress   # match_find.comp, dict_match.comp, zopfli_dp.comp,
+                # block_split.comp, huffman_build.comp, bitpack.comp
+    /decompress # parse_subgroup.comp, parse_speculative.comp,
+                # token_scan.comp, lz77_materialize.comp
+/tests
+  /vectors      # Official Brotli edge-case suite + Silesia + web bundles
+  /fuzz         # Differential fuzzer (libbrotli <-> Vulkan codec)
+```
+
+## 3. Shared Device State & Data Contracts (std430)
+Upload once at device init into read-only `DEVICE_LOCAL` buffers:
+- `StaticDictBuf`: Raw 122,784-byte RFC 7932 dictionary + length offset LUT.
+- `TransformLUT`: 121 entries `{ uint8 prefix_off, prefix_len, op, suffix_off, suffix_len }`.
+- `PrefixCodeLUT`: RFC 7932 insert/copy length base & extra-bit tables, context lookup tables (LUT0/LUT1/LUT2).
+
+Core intermediate buffer structs:
+```c
+// Compressor Stage 2/3 -> Stage 4 (packed 64-bit, K=8 candidates/byte max)
+struct MatchCandidate {
+    uint32_t length_and_flags; // bits 0..15: len, bit 16: is_dict, bits 17..23: transform_id
+    uint32_t distance_or_word; // backward dist OR static dict word_id
+};
+
+// Shared Command Token (Compressor Stage 4->6, Decompressor Pass 1->2)
+struct BrotliToken {
+    uint32_t out_offset;       // populated by parallel exclusive prefix sum
+    uint32_t lit_offset;       // offset into flat LiteralBuf
+    uint16_t lit_len;
+    uint16_t copy_len;
+    uint32_t dist_or_dict;     // backward dist, or (1<<31) | (transform<<24) | word_id
+};
+
+// Two-Level Canonical Huffman Entry (8-bit root = 256 entries, 1 KB per tree)
+struct HuffEntry {
+    uint32_t packed; // bits 0..15: symbol or subtable_off, bits 16..19: bits, bit 20: is_subtable
+};
+```
+
+## 4. Architecture: Full-GPU RFC 7932 Decompression
+Split decompression into a 3-tier dispatch sharing a unified Parallel LZ77 Materializer.
+
+### Pass 1: Bitstream -> Flat Token Stream (`BrotliToken[]` + `LiteralBuf`)
+- **Tier 1 (Batch & Indexed Self-Contained Streams):** 1 Vulkan subgroup (32/64 lanes) per independent stream or meta-block.
+  - Sort batch inputs by compressed size before dispatch to minimize tail latency.
+  - Cooperative 32-bit aligned loads into a 256-byte per-subgroup shared-memory ring buffer.
+  - Lane 0 maintains a 64-bit bit-accumulator, decodes meta-block headers, context maps, block switches, and emits `BrotliToken`s into shared memory; all lanes cooperatively build 2-level Huffman root/subtables and copy literal runs.
+  - Optional RFC 7932 §11.2/§11.3 acceleration: if a leading RFC 7932 Metadata Block (`MNIBBLES = 0`) contains our magic index `(comp_off, uncomp_off)` for byte-aligned, self-contained meta-blocks, dispatch all meta-blocks of a single large file concurrently via Tier 1.
+- **Tier 2 (Single Arbitrary Stream — Decoupled GPU Pipeline):**
+  - If no metadata index is present, run Pass 1 on 1 subgroup (emitting only tokens + literals—avoiding slow scattered LZ77 reads during bit-parsing), then immediately launch Pass 2 across all GPU Compute Units.
+- **Tier 3 (Experimental Speculative Intra-Block Bitstream Sync):**
+  - For large single-block-type or simple-context meta-blocks (detectable from the meta-block header), split compressed bytes into 8 KB chunks.
+  - Dispatch speculative subgroups starting at each chunk boundary across candidate bit offsets (`0..7`) + dominant context state, verifying state convergence against the preceding chunk's exact end bit-offset and distance ring buffer.
+  - Accept converged chunks directly into the token stream; re-parse only failed seams serially via Tier 2.
+
+### Pass 2: Massively Parallel LZ77 + Dictionary Materialization (All Tiers)
+Once `BrotliToken[]` exists, output expansion is parallel even for a single arbitrary stream:
+1. **Offset Scan:** Run GPU decoupled look-back exclusive prefix sum over `(token.lit_len + token.copy_len)` to compute exact `out_offset` for every token.
+2. **Zero-Dependency Writes (1 workgroup per token batch):**
+   - Scatter all literal runs (`LiteralBuf -> OutBuf`) in parallel.
+   - Expand all static-dictionary + transform tokens (`StaticDictBuf -> OutBuf`) in parallel.
+3. **Parallel LZ77 Dependency Resolution:** classify each backward copy:
+   - *Independent:* source range `[out_offset - dist, out_offset - dist + copy_len)` already contains finalized literals/dict bytes -> resolve in Pass 2a.
+   - *Overlapping RLE (`dist < copy_len`):* tile the repeating `dist`-byte period across lanes via `subgroupBroadcast` once the seed `dist` bytes are ready.
+   - *Chained (`source` overlaps an earlier copy):* resolve via parallel pointer jumping (redirect each unresolved source byte index `p` to `src_map[p]` in O(log D) passes) or wavefront tile propagation over 4 KB output tiles until all unresolved flags clear.
+
+## 5. Architecture: Full-GPU Compression (Quality 9, 10, 11)
+Partition input into meta-blocks (256 KB–1 MB, preserving cross-block references up to 16 MiB unless `--self-contained` is enabled for §11.3 indexing).
+
+1. **Stage 1 — GPU Match Finding (`match_find.comp`):**
+   - Implement GPU Radix-Sorted 4-byte/8-byte Bucket Index first (fast, low VRAM), then upgrade q10–11 to GPU Prefix-Doubling Suffix Array + LCP.
+   - 1 thread/byte scans up to `R` neighbors (`R=16` q9, `R=64` q11) using 64-bit XOR + `findLSB`.
+   - Store top-`K` Pareto-optimal `(len, dist)` pairs (`K=4` q9, `K=8` q10–11) into `MatchCandidate[]`.
+2. **Stage 2 — Exhaustive Static Dictionary & Transforms (`dict_match.comp`):**
+   - Pre-upload a GPU open-addressed hash table of case-folded base words (lengths 4–24) + transform compatibility bitmasks.
+   - 1 thread/byte probes lengths 4..24, validates prefix/suffix/case transforms, and inserts the best dictionary candidate into `MatchCandidate[]`.
+3. **Stage 3 — Parse Selection (`zopfli_dp.comp`):**
+   - q9: Parallel per-byte match scoring + lazy lookahead pass (`take i` unless `score(i+1) > score(i) + delta`).
+   - q10–11 (Zopfli Optimal DP):
+     - Batch mode: 1 subgroup per file/meta-block runs exact shortest-path DP with full 4-entry distance ring-buffer state tracking (1 pass q10, 2 passes q11 using Pass-1 symbol histograms for Shannon bit-cost `-log2(p)`).
+     - Single-file mode: Partition meta-block into 4 KB tiles with 256-byte warmup prefix; run 2-pass DP per tile in shared memory (`local_size_x = 256`), then stitch seams crossing 4 KB boundaries.
+   - Output flat `BrotliToken[]` + `LiteralBuf`.
+4. **Stage 4 — Block Splitting & Context Clustering (`block_split.comp`):**
+   - Divide tokens/literals into 512-symbol micro-blocks; compute 256-bin histograms in workgroup shared memory.
+   - Parallel reduction evaluates merge cost Δ = H(A ∪ B) − H(A) − H(B) − C_switch for adjacent blocks; iteratively merge negative-delta pairs down to ≤ 256 block types and cluster context modes (LSB6/MSB6/UTF8/Signed).
+5. **Stage 5 — GPU Canonical Huffman & Parallel Bit-Packing (`huffman_build.comp`, `bitpack.comp`):**
+   - Compute length-limited canonical Huffman codes (max 15 bits) per block tree in parallel (1 workgroup per tree using package-merge / Kraft-bounded bit-length assignment).
+   - Map every symbol/token to `(code_bits, bit_len)` in parallel.
+   - Run GPU exclusive prefix sum on `bit_len` to obtain exact global bit offsets for every symbol.
+   - Scatter packed bitfields into `uint32_t OutBitStream[]` via `atomicOr` (each symbol touches at most two adjacent 32-bit words).
+
+## 6. Agent Execution Milestones & Verification Gates
+Execute strictly in order. Do not advance until the current milestone's Gate passes.
+
+### Milestone 0: Vulkan Harness, VMA & Differential Oracle
+- **Tasks:** Bootstrap CMake project, Vulkan 1.3 headless compute runner, shader build pipeline (`glslc` -> SPIR-V), VMA allocator, 3-slot staging ring buffer, and `libbrotli` C++ test wrapper. Upload `StaticDictBuf` and `TransformLUT`.
+- **Gate:** Automated test runner compresses/decompresses Silesia corpus via `libbrotli` and verifies GPU dictionary transform lookup matches `BrotliTransformDictionaryWord` across all 121 transforms x sample words.
+
+### Milestone 1: RFC 7932 Tier-1 Batch Decompressor (`parse_subgroup.comp`)
+- **Tasks:** Implement complete RFC 7932 bitstream parser in a single subgroup shader: `WBITS`, all meta-block types, complex/simple prefix code decoding (including consecutive vs. alternating repeat codes `16`/`17`), 2-level Huffman tables, context maps, block switches, distance ring buffer, and inline LZ77/dict writeout.
+- **Gate:** 100% pass on official `libbrotli` test vector suite + 1,000 random files compressed at `brotli -0` through `-11` dispatched in a single GPU batch. Zero Vulkan validation layer errors.
+
+### Milestone 2: Decoupled Pass-2 Parallel LZ77 Materializer (`token_scan.comp`, `lz77_materialize.comp`)
+- **Tasks:** Refactor `parse_subgroup.comp` to emit `BrotliToken[]` + `LiteralBuf`. Implement GPU exclusive prefix sum for `out_offset`, parallel literal/dictionary scatter, overlapping RLE broadcast expansion, and parallel pointer-jumping LZ77 resolution.
+- **Gate:** Byte-identical output vs. Milestone 1 across all test vectors, including adversarial deep-chained copies (chain depth > 1,000) and `dist = 1..15` overlapping RLE copies. Benchmark single-stream Pass 2 bandwidth (> 100 GB/s effective target on discrete GPU).
+
+### Milestone 3: GPU Match Finder + Quality 9 Compressor (End-to-End GPU Bit-Pack)
+- **Tasks:** Implement `match_find.comp` (radix-sorted 4-byte bucket matcher), q9 lazy parser, basic single-block-type `huffman_build.comp`, and parallel prefix-sum `bitpack.comp`. Add optional `--self-contained` RFC 7932 §11.2/§11.3 metadata-index emitter.
+- **Gate:** Compress Silesia & web corpus on GPU -> decode with BOTH `libbrotli` AND Milestone 2 Vulkan decompressor. Verify byte-identical round-trip and confirm `--self-contained` files decode across parallel subgroups in Tier 1.
+
+### Milestone 4: GPU Static Dictionary Matcher + Quality 10–11 Zopfli DP
+- **Tasks:** Implement `dict_match.comp` and `zopfli_dp.comp` (both exact per-block batch mode and 4 KB overlapping-tile single-file mode). Upgrade `match_find.comp` to Suffix Array + LCP for q10–11.
+- **Gate:** Compression ratio on Enwik8 / JS-HTML-CSS corpus lands within ≤ 0.5% of `brotli -10` and `brotli -11`, with 100% `libbrotli` decode compliance.
+
+### Milestone 5: GPU Block Splitting & Context Clustering (`block_split.comp`)
+- **Tasks:** Implement shared-memory micro-block histograms, parallel adjacent entropy merge-cost reduction, and context-mode clustering. Wire multi-tree block-switch headers into `bitpack.comp`.
+- **Gate:** Compression ratio matches or beats `brotli -11` within ≤ 0.25% across Silesia; profile confirms zero CPU stalls between meta-blocks.
+
+### Milestone 6: Speculative Intra-Block GPU Decompressor (`parse_speculative.comp`)
+- **Tasks:** Implement Tier-3 speculative 8 KB chunked bitstream decoder for arbitrary unindexed single `.br` files (testing bit offsets `0..7` + convergence verification + seam fallback into Tier-2).
+- **Gate:** Differential fuzzing on 10,000 arbitrary `brotli -0..-11` files proves 0 mismatches; telemetry logs speculative convergence hit rate and speedup over Tier-2 single-subgroup parse.
+
+### Milestone 7: Cross-Vendor Hardening & Adversarial Fuzzing
+- **Tasks:** Tune `subgroupSize` paths (32 NVIDIA vs. 64 AMD), clamp all GPU buffer writes against malformed bitstreams (out-of-bounds distance, truncated streams, over-subscribed Huffman trees), and run 24h differential fuzzing (`libbrotli` <-> Vulkan).
+- **Gate:** Zero GPU device lost (`VK_ERROR_DEVICE_LOST`) or OOB validation errors on mutated/corrupted inputs; final throughput (MB/s) and ratio (%) benchmark report against CPU `brotli -9/-10/-11`.

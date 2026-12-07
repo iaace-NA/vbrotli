@@ -1,0 +1,58 @@
+// GPU verification kernel for the RFC 7932 static dictionary transforms.
+// One thread per query: unpacks (word_len, transform_id, word_idx), runs
+// vbr_transform_word() and writes the produced length + bytes per query.
+//
+// Push constants (single range, 64 bytes incl. std430 rounding):
+//   offset  0: dict_addr        uint64  dictionary bytes
+//   offset  8: lut_addr         uint64  DictLUT
+//   offset 16: transforms_addr  uint64  TransformEntry[121]
+//   offset 24: affixes_addr     uint64  concatenated affix strings
+//   offset 32: queries_addr     uint64  uint32 queries, packed as
+//                                       word_len | transform_id << 5 | word_idx << 12
+//   offset 40: out_bytes_addr   uint64  output bytes, stride VBR_TRANSFORM_OUT_STRIDE
+//   offset 48: out_lens_addr    uint64  uint32 produced lengths
+//   offset 56: count            uint32  number of queries
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "static_dict.glsl"
+
+layout(buffer_reference) buffer VbrU32Buf {
+  uint32_t words[];
+};
+
+layout(push_constant) uniform VbrPush {
+  uint64_t dict_addr;
+  uint64_t lut_addr;
+  uint64_t transforms_addr;
+  uint64_t affixes_addr;
+  uint64_t queries_addr;
+  uint64_t out_bytes_addr;
+  uint64_t out_lens_addr;
+  uint count;
+} push;
+
+layout(local_size_x = 64) in;
+
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (gid >= push.count) return;
+
+  VbrU32Buf queries = VbrU32Buf(push.queries_addr);
+  uint packed = queries.words[gid];
+  uint word_len = packed & 31u;
+  uint transform_id = (packed >> 5) & 127u;
+  uint word_idx = packed >> 12;
+
+  VbrBytesBuf out_bytes = VbrBytesBuf(push.out_bytes_addr);
+  VbrU32Buf out_lens = VbrU32Buf(push.out_lens_addr);
+
+  int len = vbr_transform_word(push.dict_addr, push.lut_addr, push.transforms_addr,
+                               push.affixes_addr, out_bytes,
+                               gid * uint(VBR_TRANSFORM_OUT_STRIDE),
+                               word_len, word_idx, transform_id);
+  out_lens.words[gid] = uint32_t(len);
+}
