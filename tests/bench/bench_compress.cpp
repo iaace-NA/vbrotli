@@ -77,6 +77,12 @@
 //            loaded once), the set's keys applied after --copt / tuning flags. Per set: "## option set"
 //            heading, its own tables, CSV <csv stem>_<NAME><ext>, a "[set NAME]" marker on stderr and a
 //            "[set NAME] PASSED|FAILED: f failure(s), v validation error(s)" line. Not with --golden-*
+//          --shard K/N: keep shard K (0-based) of N size-balanced shards of all selected streams (every
+//            corpus together, largest first into the lightest shard; ties by corpus order and name), so
+//            one gate can run as N processes on different hosts with unchanged per-stream results and
+//            golden lines (golden-check compares only the streams that ran). Apply the same corpus
+//            flags, --only and --match-sample* to every shard; json-batch needs all match streams
+//            (use --no-batch)
 //          --match-filter: the match corpora keep only the streams inside --batch-range (so match-v4 +
 //            match-v5 = json-batch; use with --no-batch to skip the json-batch re-run)
 //          GPU tuning (vbr::Compressor::Options overrides for every GPU run; default = the
@@ -114,6 +120,7 @@
 #include <memory>
 #include <random>
 #include <span>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -732,6 +739,7 @@ struct Opts {
   bool match_filter = false;
   std::string dump_parse;  // --dump-parse DIR (requires --batch 1)
   std::string copt_sets;   // --copt-sets FILE (one process, several option sets)
+  uint32_t shard_k = 0, shard_n = 1;  // --shard K/N (size-balanced 1/N of the selected streams)
   // Compressor::Options overrides (Phase B tuning sweeps). Starts as Compressor::Options{}, so
   // without tuning flags every GPU run uses the compressor's own defaults; quality / lgwin /
   // profile / wave_size are always set by the bench itself.
@@ -2412,6 +2420,14 @@ int run(int argc, char** argv) {
       else if (a == "--match-filter") o.match_filter = true;
       else if (a == "--dump-parse" && has) o.dump_parse = argv[++i];
       else if (a == "--copt-sets" && has) o.copt_sets = argv[++i];
+      else if (a == "--shard" && has) {
+        const std::string v = argv[++i];
+        const size_t sl = v.find('/');
+        if (sl == std::string::npos) throw std::invalid_argument("--shard needs K/N");
+        o.shard_k = uint32_t(std::stoul(v.substr(0, sl)));
+        o.shard_n = uint32_t(std::stoul(v.substr(sl + 1)));
+        if (o.shard_n == 0 || o.shard_k >= o.shard_n) throw std::invalid_argument("--shard K/N needs 0 <= K < N");
+      }
       // Compressor::Options tuning overrides (defaults: the compressor's own).
       else if (a == "--match-r" && has) {
         o.tune.match_r = uint32_t(std::stoul(argv[++i]));
@@ -2512,6 +2528,45 @@ int run(int argc, char** argv) {
         !(only_batch && c.packed)) {
       std::erase_if(c.files, [&](const Entry& f) { return f.name.find(o.only) == std::string::npos; });
     }
+  }
+  if (o.shard_n > 1) {
+    struct Item {
+      uint64_t bytes;
+      size_t corpus;
+      std::string name;
+    };
+    std::vector<Item> items;
+    for (size_t ci = 0; ci < corpora.size(); ++ci) {
+      for (const Entry& f : corpora[ci].files) {
+        uint64_t b = corpora[ci].packed ? f.est : uint64_t(f.data.size());
+        if (o.max_bytes > 0) b = std::min<uint64_t>(b, o.max_bytes);
+        items.push_back({b, ci, f.name});
+      }
+    }
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+      if (a.bytes != b.bytes) return a.bytes > b.bytes;
+      if (a.corpus != b.corpus) return a.corpus < b.corpus;
+      return a.name < b.name;
+    });
+    std::vector<uint64_t> load(o.shard_n, 0);
+    std::set<std::pair<size_t, std::string>> keep;
+    size_t kept_bytes = 0;
+    for (const Item& it : items) {
+      const uint32_t s = uint32_t(std::min_element(load.begin(), load.end()) - load.begin());
+      load[s] += it.bytes + 1;
+      if (s == o.shard_k) {
+        keep.insert({it.corpus, it.name});
+        kept_bytes += it.bytes;
+      }
+    }
+    for (size_t ci = 0; ci < corpora.size(); ++ci) {
+      std::erase_if(corpora[ci].files, [&](const Entry& f) { return !keep.count({ci, f.name}); });
+    }
+    notes.push_back("shard " + std::to_string(o.shard_k) + "/" + std::to_string(o.shard_n) + ": " +
+                    std::to_string(keep.size()) + " of " + std::to_string(items.size()) + " streams, " +
+                    std::to_string(kept_bytes) + " bytes");
+  }
+  for (Corpus& c : corpora) {
     if (c.packed) continue;  // loaded, truncated and hashed per chunk
     for (Entry& f : c.files) {
       if (o.max_bytes > 0 && f.data.size() > o.max_bytes) f.data.resize(o.max_bytes);
