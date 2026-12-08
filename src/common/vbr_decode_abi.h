@@ -38,22 +38,49 @@ namespace vbr {
 #define VBR_DEC_SCRATCH_BYTES (3u * 1024u * 1024u)
 
 // ---- Jobs ----------------------------------------------------------------------------------------
-// One independent .br stream.
+// One independent .br stream (flags == 0, out_start == 0: every pre-Tier-1 host zeroes both words),
+// or one indexed self-contained block of a stream (flags & VBR_DEC_JOB_BLOCK, see below).
 // in_addr: 4-byte aligned; the buffer is readable (zero padding) up to round_up(in_size, 4) + 8 bytes,
 //          but bytes at index >= in_size are NOT part of the stream (needing them = TRUNCATED).
 // out_addr: byte buffer; the decoder never writes at or beyond out_capacity.
+//
+// Indexed block jobs (Tier 1 over a self-contained stream, src/common/vbr_index_abi.h; parse_subgroup
+// only, the Tier-2 token decoder does not implement them):
+//   in_addr / in_size: exactly the block's bytes [comp_offset, comp_offset + comp_size) of the stream
+//            (the host copies them to a 4-byte-aligned address); no stream header (WBITS) inside.
+//   out_addr: the start of the WHOLE stream's output (shared by all blocks of the stream); the job
+//            decodes with its output position starting at out_start = the block's uncomp_offset and
+//            writes out[out_start, out_capacity) only, where out_capacity = uncomp_offset +
+//            uncomp_len. Back-references must stay inside the block (distance <= position - out_start,
+//            else ERR_FORMAT / VBR_DEC_DETAIL_BLOCK_REF), dictionary references use the absolute
+//            position (max_distance = min(position, window - 16)), exactly as in the whole stream.
+//   flags:   VBR_DEC_JOB_BLOCK | WBITS (bits 0..4, 10..24) | literal-context bytes: bits 8..15 =
+//            stream byte out_start - 1, bits 16..23 = byte out_start - 2 (0 where before the stream
+//            start), used as p1 / p2 for the block's first literals instead of reading out[].
+//   The job decodes meta-blocks (ISLAST = 0, or ISLAST = 1 for a block that ends the stream) until
+//   the reader stands exactly at in_size on a byte boundary at a meta-block start (or after an
+//   ISLAST meta-block, then trailing bytes = ERR_TRAILING_DATA), and must have produced exactly
+//   out_capacity - out_start bytes (else ERR_FORMAT / VBR_DEC_DETAIL_BLOCK_SIZE).
+//   Result: out_size = bytes produced by this job (position - out_start), in_consumed relative to
+//   in_addr.
+#define VBR_DEC_JOB_BLOCK 0x80000000u
+#define VBR_DEC_JOB_WBITS_MASK 0x1Fu
+#define VBR_DEC_JOB_PREV_SHIFT 8u
+#define VBR_DEC_DETAIL_BLOCK_SIZE 0x7431u  // block job produced != out_capacity - out_start bytes
+#define VBR_DEC_DETAIL_BLOCK_REF 0x7433u   // back-reference before out_start
+#define VBR_DEC_DETAIL_BLOCK_JOB 0x7434u   // invalid block job (WBITS, out_start > out_capacity)
 struct DecodeJob {
   uint64_t in_addr;
   uint64_t out_addr;
   uint32_t in_size;
   uint32_t out_capacity;
-  uint32_t pad0;
-  uint32_t pad1;
+  uint32_t out_start;  // 0 for whole streams; block jobs: first output position (uncomp_offset)
+  uint32_t flags;      // 0 for whole streams; block jobs: VBR_DEC_JOB_BLOCK | WBITS | prev bytes
 };  // 32 bytes
 
 struct DecodeResult {
   uint32_t status;       // VBR_DEC_*
-  uint32_t out_size;     // bytes produced (valid prefix of out on error)
+  uint32_t out_size;     // bytes produced (valid prefix of out on error); block jobs: from out_start
   uint32_t in_consumed;  // bytes consumed when the stream ended (or position of the error)
   uint32_t detail;       // decoder-defined error detail (e.g. which check failed); 0 on success
 };  // 16 bytes

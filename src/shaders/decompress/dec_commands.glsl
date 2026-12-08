@@ -45,8 +45,8 @@ void decode_block_switch(uint t) {
 // their p2 half of context_lut is all zero.
 void decode_literals() {
 #ifndef VBR_DEC_TOKENS
-  uint p1 = s.total >= 1u ? out_at(s.total - 1u) : 0u;
-  uint p2 = s.total >= 2u ? out_at(s.total - 2u) : 0u;
+  uint p1 = s.total >= 1u ? ctx_byte(s.total - 1u) : 0u;
+  uint p2 = s.total >= 2u ? ctx_byte(s.total - 2u) : 0u;
 #endif
   while (g_lit_rem != 0u) {
     if (g_budget == 0u) {
@@ -362,6 +362,12 @@ void process_commands() {
     if (s.distance > max_distance) {
       copy_dictionary_word(max_distance);
     } else {
+      // Block jobs (Tier 1): the bytes before g_out_start belong to another job. Never true for
+      // whole streams (g_out_start == 0, distance <= max_distance <= total).
+      if (s.distance > s.total - g_out_start) {
+        fail_format(VBR_DEC_DETAIL_BLOCK_REF);
+        return;
+      }
       copy_back_reference();
 #ifndef VBR_DEC_TOKENS
       if (g_pend_len != 0u) return;  // yield: the subgroup performs the copy

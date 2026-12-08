@@ -54,7 +54,7 @@ void dec_init(uint in_size, uint out_capacity) {
   s.br_next = 0u;
   s.in_size = in_size;
   s.out_capacity = out_capacity;
-  s.total = 0u;
+  s.total = g_out_start;  // 0 for whole streams
   s.status = VBR_DEC_OK;
   s.detail = VBR_REFDEC_DETAIL_NONE;
   s.window_bits = 0u;
@@ -130,6 +130,17 @@ void dec_init(uint in_size, uint out_capacity) {
   g_st_chases = 0u;
   g_st_hops = 0u;
   g_st_max_hops = 0u;
+  if ((g_job_flags & VBR_DEC_JOB_BLOCK) != 0u) {
+    // Indexed block job: no stream header; WBITS comes from the job, decoding starts at the
+    // block's first meta-block header (dec_run skips DEC_PH_START).
+    uint wbits = g_job_flags & VBR_DEC_JOB_WBITS_MASK;
+    s.window_bits = wbits;
+    s.max_backward_distance = wbits >= 10u ? (1u << wbits) - 16u : 0u;
+    g_phase = DEC_PH_HEADER;
+    if (wbits < 10u || wbits > 24u || g_out_start > out_capacity) {
+      fail_format(VBR_DEC_DETAIL_BLOCK_JOB);
+    }
+  }
 }
 
 void dec_save(uint64_t slice_addr) {
@@ -217,6 +228,11 @@ bool dec_run() {
       continue;
     }
     // DEC_PH_HEADER (resumable point: nothing of this meta-block is read yet)
+    // Block job: the block ends where its byte range ends, at a meta-block boundary.
+    if ((g_job_flags & VBR_DEC_JOB_BLOCK) != 0u && (s.br_bits & 7u) == 0u &&
+        br_consumed() == s.in_size) {
+      break;
+    }
     if (g_budget == 0u) {
       g_suspend = 1u;
       return false;

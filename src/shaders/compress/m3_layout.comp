@@ -35,6 +35,10 @@ layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer M3
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer M3Out {
   uint v[];
 };
+// Input bytes as words (index version 2 prev[] words read the two bytes before each block).
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer M3In {
+  uint v[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer M3Result {
   uint v[];
 };
@@ -76,6 +80,8 @@ void put_at(uint byte_pos, uint v) {
   g_pos = save;
 }
 
+uint in_byte(uint i) { return (M3In(pc.in_bytes).v[i >> 2] >> ((i & 3u) << 3)) & 0xFFu; }
+
 void align8() { g_pos = (g_pos + 7u) & ~uint64_t(7u); }
 
 uint nibbles(uint m) { return m < (1u << 16) ? 4u : (m < (1u << 20) ? 5u : 6u); }
@@ -101,7 +107,7 @@ void main() {
 
   // 2. index metadata block header
   uint idx_byte = 0u;
-  const uint idx_len = 16u + 16u * pc.nblocks;
+  const uint idx_len = 16u + 20u * pc.nblocks;  // index version 2: header, entries, prev[]
   if (sc) {
     const uint m = idx_len - 1u;
     const uint nb = m < (1u << 8) ? 1u : (m < (1u << 16) ? 2u : 3u);
@@ -132,6 +138,10 @@ void main() {
       put_at(e, start);
       put_at(e + 8u, bi.x);
       put_at(e + 12u, bi.y);
+      // version 2 prev[b]: the two bytes before the block (literal context, vbr_index_abi.h)
+      const uint pv = (bi.x >= 1u ? in_byte(bi.x - 1u) : 0u) |
+                      (bi.x >= 2u ? in_byte(bi.x - 2u) << 8u : 0u);
+      put_at(idx_byte + 16u + 16u * pc.nblocks + 4u * b, pv);
       if (b > 0u) put_at(e - 12u, start - prev_start);
       prev_start = start;
     }
@@ -174,7 +184,7 @@ void main() {
   // 5. index header (the entries were written in step 3)
   if (sc) {
     put_at(idx_byte, 0x49524256u);  // "VBRI"
-    put_at(idx_byte + 4u, 1u);      // version
+    put_at(idx_byte + 4u, 2u);      // version (VBR_INDEX_VERSION)
     put_at(idx_byte + 8u, pc.nblocks);
     put_at(idx_byte + 12u, pc.lgwin);
   }

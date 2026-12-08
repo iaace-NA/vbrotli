@@ -54,6 +54,15 @@ DecBytes g_aff;
 
 DecState s;
 
+// Job frame (vbr_decode_abi.h DecodeJob.out_start / flags). Whole streams: 0 / 0, and the decoder
+// is exactly the refdec. Indexed block jobs (Tier 1): the output position starts at g_out_start,
+// back-references may not reach below it, and the literal context bytes before it come from
+// g_prev (bits 0..7 = byte g_out_start - 1, bits 8..15 = byte g_out_start - 2). Set by the
+// includer for every job (also on resume; they are not part of the saved state).
+uint g_out_start = 0u;
+uint g_prev = 0u;
+uint g_job_flags = 0u;
+
 // Deferred copy handed from the leader lane to the whole subgroup (parse_subgroup.comp). The
 // refdec performs these copies inline; here the leader records them, updates the state exactly as
 // the refdec does, and yields; all lanes then copy, then the leader resumes.
@@ -144,6 +153,12 @@ void scr_set(uint i, uint v) {
   if (i < VBR_SCR_TOTAL_WORDS) g_scr.w[i] = v;
 }
 uint out_at(uint i) { return uint(g_out.b[i]); }
+// Output byte i (i >= g_out_start - 2) as literal context: bytes before the job's first output
+// position come from the job (g_prev), never from out[] (another job may be writing them).
+uint ctx_byte(uint i) {
+  if (i >= g_out_start) return out_at(i);
+  return i + 1u == g_out_start ? (g_prev & 0xFFu) : ((g_prev >> 8) & 0xFFu);
+}
 void out_set(uint i, uint v) {
   if (i < s.out_capacity) g_out.b[i] = uint8_t(v);
 }

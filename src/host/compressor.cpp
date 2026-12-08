@@ -317,7 +317,7 @@ std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, con
   }
   ensure(bits, VkDeviceSize(std::max<uint32_t>(word_off[nb], 1)) * 4);
   const VkDeviceSize out_bytes =
-      VkDeviceSize(n) + VkDeviceSize(nb) * 32 + (sc ? 16 + 16 * VkDeviceSize(nb) : 0) + 64;
+      VkDeviceSize(n) + VkDeviceSize(nb) * 32 + (sc ? 16 + 20 * VkDeviceSize(nb) : 0) + 64;
   ensure(out, out_bytes + 16);
 
   // ---- uploads -------------------------------------------------------------------------------
@@ -621,9 +621,12 @@ std::optional<BlockIndex> read_block_index(std::span<const uint8_t> br) {
   const uint8_t* p = br.data() + start;
   BlockIndex idx;
   idx.header = {le32(p), le32(p + 4), le32(p + 8), le32(p + 12)};
-  if (idx.header.magic != VBR_INDEX_MAGIC || idx.header.version != VBR_INDEX_VERSION ||
+  const uint64_t per_entry =
+      sizeof(VbrIndexEntry) + (idx.header.version == VBR_INDEX_VERSION_1 ? 0 : sizeof(uint32_t));
+  if (idx.header.magic != VBR_INDEX_MAGIC ||
+      (idx.header.version != VBR_INDEX_VERSION && idx.header.version != VBR_INDEX_VERSION_1) ||
       idx.header.lgwin != lgwin ||
-      uint64_t(len) != sizeof(VbrIndexHeader) + uint64_t(idx.header.count) * sizeof(VbrIndexEntry)) {
+      uint64_t(len) != sizeof(VbrIndexHeader) + uint64_t(idx.header.count) * per_entry) {
     return std::nullopt;
   }
   idx.entries.resize(idx.header.count);

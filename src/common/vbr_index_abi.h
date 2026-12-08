@@ -9,7 +9,8 @@
 //   WBITS stream header
 //   metadata meta-block   ISLAST = 0, MNIBBLES code 3 (metadata), reserved 0, MSKIPBYTES,
 //                         MSKIPLEN - 1, zero bits to the byte boundary, then MSKIPLEN bytes:
-//                         VbrIndexHeader + VbrIndexEntry[count]           (this index)
+//                         VbrIndexHeader + VbrIndexEntry[count] + uint32 prev[count] (this
+//                         index; prev[] only in version 2, see below)
 //   for every data meta-block b (all start on a byte boundary):
 //     data meta-block     compressed (ISUNCOMPRESSED = 0) or uncompressed, ISLAST = 0
 //     [empty metadata meta-block (ISLAST 0, MNIBBLES code 3, reserved 0, MSKIPBYTES 0 = 6 bits)
@@ -33,8 +34,17 @@
 //      in block, (1 << lgwin) - 16). A decoder that starts at block b must therefore initialise
 //      its output position (not its output data) to uncomp_offset.
 //   4. Each block uses its own prefix codes (no state carried between meta-blocks).
+//   5. Literal context (RFC 7932 §7.1: p1 / p2 = the two bytes before each literal) is the only
+//      remaining dependency on earlier data: a block's first literals may use the two bytes
+//      before uncomp_offset. Version 2 carries them: prev[b] = byte (uncomp_offset - 1) |
+//      byte (uncomp_offset - 2) << 8 of the decoded stream (0 for positions before the stream
+//      start), so a decoder that starts at block b uses p1 = prev[b] & 0xFF, p2 = prev[b] >> 8
+//      instead of reading the (not yet decoded) previous block. Version 1 indices (no prev[]) are
+//      only written by encoders whose literal coding is context-free (one literal prefix code,
+//      NTREESL = 1), so p1 = p2 = 0 is safe for them.
 // Decoding block b in isolation = feed the decoder the stream header (WBITS = header.lgwin),
-// set its position to uncomp_offset, then decode one meta-block from the bytes at comp_offset.
+// set its position to uncomp_offset and its literal context bytes to prev[b], then decode
+// meta-blocks from the bytes at comp_offset until comp_offset + comp_size.
 // ---------------------------------------------------------------------------------------------
 
 #ifndef VBR_INDEX_ABI_H
@@ -45,7 +55,8 @@
 #endif
 
 #define VBR_INDEX_MAGIC 0x49524256u  // "VBRI" little-endian
-#define VBR_INDEX_VERSION 1u
+#define VBR_INDEX_VERSION 2u     // written by vbr::Compressor (m3_layout.comp)
+#define VBR_INDEX_VERSION_1 1u   // still accepted by readers: no prev[] array
 
 #ifdef __cplusplus
 namespace vbr {
@@ -55,7 +66,9 @@ namespace vbr {
 struct VbrIndexHeader {
   uint32_t magic;    // VBR_INDEX_MAGIC
   uint32_t version;  // VBR_INDEX_VERSION
-  uint32_t count;    // number of VbrIndexEntry records that follow
+  uint32_t count;    // number of VbrIndexEntry records that follow (then, version 2: count
+                     // uint32 prev[] words); metadata length = 16 + 16 * count (v1) or
+                     // 16 + 20 * count (v2)
   uint32_t lgwin;    // window bits of the stream (== WBITS)
 };
 

@@ -22,6 +22,24 @@ namespace {
 
 constexpr uint32_t kApiVersion = VK_MAKE_VERSION(1, 3, 0);
 constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
+constexpr uint64_t kMiB = 1024ull * 1024ull;
+
+// VBR_MAX_VRAM_MB: device-memory cap in decimal MiB. Unset, empty or 0 = no cap (returns 0).
+uint64_t read_memory_budget_bytes() {
+  const char* env = std::getenv("VBR_MAX_VRAM_MB");
+  if (env == nullptr || *env == '\0') return 0;
+  return std::strtoull(env, nullptr, 10) * kMiB;
+}
+
+// Budget-violation message, shared by every allocation site.
+[[noreturn]] void throw_budget_exceeded(uint64_t requested_bytes, uint64_t in_use_bytes,
+                                        uint64_t cap_bytes) {
+  throw std::runtime_error("VBR_MAX_VRAM_MB budget exceeded: requested " +
+                           std::to_string(requested_bytes / kMiB) + " MiB, in use " +
+                           std::to_string(in_use_bytes / kMiB) + " MiB, cap " +
+                           std::to_string(cap_bytes / kMiB) + " MiB");
+}
+
 constexpr VkSubgroupFeatureFlags kRequiredSubgroupOps =
     VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
     VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
@@ -387,6 +405,11 @@ struct Context::Impl {
   ValidationState validation;
   VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
   bool validation_on = false;
+
+  // Device-memory budget (VBR_MAX_VRAM_MB; 0 = no cap) and the total size of live buffers
+  // created through this context (staging-ring slot buffers included).
+  uint64_t memory_budget_bytes = 0;
+  uint64_t memory_in_use_bytes = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -452,6 +475,13 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
   std::unique_ptr<Context> context(new Context());
   Context::Impl& impl = *context->impl_;
   impl.opts = opts;
+
+  // --- device memory budget (VBR_MAX_VRAM_MB) -----------------------------------
+  impl.memory_budget_bytes = read_memory_budget_bytes();
+  if (impl.memory_budget_bytes != 0) {
+    std::fprintf(stderr, "vbrotli: device memory budget %llu MiB\n",
+                 static_cast<unsigned long long>(impl.memory_budget_bytes / kMiB));
+  }
 
   // --- volk + instance -------------------------------------------------------
   const VkResult volk_result = volkInitialize();
@@ -579,6 +609,13 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
     impl.info.max_compute_shared_memory =
         properties_2.properties.limits.maxComputeSharedMemorySize;
     impl.info.device_local_bytes = device_local_bytes(impl.physical_device);
+    if (impl.memory_budget_bytes != 0) {
+      // Report the budgeted size so code that sizes itself from it (e.g.
+      // BatchDecoder::auto_worker_count) automatically stays inside the cap.
+      impl.info.device_local_bytes =
+          std::min(impl.info.device_local_bytes,
+                   static_cast<VkDeviceSize>(impl.memory_budget_bytes));
+    }
   }
 
   // --- VMA allocator -----------------------------------------------------------
@@ -622,6 +659,14 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
   }
 
   // --- staging rings ------------------------------------------------------------
+  // The 6 slot buffers (2 rings x 3 slots, see StagingRing in staging_ring.h) count toward
+  // the memory budget, so check the total before VMA is called.
+  if (impl.memory_budget_bytes != 0) {
+    const uint64_t ring_bytes = 2ull * 3ull * static_cast<uint64_t>(impl.opts.staging_slot_bytes);
+    if (ring_bytes > impl.memory_budget_bytes) {
+      throw_budget_exceeded(ring_bytes, impl.memory_in_use_bytes, impl.memory_budget_bytes);
+    }
+  }
   impl.upload_ring = std::make_unique<StagingRing>();
   staging_ring_init(*impl.upload_ring, impl.device, impl.queue, impl.allocator, impl.command_pool,
                     impl.timeline, &impl.timeline_value, opts.staging_slot_bytes,
@@ -630,6 +675,11 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
   staging_ring_init(*impl.readback_ring, impl.device, impl.queue, impl.allocator, impl.command_pool,
                     impl.timeline, &impl.timeline_value, opts.staging_slot_bytes,
                     /*readback=*/true);
+  for (const StagingRing* ring : {impl.upload_ring.get(), impl.readback_ring.get()}) {
+    for (const StagingSlot& slot : ring->slots) {
+      impl.memory_in_use_bytes += static_cast<uint64_t>(slot.buffer.size);
+    }
+  }
 
   // --- pipeline cache -------------------------------------------------------------
   {
@@ -677,21 +727,37 @@ VmaAllocator Context::allocator() const { return impl_->allocator; }
 const DeviceInfo& Context::info() const { return impl_->info; }
 uint32_t Context::validation_error_count() const { return impl_->validation.errors; }
 bool Context::validation_enabled() const { return impl_->validation_on; }
+uint64_t Context::memory_budget_bytes() const { return impl_->memory_budget_bytes; }
+uint64_t Context::memory_in_use_bytes() const { return impl_->memory_in_use_bytes; }
 
 // ---------------------------------------------------------------------------
 // Buffers
 // ---------------------------------------------------------------------------
 Buffer Context::create_device_buffer(VkDeviceSize size, VkBufferUsageFlags extra_usage) {
+  Impl& impl = *impl_;
+  const uint64_t bytes = static_cast<uint64_t>(size);
+  if (impl.memory_budget_bytes != 0 &&
+      impl.memory_in_use_bytes + bytes > impl.memory_budget_bytes) {
+    throw_budget_exceeded(bytes, impl.memory_in_use_bytes, impl.memory_budget_bytes);
+  }
   constexpr VkBufferUsageFlags kUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
   VmaAllocationCreateInfo alloc_info{};
   alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-  return allocate_buffer(impl_->device, impl_->allocator, size, kUsage | extra_usage, alloc_info);
+  Buffer out = allocate_buffer(impl.device, impl.allocator, size, kUsage | extra_usage, alloc_info);
+  impl.memory_in_use_bytes += out.size;
+  return out;
 }
 
 Buffer Context::create_host_buffer(VkDeviceSize size, bool readback) {
+  Impl& impl = *impl_;
+  const uint64_t bytes = static_cast<uint64_t>(size);
+  if (impl.memory_budget_bytes != 0 &&
+      impl.memory_in_use_bytes + bytes > impl.memory_budget_bytes) {
+    throw_budget_exceeded(bytes, impl.memory_in_use_bytes, impl.memory_budget_bytes);
+  }
   constexpr VkBufferUsageFlags kUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -701,12 +767,15 @@ Buffer Context::create_host_buffer(VkDeviceSize size, bool readback) {
   alloc_info.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
                      (readback ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
                                : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
-  return allocate_buffer(impl_->device, impl_->allocator, size, kUsage, alloc_info);
+  Buffer out = allocate_buffer(impl.device, impl.allocator, size, kUsage, alloc_info);
+  impl.memory_in_use_bytes += out.size;
+  return out;
 }
 
 void Context::destroy_buffer(Buffer& b) {
   if (b.buffer == VK_NULL_HANDLE) return;
   vmaDestroyBuffer(impl_->allocator, b.buffer, b.allocation);
+  impl_->memory_in_use_bytes -= b.size;
   b = Buffer{};
 }
 

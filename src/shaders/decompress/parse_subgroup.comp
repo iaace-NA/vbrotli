@@ -29,6 +29,12 @@
 //   - The decoder core (dec_*.glsl) is shared with parse_tokens.comp (M2 Pass 1, compiled with
 //     VBR_DEC_TOKENS); without that define it is exactly this M1 decoder.
 //
+// Indexed block jobs (Tier 1 over self-contained streams, vbr_decode_abi.h "Indexed block jobs",
+// DecodeJob.flags & VBR_DEC_JOB_BLOCK): the job is one block of a stream; it starts at the block's
+// first meta-block header with the output position = DecodeJob.out_start (all blocks of a stream
+// share the stream's output buffer, each writes only its own range), takes WBITS and the two
+// literal-context bytes before the block from the job, and ends at the end of its byte range.
+//
 // Bounds: every write goes to [out_addr, out_addr + out_capacity) or to this worker's scratch
 // slice (guarded accessors in dec_globals.glsl); every loop is bounded as documented in the
 // refdec (the yield loop: each yield produces >= 1 output byte).
@@ -144,6 +150,10 @@ void main() {
     g_in = DecInWords(job.in_addr);
     g_out = DecOutBytes(job.out_addr);
     const uint cap = job.out_capacity;
+    // Job frame (whole stream: 0 / 0; indexed block job: vbr_decode_abi.h "Indexed block jobs").
+    g_out_start = job.out_start;
+    g_job_flags = job.flags;
+    g_prev = (job.flags >> VBR_DEC_JOB_PREV_SHIFT) & 0xFFFFu;
 
     if (leader) {
       if (resumed != 0u) {
@@ -206,9 +216,15 @@ void main() {
     if (leader) {
       DecodeResult r;
       r.status = s.status;
-      r.out_size = s.total;
+      r.out_size = s.total >= g_out_start ? s.total - g_out_start : 0u;
       r.in_consumed = br_consumed();
       r.detail = s.detail;
+      if (susp == 0u && r.status == VBR_DEC_OK && (g_job_flags & VBR_DEC_JOB_BLOCK) != 0u &&
+          s.total != cap) {
+        // Indexed block job: the block must produce exactly its uncomp_len bytes.
+        r.status = VBR_DEC_ERR_FORMAT;
+        r.detail = VBR_DEC_DETAIL_BLOCK_SIZE;
+      }
       if (susp != 0u) {
         // Budget used up: save the job and stop taking work in this dispatch.
         dec_save(slice);

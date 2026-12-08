@@ -27,6 +27,13 @@ struct VulkanError : std::runtime_error {
 };
 
 struct ContextOptions {
+  // Env var VBR_MAX_VRAM_MB (decimal MiB) caps the device memory this context may use;
+  // unset or 0 = no cap. When set, Context::create prints "vbrotli: device memory budget
+  // N MiB" to stderr once, DeviceInfo::device_local_bytes reports min(actual, cap) so
+  // self-sizing code (e.g. BatchDecoder::auto_worker_count) stays inside the budget, and
+  // any allocation through create_device_buffer()/create_host_buffer() that would push the
+  // total live buffer bytes (staging-ring slot buffers count) over the cap throws
+  // std::runtime_error before VMA is called. See Context::memory_budget_bytes().
   bool enable_validation = true;   // enable VK_LAYER_KHRONOS_validation if installed (warn if missing)
   int device_index = -1;           // -1: auto-pick (prefer discrete GPU meeting all requirements)
   VkDeviceSize staging_slot_bytes = 64ull << 20;  // size of each of the 3 staging-ring slots
@@ -57,6 +64,7 @@ struct DeviceInfo {
   uint32_t max_subgroup_size = 0;
   uint32_t max_compute_workgroup_invocations = 0;
   uint32_t max_compute_shared_memory = 0;
+  // Total device-local memory; clamped to the VBR_MAX_VRAM_MB cap when a cap is set.
   VkDeviceSize device_local_bytes = 0;
 };
 
@@ -90,6 +98,12 @@ class Context {
   // Number of ERROR-severity messages seen by the VK_EXT_debug_utils messenger (0 if validation is off).
   uint32_t validation_error_count() const;
   bool validation_enabled() const;
+
+  // Device-memory budget from VBR_MAX_VRAM_MB (decimal MiB; 0 = no cap), in bytes.
+  uint64_t memory_budget_bytes() const;
+  // Total size of live buffers created through this context (staging-ring slot buffers
+  // included), in bytes.
+  uint64_t memory_in_use_bytes() const;
 
   // DEVICE_LOCAL buffer with usage STORAGE | TRANSFER_SRC | TRANSFER_DST | SHADER_DEVICE_ADDRESS
   // (| extra_usage). Contents undefined.
