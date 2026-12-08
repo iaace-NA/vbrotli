@@ -13,8 +13,9 @@
 //            the lane's first NCACHE edges) with atomicMin on the target cost (ZP_I64: on
 //            cost << 32 | key, which also settles phase B);
 //   phase B: (portable only) the same edges, if they hit the minimum, atomicMin the key;
-//   phase C: the edge that won stores its distance for the target (s_dist); candidates of
-//            chunk c + 1 go to the other half of the double buffer (pf_store / pf_load).
+//   phase C: the edge that won stores its distance for the target (s_dist).
+// Candidates of chunk c + 1 go to the other half of the double buffer (pf_store / pf_load) in
+// phase X1 of chunk c, by node 2's threads (idle until X2), off the barrier-bound phase C.
 // Every thread also keeps ins / L / P of the chunk nodes. Then thread 0 backtracks from D and
 // all threads write the path. Diagnostics: -DVBR_ZP_PROF adds per-phase realtime clocks
 // (written over main[T0 + k] when region_tiles bit 31 is set; test_zopfli --prof).
@@ -78,6 +79,7 @@ layout(push_constant, std430) uniform Push {
 layout(local_size_x = ZP_WG) in;
 
 #define NODES (VBR_ZP_DOMAIN + 4u)
+#define PF0 (2u * LPN)  // candidate prefetch threads PF0 .. PF0 + 35 (node 2's, idle during X1)
 #ifndef ZP_CACHE_EDGES
 #define ZP_CACHE_EDGES 192u
 #endif
@@ -123,9 +125,9 @@ uint tabv(uint i) { return (s_tab[i >> 1u] >> (16u * (i & 1u))) & 0xFFFFu; }
 
 uint dom_byte(uint j) { return (s_data[j >> 2u] >> (8u * (j & 3u))) & 0xFFu; }
 
-// Candidate prefetch, software pipelined: threads 0..35 load (len, dist) of slot tid of chunk c
-// into registers (pf_load) one chunk before storing them into shared buffer c & 1 (pf_store),
-// so the global load latency is hidden behind a whole chunk instead of stalling a barrier.
+// Candidate prefetch, software pipelined: threads PF0 + (0..35) (argument tid = thread - PF0)
+// load (len, dist) of slot tid of chunk c into registers (pf_load) one chunk before storing them
+// into shared buffer c & 1 (pf_store), so the global load latency is hidden behind a whole chunk.
 uvec2 pf_load(uint c, uint a, uint D, uint tid) {
   if (tid >= 36u) return uvec2(0u);
   const uint q = tid / 9u;
@@ -385,11 +387,11 @@ void main() {
     ck_set(i, VBR_ZP_INF, VBR_ZP_INF);
     s_dist[i] = 0u;
   }
-  pf_store(0u, aA, tid, pf_load(0u, a, D, tid));
+  pf_store(0u, aA, tid - PF0, pf_load(0u, a, D, tid - PF0));
   if (tid < 4u * VBR_ZP_RING_PROBES) s_plen[0][tid / VBR_ZP_RING_PROBES][tid % VBR_ZP_RING_PROBES] = VBR_ZP_INF;
   if (tid < 4u) s_hit[0][tid] = 0u;
   if (tid < 8u) s_sb[0][tid >> 1u][tid & 1u] = VBR_ZP_INF;
-  uvec2 pf = pf_load(1u, a, D, tid);
+  uvec2 pf = pf_load(1u, a, D, tid - PF0);
   barrier();
   PROF_T(0)
 
@@ -467,6 +469,16 @@ void main() {
       if (lane == 0u) s_rg[q] = rg;
       const uint jq = c4 + q;
       if (jq < D) short_eval(buf, q, lane, jq, D, a + jq, A + a + jq, aA, nw, ni[q], rg);
+    }
+    else {
+      // nodes 2, 3 are idle until X2, and chunk c - 1's buffer half (buf ^ 1) is no longer read:
+      // store chunk c + 1's candidates there and reset its probe / short-copy state
+      pf_store(c + 1u, aA, tid - PF0, pf);
+      pf = pf_load(c + 2u, a, D, tid - PF0);
+      const uint t3 = tid - 3u * LPN;  // node 3's lanes
+      if (t3 < 4u * VBR_ZP_RING_PROBES) s_plen[buf ^ 1u][t3 / VBR_ZP_RING_PROBES][t3 % VBR_ZP_RING_PROBES] = VBR_ZP_INF;
+      if (t3 < 4u) s_hit[buf ^ 1u][t3] = 0u;
+      if (t3 < 8u) s_sb[buf ^ 1u][t3 >> 1u][t3 & 1u] = VBR_ZP_INF;
     }
     barrier();
     PROF_T(1)
@@ -661,11 +673,6 @@ void main() {
         s_dist[j + lc.x] = dist;
       }
     }
-    pf_store(c + 1u, aA, tid, pf);
-    pf = pf_load(c + 2u, a, D, tid);
-    if (tid < 4u * VBR_ZP_RING_PROBES) s_plen[buf ^ 1u][tid / VBR_ZP_RING_PROBES][tid % VBR_ZP_RING_PROBES] = VBR_ZP_INF;
-    if (tid < 4u) s_hit[buf ^ 1u][tid] = 0u;
-    if (tid < 8u) s_sb[buf ^ 1u][tid >> 1u][tid & 1u] = VBR_ZP_INF;
     barrier();
     PROF_T(9)
   }
