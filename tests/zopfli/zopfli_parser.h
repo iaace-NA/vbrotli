@@ -38,6 +38,11 @@ namespace vbr {
 //   litpos: zopfli_dp_lit, literal edge cost = ZopfliDpArgs::litpos[frame position] (uint32, 1/256
 //     bit) instead of the region table (per-position / context-aware literal cost interface; the
 //     compressor's zopfli_litctx oracle fills it). Not combinable with counters.
+//   tt != 0 (M7 Phase D track 2 prototype): zopfli_dp_tt_l<tt> (zopfli_dp_tt.comp), the tile DP
+//     in tt = 1 / 4 / 8 lanes of one subgroup per tile (no barriers / atomics; same paths as
+//     zopfli_dp); needs ZopfliDpArgs::tt_scratch (tt_scratch_bytes). Geometries: the default and
+//     the _t<T>_w<W> ones compiled for it (also tiles above the 32 KiB shared-memory limit of
+//     zopfli_dp: 4096 / 8192 / 16384 with W = 128). Not combinable with ncache / counters / litpos.
 // Every DP variant exists in both flavours (zopfli_dp<suffix> / zopfli_dp_i64<suffix>); the parser
 // uses the flavour of its production DP (dp_int64(), VBR_ZP_NO_INT64).
 struct ZopfliVariant {
@@ -46,14 +51,18 @@ struct ZopfliVariant {
   uint32_t ncache = 0;  // 0 = shader default (2)
   bool counters = false;
   bool litpos = false;
+  uint32_t tt = 0;  // lanes per tile of the tile-per-subgroup DP (1, 4, 8); 0 = zopfli_dp
   bool is_default() const {
-    return tile == VBR_ZP_TILE && warm == VBR_ZP_WARM && ncache == 0 && !counters && !litpos;
+    return tile == VBR_ZP_TILE && warm == VBR_ZP_WARM && ncache == 0 && !counters && !litpos &&
+           tt == 0;
   }
   bool same_geometry_as_default() const { return tile == VBR_ZP_TILE && warm == VBR_ZP_WARM; }
   bool operator==(const ZopfliVariant& o) const {
     return tile == o.tile && warm == o.warm && ncache == o.ncache && counters == o.counters &&
-           litpos == o.litpos;
+           litpos == o.litpos && tt == o.tt;
   }
+  // zopfli_dp_tt: tiles per workgroup (= 32 threads / tt lanes).
+  uint32_t tt_tiles_per_group() const { return tt == 0 ? 0 : 32 / tt; }
   // SPIR-V name suffixes: geometry ("" or "_t<T>_w<W>"), zopfli_dp (+ "_nc<N>", "_dbg").
   std::string geo_suffix() const;
   std::string dp_suffix() const;
@@ -104,6 +113,9 @@ struct ZopfliDpArgs {
   uint32_t short_mask = 0xFFFFFFFFu;  // allowed short-copy candidates (bit idx; 0 = none)
   ZopfliVariant variant{};        // tile / tile_begin / tile_end are in variant.tile units
   VkDeviceAddress litpos = 0;     // variant.litpos: uint32[n] literal cost per frame position
+  // variant.tt: node scratch of >= ZopfliParser::tt_scratch_bytes(tile_end - tile_begin, variant)
+  // bytes (16-byte aligned); 0 = the parser's own (constructed with max_n, prepare_variant).
+  VkDeviceAddress tt_scratch = 0;
   VkDeviceAddress data = 0;
   VkDeviceAddress cands = 0;      // MatchCandidate[(cand_end - cand_base) * K]
   VkDeviceAddress dcands = 0;     // MatchCandidate[n] (dictionary), 0 = none
@@ -158,6 +170,8 @@ class ZopfliParser {
     return t * tile >= warm ? t * tile - warm : 0;
   }
   uint32_t max_n() const { return max_n_; }
+  // zopfli_dp_tt scratch for a dispatch of `tiles` tiles of variant v (v.tt != 0).
+  static VkDeviceSize tt_scratch_bytes(uint32_t tiles, const ZopfliVariant& v);
   // True if the DP uses the 64-bit shared-atomics shader (zopfli_dp_i64.comp).
   bool dp_int64() const { return dp_int64_; }
 
@@ -205,6 +219,7 @@ class ZopfliParser {
   Pipeline dp_, seam_, final_, tokpos_, emit_, litcopy_, costs_p_;
   std::vector<VariantPipes> variants_;
   Buffer counters_;
+  Buffer tt_scratch_;  // own scratch for tt variants (parsers with max_n)
   const VariantPipes* find_variant(const ZopfliVariant& v) const;
   Buffer main_, warm_, join_, fin_, mark_, litf_, tokpos_b_, hist_, costs_;
   ZopfliWorkspace ws_;  // views of the own buffers (max_n_ == 0: none)

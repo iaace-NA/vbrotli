@@ -144,6 +144,12 @@ class Compressor {
     uint32_t zopfli_warm = 0;
     uint32_t zopfli_ncache = 0;
     bool zopfli_counters = false;
+    // M7 Phase D track 2 prototype (diagnostic, default off): run the q10 / q11 DP as
+    // zopfli_dp_tt (vbr::ZopfliVariant::tt) with this many lanes per tile (1, 4, 8; 0 = zopfli_dp);
+    // zopfli_tt_wave = DP tiles per submission over all streams of a wave (0 = the zopfli_dp
+    // chunking: 512 per wave, <= 128 per stream).
+    uint32_t zopfli_tt = 0;
+    uint32_t zopfli_tt_wave = 0;
     // Literal-cost ORACLE (diagnostic, q10 / q11 with >= 2 passes): DP passes >= 2 cost every
     // literal edge per position from context statistics of the previous pass's literals
     // (zp_ctxlit / zp_ctxcost -> zopfli_dp_lit): 0 = off (region order-0 tables), 1..4 = RFC 7932

@@ -67,6 +67,7 @@
 //            (ablation / diagnostic knobs: match_r, match_k, long_match_r, long_matches, long_match_min_bytes,
 //            max_zopfli_len,
 //            zopfli_passes, zopfli_region_tiles, zopfli_tile, zopfli_warm, zopfli_ncache, zopfli_counters,
+//            zopfli_tt, zopfli_tt_wave,
 //            zopfli_litctx, zopfli_litctx_alpha,
 //            short_mask, calibrate_costs, calibrate_mix, pass2_mix, dictionary, block_split,
 //            context_modeling, distance_params, optimize_histograms, block_refine, block_refine_pre,
@@ -789,6 +790,8 @@ void apply_copts(const Opts& o, vbr::Compressor::Options& co) {
     else if (k == "zopfli_warm") co.zopfli_warm = u;
     else if (k == "zopfli_ncache") co.zopfli_ncache = u;
     else if (k == "zopfli_counters") co.zopfli_counters = u != 0;
+    else if (k == "zopfli_tt") co.zopfli_tt = u;
+    else if (k == "zopfli_tt_wave") co.zopfli_tt_wave = u;
     else if (k == "zopfli_litctx") co.zopfli_litctx = u;
     else if (k == "zopfli_litctx_alpha") co.zopfli_litctx_alpha = std::stof(v);
     else if (k == "short_mask") co.short_mask = u;

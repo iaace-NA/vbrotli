@@ -49,7 +49,9 @@ struct Options {
   int iters = 3;
   bool check = true;         // --no-check: benchmark only (no synthetic / per-file checks)
   bool prof = false;         // DP phase clocks (zopfli_dp.spv built with -DVBR_ZP_PROF)
+  uint32_t tt = 0;           // --tt L: the tile-per-subgroup DP prototype (zopfli_dp_tt_l<L>)
 };
+uint32_t g_tt = 0;
 
 struct Result {
   std::vector<BrotliToken> tokens;
@@ -87,6 +89,11 @@ class Runner {
     const CmdEncMeta meta = cmdenc::make_meta(lut, tables().lut, 22, 0, 0, cmdenc::kRingStart);
     c.upload(ce_meta, &meta, sizeof(meta));
     mf.reserve(max_n);
+    if (g_tt != 0) {
+      ZopfliVariant v;
+      v.tt = g_tt;
+      zp.prepare_variant(v);
+    }
   }
   ~Runner() {
     for (Buffer* b : {&data, &cands, &mcounts, &dcands, &tokens, &lits, &counts, &ce_out,
@@ -297,6 +304,7 @@ class Runner {
     a.data = data.address;
     a.cands = cands.address;
     a.dcands = dcands.address;
+    a.variant.tt = g_tt;
     return a;
   }
   ZopfliFinishArgs finish_args(uint32_t n, uint32_t region_tiles, bool hist) const {
@@ -515,6 +523,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-silesia") o.silesia = false;
     else if (a == "--dir") o.dir = next();
     else if (a == "--prof") o.prof = true;
+    else if (a == "--tt") o.tt = g_tt = uint32_t(std::atoi(next()));
     else if (a == "--no-check") o.check = false;
     else if (a == "--only") o.only = next();
     else if (a == "-v") o.verbose = g_verbose = true;
@@ -546,8 +555,10 @@ int main(int argc, char** argv) {
   bool ok = unit_checks();
   {
     const ZopfliParser probe(*ctx);
-    std::printf("zopfli_dp variant: %s\n", probe.dp_int64() ? "int64 shared atomics (zopfli_dp_i64)"
-                                                               : "portable 32-bit (zopfli_dp)");
+    std::printf("zopfli_dp variant: %s\n", g_tt != 0 ? "tile-per-subgroup prototype (zopfli_dp_tt)"
+                                         : probe.dp_int64() ? "int64 shared atomics (zopfli_dp_i64)"
+                                                            : "portable 32-bit (zopfli_dp)");
+    if (g_tt != 0) std::printf("zopfli_dp_tt lanes per tile: %u\n", g_tt);
   }
   try {
     std::vector<std::filesystem::path> files;

@@ -501,6 +501,7 @@ ZopfliVariant zp_variant(const Compressor::Options& o) {
   if (o.zopfli_warm != 0) v.warm = o.zopfli_warm;
   v.ncache = o.zopfli_ncache;
   v.counters = o.zopfli_counters;
+  v.tt = o.zopfli_tt;
   return v;
 }
 // Cost-region size in DP tiles of the variant geometry.
@@ -632,6 +633,7 @@ struct Compressor::Impl {
       p_emit, p_emitlit, p_rleopt, p_lkeys, p_lmatch, p_zmerge, p_tokhist, p_calcosts;
   std::vector<std::pair<std::string, Pipeline>> p_tokhist_v;  // ZopfliVariant geometries
   Pipeline p_ctxlit, p_ctxcost;  // Options::zopfli_litctx oracle (created on first use)
+  Buffer tt_scr;                 // Options::zopfli_tt DP scratch (grow-only, first use)
   Buffer ctx_lut, blen_tab;  // shared constant tables
 
   std::vector<std::unique_ptr<Slot>> slots;
@@ -729,6 +731,7 @@ struct Compressor::Impl {
     for (auto& [name, p] : p_tokhist_v) ctx.destroy_pipeline(p);
     ctx.destroy_pipeline(p_ctxlit);
     ctx.destroy_pipeline(p_ctxcost);
+    ctx.destroy_buffer(tt_scr);
   }
 
   // Diagnostic ZopfliParser variant of the options: pipelines (zp + zp_tokhist geometry).
@@ -1747,8 +1750,18 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
       }
       const int passes = int(dp_passes(o));
       const uint32_t T = zp_variant(o).tile;
-      const uint32_t chunk = std::max<uint32_t>(
-          1, std::min<uint32_t>(kDpTilesPerSubmit, kDpTilesPerWave / uint32_t(A.size())));
+      const ZopfliVariant zv = zp_variant(o);
+      const uint32_t chunk =
+          (zv.tt != 0 && o.zopfli_tt_wave != 0)
+              ? std::max<uint32_t>(1, o.zopfli_tt_wave / uint32_t(A.size()))
+              : std::max<uint32_t>(
+                    1, std::min<uint32_t>(kDpTilesPerSubmit, kDpTilesPerWave / uint32_t(A.size())));
+      // zopfli_dp_tt: node scratch per stream of a submission (diagnostic prototype)
+      const VkDeviceSize tt_per = ZopfliParser::tt_scratch_bytes(chunk, zv);
+      if (zv.tt != 0 && tt_scr.size < tt_per * A.size()) {
+        ctx.destroy_buffer(tt_scr);
+        tt_scr = ctx.create_device_buffer(tt_per * A.size());
+      }
       uint32_t max_nt = 0;
       for (Slot* s : A) max_nt = std::max(max_nt, ZopfliParser::tiles(s->len, T));
       for (int pass = 1; pass <= passes; ++pass) {
@@ -1767,6 +1780,10 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
               }
               da.tile_begin = t0;
               da.tile_end = std::min(ZopfliParser::tiles(s.len, T), t0 + chunk);
+              if (zv.tt != 0) {
+                const size_t si = size_t(std::find(D.begin(), D.end(), &s) - D.begin());
+                da.tt_scratch = tt_scr.address + tt_per * si;
+              }
               zp.record_dp(c, da, s.zws);
             });
           });
