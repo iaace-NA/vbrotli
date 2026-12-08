@@ -32,6 +32,11 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ZpU
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer ZpU2WO {
   uvec2 v[];
 };
+#ifdef VBR_ZP_DBG
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ZpU32RW {
+  uint v[];
+};
+#endif
 
 layout(push_constant, std430) uniform Push {
   uint64_t data;
@@ -52,12 +57,20 @@ layout(push_constant, std430) uniform Push {
   uint abs_base;   // absolute input position of frame position 0 (data = whole input)
   uint back_base;  // references may reach this many bytes before the frame (<= abs_base)
   uint short_mask; // allowed short-copy candidates (bit idx)
+#ifdef VBR_ZP_DBG
+  uint64_t dbg;    // diagnostic variant only: uint32[2 * VBR_ZP_DBG_N] (lo, hi) edge counters
+#endif
+#ifdef VBR_ZP_LITPOS
+  uint64_t litpos; // diagnostic variant only: uint32[n] literal cost per frame position
+#endif
 } pc;
 
 layout(local_size_x = 256) in;
 
 #define NODES (VBR_ZP_DOMAIN + 4u)
-#define NCACHE 3u  // edges per lane cached across phases A..C
+#ifndef NCACHE
+#define NCACHE 3u  // edges per lane cached across phases A..C (variants: -DNCACHE=...)
+#endif
 #define SHORT_EDGE 30u  // edge_at candidate of a short copy (key / info: VBR_ZP_CAND_SHORT)
 shared uint s_cost[NODES];  // copy-in cost per node; after the DP: path info (backtrack marks)
 shared uint s_key[NODES];   // copy-in key per node; resolved nodes: final edge info
@@ -72,9 +85,24 @@ shared uint s_hit[2][4];  // ring probes whose first word matched (bit r)
 shared uint s_sb[2][4][2];  // best short copy of chunk node q, length 2 + l: cost << 8 | cand
 shared uvec4 s_rg[4];       // distance ring of chunk node q
 
+#ifdef VBR_ZP_DBG
+// Diagnostic counters (ZopfliParser variant "counters"; never in the production SPIR-V), see
+// vbr::ZopfliDpCounter for the meaning of each index.
+#define VBR_ZP_DBG_N 16u
+shared uint s_dbg[VBR_ZP_DBG_N];
+shared uint s_ec[4];
+#endif
+
 uint tabv(uint i) { return (s_tab[i >> 1u] >> (16u * (i & 1u))) & 0xFFFFu; }
 
 uint dom_byte(uint j) { return (s_data[j >> 2u] >> (8u * (j & 3u))) & 0xFFu; }
+
+// Cost of the literal edge into domain node j (frame domain start a).
+#ifdef VBR_ZP_LITPOS
+#define LIT_COST(a, j) ZpU32RO(pc.litpos).v[(a) + (j) - 1u]
+#else
+#define LIT_COST(a, j) tabv(VBR_ZP_TAB_LIT + dom_byte((j) - 1u))
+#endif
 
 // Candidate prefetch, software pipelined: threads 0..35 load (len, dist) of slot tid of chunk c
 // into registers (pf_load) one chunk before storing them into shared buffer c & 1 (pf_store),
@@ -180,6 +208,50 @@ uvec2 edge_at(uint b, uint q, uint maxl, uint hit, uint cap, uint e) {
   }
   return uvec2(0u);  // unreachable for e < edge_count
 }
+
+#ifdef VBR_ZP_DBG
+// Lane 0 of chunk node q: split of its ecount edges (candidates / ring / short), edges longer
+// than VBR_ZP_MAXZ_Q10 that exist only because max_zopfli_len is larger, single long edges.
+void dbg_node(uint b, uint q, uint maxl, uint hit, uint cap, uint ecount) {
+  uint prev = 3u, ce = 0u, re = 0u, se = 0u, gt = 0u, lg = 0u;
+  for (uint k = 0u; k < 8u; ++k) {
+    const uint L = min(s_clen[b][q][k], maxl);
+    if (L <= prev) continue;
+    if (L > pc.max_zopfli_len) {
+      ce += 1u;
+      lg += 1u;
+    } else {
+      ce += L - prev;
+      if (L > VBR_ZP_MAXZ_Q10) gt += L - max(prev, VBR_ZP_MAXZ_Q10);
+    }
+    prev = L;
+  }
+  const uint dl = s_clen[b][q][8];
+  if (dl >= VBR_ZP_MIN_LEN && dl <= maxl) ce += 1u;
+  prev = 3u;
+  for (uint r = 0u; r < VBR_ZP_RING_PROBES; ++r) {
+    const uint L = ring_len(b, q, hit, cap, r);
+    if (L <= prev) continue;
+    re += L - prev;
+    if (L > VBR_ZP_MAXZ_Q10) gt += L - max(prev, VBR_ZP_MAXZ_Q10);
+    prev = L;
+  }
+  se = ecount - ce - re;
+  const uint rounds = (ecount + 63u) / 64u;
+  atomicAdd(s_dbg[0], 1u);
+  atomicAdd(s_dbg[1], ecount);
+  if (ecount > 64u * NCACHE) {
+    atomicAdd(s_dbg[2], 1u);
+    atomicAdd(s_dbg[3], ecount - 64u * NCACHE);
+  }
+  atomicAdd(s_dbg[6], ce);
+  atomicAdd(s_dbg[7], re);
+  atomicAdd(s_dbg[8], se);
+  atomicAdd(s_dbg[9], gt);
+  atomicAdd(s_dbg[11], lg);
+  atomicAdd(s_dbg[12u + min(rounds, 4u) - (rounds == 0u ? 0u : 1u)], rounds == 0u ? 0u : 1u);
+}
+#endif
 
 // Key candidate field of an edge_at candidate.
 uint key_cand(uint cand) {
@@ -309,6 +381,9 @@ void main() {
   if (tid < 4u * VBR_ZP_RING_PROBES) s_plen[0][tid / VBR_ZP_RING_PROBES][tid % VBR_ZP_RING_PROBES] = VBR_ZP_INF;
   if (tid < 4u) s_hit[0][tid] = 0u;
   if (tid < 8u) s_sb[0][tid >> 1u][tid & 1u] = VBR_ZP_INF;
+#ifdef VBR_ZP_DBG
+  if (tid < VBR_ZP_DBG_N) s_dbg[tid] = 0u;
+#endif
   uvec2 pf = pf_load(1u, a, D, tid);
   barrier();
 
@@ -340,7 +415,7 @@ void main() {
       if (j == 0u) {
         nc[r] = 0u;
       } else {
-        const uint lit = pcost + tabv(VBR_ZP_TAB_LIT + dom_byte(j - 1u));
+        const uint lit = pcost + LIT_COST(a, j);
         const uint ci = s_cost[j];
         if (ci <= lit) {
           const uint key = s_key[j];
@@ -389,7 +464,7 @@ void main() {
     for (uint r = 2u; r < 4u; ++r) {
       const uint j = c4 + r;
       if (j > D) break;
-      const uint lit = pcost + tabv(VBR_ZP_TAB_LIT + dom_byte(j - 1u));
+      const uint lit = pcost + LIT_COST(a, j);
       uint ci = s_cost[j];
       uint key = s_key[j];
       uint sq = 4u, sl = 0u;  // winning intra-chunk short copy: source node 4c + sq, length sl
@@ -495,6 +570,12 @@ void main() {
       s_cost[c4 + tid] = nL[tid];
     }
     if (maxl >= 2u) ecount = edge_count(buf, q, maxl, hit, cap);
+#ifdef VBR_ZP_DBG
+    if (lane == 0u) {
+      s_ec[q] = ecount;
+      if (maxl >= 2u) dbg_node(buf, q, maxl, hit, cap, ecount);
+    }
+#endif
     // phase A (the lane's first NCACHE edges keep (target, cost, key, dist) in registers for
     // phases B and C; further edges are recomputed)
     uint c_tgt[NCACHE], c_cost[NCACHE], c_key[NCACHE], c_dist[NCACHE];
@@ -522,6 +603,15 @@ void main() {
       atomicMin(s_cost[j + lc.x], cost);
     }
     barrier();
+#ifdef VBR_ZP_DBG
+    if (tid == 0u) {
+      const uint mx = max(max(s_ec[0], s_ec[1]), max(s_ec[2], s_ec[3]));
+      const uint rounds = (mx + 63u) / 64u;
+      s_dbg[4] += rounds;
+      s_dbg[5] += rounds > NCACHE ? rounds - NCACHE : 0u;
+      s_dbg[10] += 1u;
+    }
+#endif
     // phase B
     for (uint k = 0u; k < NCACHE; ++k) {
       if (c_cost[k] != VBR_ZP_INF && c_cost[k] == s_cost[c_tgt[k]]) atomicMin(s_key[c_tgt[k]], c_key[k]);
@@ -591,4 +681,12 @@ void main() {
       wo.v[t * VBR_ZP_WARM + (pos - (T0 - VBR_ZP_WARM))] = v;
     }
   }
+#ifdef VBR_ZP_DBG
+  if (tid < VBR_ZP_DBG_N && s_dbg[tid] != 0u) {  // 64-bit add as (lo, hi) with carry
+    ZpU32RW g = ZpU32RW(pc.dbg);
+    const uint v = s_dbg[tid];
+    const uint old = atomicAdd(g.v[2u * tid], v);
+    if (old + v < old) atomicAdd(g.v[2u * tid + 1u], 1u);
+  }
+#endif
 }

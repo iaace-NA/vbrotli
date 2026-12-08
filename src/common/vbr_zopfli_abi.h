@@ -135,9 +135,18 @@
 #define VBR_ZP_WG 256u          // threads per workgroup of every zopfli_*.comp
 // Tile / warm-up sizes keep zopfli_dp.comp's shared memory under 32 KiB (portable Vulkan
 // limit; lavapipe): 3 x (DOMAIN + 4) node words + the domain bytes + a 16-bit cost table.
+// Diagnostic shader variants (ZopfliVariant, tests/zopfli/CMakeLists.txt) compile the zopfli_*.comp /
+// zp_tokhist.comp sources with other -DVBR_ZP_TILE / -DVBR_ZP_WARM / -DVBR_ZP_DOMAIN (W <= T); the
+// host only ever uses the defaults below plus a runtime ZopfliVariant geometry.
+#ifndef VBR_ZP_TILE
 #define VBR_ZP_TILE 2048u       // tile size T
+#endif
+#ifndef VBR_ZP_WARM
 #define VBR_ZP_WARM 128u        // warm-up prefix W
+#endif
+#ifndef VBR_ZP_DOMAIN
 #define VBR_ZP_DOMAIN 2176u     // T + W: largest DP domain (nodes 0..D)
+#endif
 #define VBR_ZP_MIN_LEN 4u       // shortest copy edge (= chunk size of the GPU DP)
 #define VBR_ZP_MAX_K 8u         // backward candidates per position
 #define VBR_ZP_LIT_MARGIN 2048u // pass-1 literal histogram window margin around a tile

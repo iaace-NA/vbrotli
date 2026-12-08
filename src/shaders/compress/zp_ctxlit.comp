@@ -1,0 +1,72 @@
+// DIAGNOSTIC ONLY (Milestone 7 Phase B q11 ablation, Compressor::Options::zopfli_litctx; never in
+// the default pipeline): context-aware literal statistics of a parse for the per-position literal
+// cost oracle (zp_ctxcost.comp -> zopfli_dp_lit). One thread per token k < num_tokens (block frame,
+// BrotliToken uvec4 as zp_tokhist.comp): every literal byte b at frame position x (absolute
+// A = abs_base + x) is counted per cost region r = (x / VBR_ZP_TILE) / region_tiles under the
+// RFC 7932 literal context c of (data[A - 1], data[A - 2]) in context mode `mode` (0..3; 4 = one
+// context, the order-0 control): ch[r * VBR_ZP_CH_STRIDE + c * 256 + b], the context total at
+// + 16384 + c, the order-0 histogram at + 16448 + b and its total at + 16704.
+// Push constants (56 bytes): vbr::ZpCtxLitPush (compressor.cpp).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_shared.h"
+#include "vbr_zopfli_abi.h"
+
+#define VBR_ZP_CH_STRIDE 16708u
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ZcTok {
+  uvec4 t[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer ZcU8 {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ZcU32 {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t tokens;
+  uint64_t lits;
+  uint64_t counts;  // x = num_tokens
+  uint64_t data;    // whole input (absolute positions)
+  uint64_t lut;     // uint8[4 * 512] RFC 7932 context lookup (PrefixCodeLUT::context_lut)
+  uint64_t ch;
+  uint abs_base;
+  uint region_tiles;
+  uint mode;
+  uint pad;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  const uint k = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u +
+                 gl_LocalInvocationID.x;
+  const uint nt = ZcU32(pc.counts).v[0];
+  if (k >= nt) return;
+  const uvec4 t = ZcTok(pc.tokens).t[k];
+  const uint lit_len = t.z & 0xFFFFu;
+  ZcU8 lits = ZcU8(pc.lits);
+  ZcU8 data = ZcU8(pc.data);
+  ZcU8 lut = ZcU8(pc.lut);
+  ZcU32 h = ZcU32(pc.ch);
+  for (uint i = 0u; i < lit_len; ++i) {
+    const uint x = t.x + i;
+    const uint A = pc.abs_base + x;
+    const uint b = uint(lits.v[t.y + i]);
+    uint c = 0u;
+    if (pc.mode < 4u) {
+      const uint p1 = A >= 1u ? uint(data.v[A - 1u]) : 0u;
+      const uint p2 = A >= 2u ? uint(data.v[A - 2u]) : 0u;
+      c = uint(lut.v[pc.mode * 512u + p1]) | uint(lut.v[pc.mode * 512u + 256u + p2]);
+    }
+    const uint base = ((x / VBR_ZP_TILE) / pc.region_tiles) * VBR_ZP_CH_STRIDE;
+    atomicAdd(h.v[base + c * 256u + b], 1u);
+    atomicAdd(h.v[base + 16384u + c], 1u);
+    atomicAdd(h.v[base + 16448u + b], 1u);
+    atomicAdd(h.v[base + 16704u], 1u);
+  }
+}

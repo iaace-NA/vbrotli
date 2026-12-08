@@ -120,6 +120,32 @@ class Compressor {
     // compress_batch: streams per wave (0 = default 8); always reduced to what fits the device
     // memory budget at the wave's largest stream (down to 1).
     uint32_t wave_size = 0;
+    // ---- Ablation / diagnostic knobs (Milestone 7 Phase B q11 ablation). 0 / false = the
+    // quality default, so a default Options produces the committed output bit for bit. ----
+    // Match-finder candidates per position (1..8; capped at the slot's K: 8, 4 for meta-blocks
+    // above 4 MiB).
+    uint32_t match_k = 0;
+    // q10 / q11 DP: candidate lengths above it get one edge instead of one per length, ring probes
+    // stop there (4..511; 0 = VBR_ZP_MAXZ_Q10 150 / VBR_ZP_MAXZ_Q11 325).
+    uint32_t max_zopfli_len = 0;
+    // q10 / q11 DP passes (1..3; 0 = 1 at q10, 2 at q11). Pass k > 1 uses the cost tables from the
+    // histograms of pass k - 1 (zopfli_costs, or zp_calcosts with pass2_mix).
+    uint32_t zopfli_passes = 0;
+    // ZopfliParser shader variant (vbr::ZopfliVariant; only the compiled combinations exist):
+    // DP tile / warm-up (0 = VBR_ZP_TILE / VBR_ZP_WARM; the default cost region of 128 x 2 KiB
+    // tiles is rescaled to the tile), NCACHE edges per lane (0 = 3), edge counters
+    // (BatchStats::zp_counters, vbr::ZopfliDpCounter).
+    uint32_t zopfli_tile = 0;
+    uint32_t zopfli_warm = 0;
+    uint32_t zopfli_ncache = 0;
+    bool zopfli_counters = false;
+    // Literal-cost ORACLE (diagnostic, q10 / q11 with >= 2 passes): DP passes >= 2 cost every
+    // literal edge per position from context statistics of the previous pass's literals
+    // (zp_ctxlit / zp_ctxcost -> zopfli_dp_lit): 0 = off (region order-0 tables), 1..4 = RFC 7932
+    // literal context mode 0..3 (LSB6, MSB6, UTF8, signed) with 64 contexts, 5 = one context (the
+    // order-0 control of the same code path). zopfli_litctx_alpha = prior weight (pseudo-counts).
+    uint32_t zopfli_litctx = 0;
+    float zopfli_litctx_alpha = 4.0f;
   };
 
   // Stage ids of Stats::stage_ms (profile only).
@@ -178,6 +204,7 @@ class Compressor {
     uint32_t split_steps = 0;   // block-split lock-step submissions (all jobs of a wave together)
     uint32_t cluster_steps = 0; // context-map clustering lock-step submissions
     double stage_ms[kNumStages] = {};  // GPU timestamps per stage (Options::profile)
+    uint64_t zp_counters[16] = {};     // Options::zopfli_counters (vbr::ZopfliDpCounter)
     struct Wave {
       uint32_t streams = 0;
       uint32_t max_n = 0;

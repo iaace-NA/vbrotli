@@ -38,3 +38,31 @@ function(vbr_add_shaders)
 
   add_custom_target(${VBR_SHADERS_TARGET} ALL DEPENDS ${_spvs})
 endfunction()
+
+# vbr_add_shader_variant(OUT_LIST <var> SOURCE <file> NAME <basename> DEFINES <-D...>...)
+#
+# Diagnostic variant of one .comp source compiled with extra preprocessor definitions into
+# ${VBR_SHADER_OUT_DIR}/<basename>.spv; appends the .spv path to <var> in the caller's scope
+# (the caller makes an ALL target depend on the list).
+function(vbr_add_shader_variant)
+  cmake_parse_arguments(V "" "OUT_LIST;SOURCE;NAME" "DEFINES" ${ARGN})
+  if(NOT V_OUT_LIST OR NOT V_SOURCE OR NOT V_NAME)
+    message(FATAL_ERROR "vbr_add_shader_variant: OUT_LIST, SOURCE and NAME are required")
+  endif()
+  get_filename_component(_abs_src "${V_SOURCE}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+  set(_spv "${VBR_SHADER_OUT_DIR}/${V_NAME}.spv")
+  set(_dep "${_spv}.d")
+  add_custom_command(
+    OUTPUT "${_spv}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${VBR_SHADER_OUT_DIR}"
+    COMMAND "${GLSLC}" --target-env=vulkan1.3 -O
+            -I "${PROJECT_SOURCE_DIR}/src/shaders/common"
+            -I "${PROJECT_SOURCE_DIR}/src/common"
+            ${V_DEFINES}
+            -MD -MF "${_dep}"
+            -o "${_spv}" "${_abs_src}"
+    DEPENDS "${_abs_src}"
+    DEPFILE "${_dep}"
+    COMMENT "glslc ${V_NAME} (variant) -> ${_spv}")
+  set(${V_OUT_LIST} ${${V_OUT_LIST}} "${_spv}" PARENT_SCOPE)
+endfunction()

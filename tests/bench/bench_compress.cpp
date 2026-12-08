@@ -61,6 +61,17 @@
 //            compress() calls as before
 //          --golden-write FILE / --golden-check FILE: sha256 + size of every GPU stream (+ input
 //            sha256) per (corpus, file, quality); check fails (exit 1) on any difference
+//          --copt KEY=VALUE (repeatable): vbr::Compressor::Options override for every GPU compression
+//            (ablation / diagnostic knobs: match_r, match_k, long_match_r, long_matches, max_zopfli_len,
+//            zopfli_passes, zopfli_region_tiles, zopfli_tile, zopfli_warm, zopfli_ncache, zopfli_counters,
+//            zopfli_litctx, zopfli_litctx_alpha,
+//            short_mask, calibrate_costs, calibrate_mix, pass2_mix, dictionary, block_split,
+//            context_modeling, distance_params, optimize_histograms); with --profile / counters a
+//            "[raw corpus qN]" stage line and a "[zpcount ...]" counter line per (corpus, quality) on stderr
+//          --dump-parse DIR (with --batch 1): per stream DIR/<corpus>_<file>_q<q>.{in,br,tok,lit} = input,
+//            GPU stream, Compressor::last_parse_output tokens + literals (offline re-encoding experiments)
+//          --match-filter: the match corpora keep only the streams inside --batch-range (so match-v4 +
+//            match-v5 = json-batch; use with --no-batch to skip the json-batch re-run)
 //
 // Device memory: every (corpus, quality) gets a fresh Compressor, match corpora run in ascending
 // stream size, and the Tier-2 verification decoder lives only per chunk, so the per-stream peak of
@@ -697,7 +708,42 @@ struct Opts {
   bool sync_stats = true;  // separate timed pass per stream (set_submission_timing)
   std::string golden_write, golden_check;
   bool golden_any() const { return !golden_write.empty() || !golden_check.empty(); }
+  // Ablation (Milestone 7 Phase B): Compressor::Options overrides (--copt key=value, repeatable)
+  // and --match-filter (match corpora keep only the streams inside --batch-range).
+  std::vector<std::pair<std::string, std::string>> copts;
+  bool match_filter = false;
+  std::string dump_parse;  // --dump-parse DIR (requires --batch 1)
 };
+
+// --copt key=value -> vbr::Compressor::Options (ablation / diagnostic knobs; see compressor.h).
+void apply_copts(const Opts& o, vbr::Compressor::Options& co) {
+  for (const auto& [k, v] : o.copts) {
+    const uint32_t u = uint32_t(std::stoul(v, nullptr, 0));
+    if (k == "match_r") co.match_r = u;
+    else if (k == "match_k") co.match_k = u;
+    else if (k == "long_match_r") co.long_match_r = u;
+    else if (k == "long_matches") co.long_matches = u != 0;
+    else if (k == "max_zopfli_len") co.max_zopfli_len = u;
+    else if (k == "zopfli_passes") co.zopfli_passes = u;
+    else if (k == "zopfli_region_tiles") co.zopfli_region_tiles = u;
+    else if (k == "zopfli_tile") co.zopfli_tile = u;
+    else if (k == "zopfli_warm") co.zopfli_warm = u;
+    else if (k == "zopfli_ncache") co.zopfli_ncache = u;
+    else if (k == "zopfli_counters") co.zopfli_counters = u != 0;
+    else if (k == "zopfli_litctx") co.zopfli_litctx = u;
+    else if (k == "zopfli_litctx_alpha") co.zopfli_litctx_alpha = std::stof(v);
+    else if (k == "short_mask") co.short_mask = u;
+    else if (k == "calibrate_costs") co.calibrate_costs = u != 0;
+    else if (k == "calibrate_mix") co.calibrate_mix = std::stof(v);
+    else if (k == "pass2_mix") co.pass2_mix = std::stof(v);
+    else if (k == "dictionary") co.dictionary = u != 0;
+    else if (k == "block_split") co.block_split = u != 0;
+    else if (k == "context_modeling") co.context_modeling = u != 0;
+    else if (k == "distance_params") co.distance_params = u != 0;
+    else if (k == "optimize_histograms") co.optimize_histograms = u != 0;
+    else throw std::invalid_argument("--copt: unknown key " + k);
+  }
+}
 
 std::vector<int> parse_qualities(const std::string& s) {
   std::vector<int> q;
@@ -751,6 +797,27 @@ class Bench {
   int failures = 0;
   std::vector<Row> rows;
   std::vector<Total> totals;
+
+  // Ablation diagnostics on stderr: raw per-stage GPU ms (BatchStats::stage_ms, --profile) and
+  // the zopfli_dp edge counters (--copt zopfli_counters=1) of a (corpus, quality) total.
+  void print_raw(const Total& t) const {
+    const C::BatchStats& b = t.bst;
+    if (b.streams == 0) return;
+    std::fprintf(stderr, "[raw %s q%d] streams %u MB %.3f wall_ms %.1f max_submit_ms %.1f |", t.corpus.c_str(),
+                 t.quality, b.streams, double(b.input_bytes) / 1e6, b.total_ms, b.max_submit_ms);
+    for (uint32_t k = 0; k < C::kNumStages; ++k) {
+      if (b.stage_ms[k] > 0.0) std::fprintf(stderr, " %s=%.1f", C::stage_name(k), b.stage_ms[k]);
+    }
+    std::fprintf(stderr, "\n");
+    if (b.zp_counters[0] != 0) {
+      static const char* names[16] = {"nodes", "edges", "over_nodes", "over_edges", "rounds", "over_rounds",
+                                      "cand_edges", "ring_edges", "short_edges", "edges_gt150", "chunks",
+                                      "long_edges", "nodes_r1", "nodes_r2", "nodes_r3", "nodes_r4p"};
+      std::fprintf(stderr, "[zpcount %s q%d]", t.corpus.c_str(), t.quality);
+      for (int k = 0; k < 16; ++k) std::fprintf(stderr, " %s=%llu", names[k], (unsigned long long)b.zp_counters[k]);
+      std::fprintf(stderr, "\n");
+    }
+  }
 
   void run_corpus(Corpus& c) {
     for (int q : o_.qualities) run_quality(c, q);
@@ -880,6 +947,7 @@ class Bench {
         a.split_steps += b.split_steps;
         a.cluster_steps += b.cluster_steps;
         for (uint32_t k = 0; k < C::kNumStages; ++k) a.stage_ms[k] += b.stage_ms[k];
+        for (uint32_t k = 0; k < 16; ++k) a.zp_counters[k] += b.zp_counters[k];
         if (tmp.profiled) {
           t.profiled = true;
           for (size_t c2 = 0; c2 < t.stages.size() && c2 < tmp.stages.size(); ++c2) t.stages[c2] += tmp.stages[c2];
@@ -891,6 +959,7 @@ class Bench {
     }
     (void)sub_base;
     rows.insert(rows.end(), std::make_move_iterator(sub.begin()), std::make_move_iterator(sub.end()));
+    print_raw(t);
     totals.push_back(std::move(t));
   }
 
@@ -904,6 +973,7 @@ class Bench {
     co.quality = q;
     co.lgwin = o_.lgwin;
     co.profile = o_.profile;
+    apply_copts(o_, co);
     try {
       (void)comp_->compress(w, co);
     } catch (const std::invalid_argument& e) {
@@ -1004,11 +1074,41 @@ class Bench {
     t_lat_ms += lat.ms;
   }
 
+  // --dump-parse DIR (with --batch 1): input, GPU stream and the parse the command encoder consumed
+  // (Compressor::last_parse_output; single-meta-block streams only) per stream, for offline
+  // re-encoding experiments: DIR/<corpus>_<file>_q<q>.{in,br,tok,lit}.
+  void dump_parse(std::span<const uint8_t> in, int q, const Row& row) {
+    std::vector<uint8_t> tok, lit;
+    comp_->last_parse_output(tok, lit);
+    const std::string base = o_.dump_parse + "/" + row.corpus + "_" + row.file + "_q" + std::to_string(q);
+    auto put = [&](const std::string& ext, const uint8_t* p, size_t n) {
+      std::ofstream f(base + ext, std::ios::binary | std::ios::trunc);
+      f.write(reinterpret_cast<const char*>(p), std::streamsize(n));
+      if (!f) throw std::runtime_error("cannot write " + base + ext);
+    };
+    put(".in", in.data(), in.size());
+    put(".br", row.br.data(), row.br.size());
+    put(".tok", tok.data(), tok.size());
+    put(".lit", lit.data(), lit.size());
+    // M5 entropy-coding statistics of the stream (Compressor::Stats), one text line.
+    const C::Stats& st = row.st;
+    const std::string line =
+        "block_types " + std::to_string(st.block_types[0]) + " " + std::to_string(st.block_types[1]) + " " +
+        std::to_string(st.block_types[2]) + " block_switches " + std::to_string(st.block_switches[0]) + " " +
+        std::to_string(st.block_switches[1]) + " " + std::to_string(st.block_switches[2]) + " lit_trees " +
+        std::to_string(st.lit_trees) + " npostfix_blocks " + std::to_string(st.npostfix_blocks) +
+        " ndirect_blocks " + std::to_string(st.ndirect_blocks) + " ctx_mode " + std::to_string(st.ctx_mode_blocks[0]) +
+        " " + std::to_string(st.ctx_mode_blocks[1]) + " " + std::to_string(st.ctx_mode_blocks[2]) + " " +
+        std::to_string(st.ctx_mode_blocks[3]) + " tokens " + std::to_string(st.tokens) + "\n";
+    put(".st", reinterpret_cast<const uint8_t*>(line.data()), line.size());
+  }
+
   void gpu_one(std::span<const uint8_t> in, int q, Row& row) {
     C::Options co;
     co.quality = q;
     co.lgwin = o_.lgwin;
     co.profile = o_.profile;
+    apply_copts(o_, co);
     try {
       const uint64_t before = ctx_.memory_in_use_bytes();
       ctx_.reset_sync_stats();
@@ -1036,6 +1136,7 @@ class Bench {
       }
       row.gpu = true;
       row.gpu_size = row.br.size();
+      if (!o_.dump_parse.empty()) dump_parse(in, q, row);
       if (o_.sync_stats) {  // separate timed pass: GPU timestamps around every submission
         ctx_.reset_sync_stats();
         ctx_.set_submission_timing(true);
@@ -1098,6 +1199,7 @@ class Bench {
     co.quality = q;
     co.lgwin = o_.lgwin;
     co.profile = o_.profile;
+    apply_copts(o_, co);
     co.wave_size = o_.wave;
     size_t big = 0;
     uint64_t bytes = 0;
@@ -1154,6 +1256,7 @@ class Bench {
     a.split_steps += bs.split_steps;
     a.cluster_steps += bs.cluster_steps;
     for (uint32_t k = 0; k < C::kNumStages; ++k) a.stage_ms[k] += bs.stage_ms[k];
+    for (uint32_t k = 0; k < 16; ++k) a.zp_counters[k] += bs.zp_counters[k];
     if (o_.profile) {
       t.profiled = true;
       const std::vector<double> v = stage_cols(bs.stage_ms, wall);
@@ -1254,21 +1357,28 @@ class Bench {
       std::vector<std::vector<uint8_t>> owned;
       owned.reserve(j - i);
       std::vector<std::span<const uint8_t>> data;
-      for (size_t k = i; k < j; ++k) data.push_back(load(c.files[k], c.packed, owned));
+      std::vector<Entry> fents;  // --match-filter: the chunk's entries that are kept
+      for (size_t k = i; k < j; ++k) {
+        const std::span<const uint8_t> in = load(c.files[k], c.packed, owned);
+        if (o_.match_filter && c.packed && (in.size() < o_.batch_lo || in.size() > o_.batch_hi)) continue;
+        data.push_back(in);
+        fents.push_back(c.files[k]);
+      }
       const size_t begin = rows.size();
       uint64_t chunk_bytes = 0;
       const bool waves = o_.wave > 1;
-      for (size_t k = i; k < j; ++k) {
-        const std::span<const uint8_t> in = data[k - i];
+      for (size_t k = 0; k < data.size(); ++k) {
+        const Entry& fe = fents[k];
+        const std::span<const uint8_t> in = data[k];
         chunk_bytes += in.size();
         Row r;
         r.corpus = c.name;
-        r.file = c.files[k].name;
+        r.file = fe.name;
         r.quality = q;
         r.mode = c.mode;
         r.in_size = in.size();
-        r.in_sha = c.files[k].sha;
-        r.cpu = cpu_one(in, c.files[k].sha, q, c.mode);
+        r.in_sha = fe.sha;
+        r.cpu = cpu_one(in, fe.sha, q, c.mode);
         if (!gpu_q) r.gpu_note = "n/a";
         else if (!waves) gpu_one(in, q, r);
         rows.push_back(std::move(r));
@@ -1318,7 +1428,7 @@ class Bench {
       }
       t.lib_ok += ok_lib;
       t.t2_ok += ok_t2;
-      cpu_mt(data, std::span<const Entry>(c.files).subspan(i, j - i), q, c.mode, t);
+      cpu_mt(data, std::span<const Entry>(fents), q, c.mode, t);
       if (c.distribution) {
         std::fprintf(stderr, "  streams %zu..%zu (%.1f MiB): gpu %zu, libbrotli-decode ok %zu, tier2 ok %zu\n",
                      i, j - 1, double(chunk_bytes) / 1048576.0, ngpu, ok_lib, ok_t2);
@@ -1327,6 +1437,7 @@ class Bench {
       cache_.save();
     }
     for (const Entry& e : c.files) t.invalid_utf8 += e.invalid_utf8;
+    print_raw(t);
     totals.push_back(std::move(t));
   }
 
@@ -2083,6 +2194,14 @@ int run(int argc, char** argv) {
       else if (a == "--no-sync-stats") o.sync_stats = false;
       else if (a == "--golden-write" && has) o.golden_write = argv[++i];
       else if (a == "--golden-check" && has) o.golden_check = argv[++i];
+      else if (a == "--copt" && has) {
+        const std::string kv = argv[++i];
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos) throw std::invalid_argument("--copt needs key=value");
+        o.copts.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+      }
+      else if (a == "--match-filter") o.match_filter = true;
+      else if (a == "--dump-parse" && has) o.dump_parse = argv[++i];
       else {
         std::fprintf(stderr, "unknown or incomplete option %s\n", a.c_str());
         return usage();

@@ -1,0 +1,62 @@
+// DIAGNOSTIC ONLY (Milestone 7 Phase B q11 ablation, Compressor::Options::zopfli_litctx; never in
+// the default pipeline): per-position literal costs for zopfli_dp_lit from the zp_ctxlit.comp
+// statistics. One thread per frame position p < n (absolute A = abs_base + p): byte b = data[A],
+// context c as zp_ctxlit, region r; with the region's context histogram h = ch[r][c][b], N its
+// total, and the smoothed order-0 prior q0 = (h0[b] + 0.5) / (N0 + 128):
+//   litc[p] = 256 * max(1, -log2((h + alpha * q0) / (N + alpha)))   (1/256 bit, <= 65535)
+// (at least one bit like libbrotli's SetCost; a Huffman code has no shorter symbols).
+// Push constants (48 bytes): vbr::ZpCtxCostPush (compressor.cpp).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_shared.h"
+#include "vbr_zopfli_abi.h"
+
+#define VBR_ZP_CH_STRIDE 16708u
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer ZcU8 {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ZcU32 {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t data;
+  uint64_t lut;
+  uint64_t ch;
+  uint64_t litc;   // uint32[n] (frame)
+  uint n;
+  uint abs_base;
+  uint region_tiles;
+  uint mode;
+  float alpha;
+  uint pad;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  const uint p = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u +
+                 gl_LocalInvocationID.x;
+  if (p >= pc.n) return;
+  ZcU8 data = ZcU8(pc.data);
+  ZcU8 lut = ZcU8(pc.lut);
+  ZcU32 h = ZcU32(pc.ch);
+  const uint A = pc.abs_base + p;
+  const uint b = uint(data.v[A]);
+  uint c = 0u;
+  if (pc.mode < 4u) {
+    const uint p1 = A >= 1u ? uint(data.v[A - 1u]) : 0u;
+    const uint p2 = A >= 2u ? uint(data.v[A - 2u]) : 0u;
+    c = uint(lut.v[pc.mode * 512u + p1]) | uint(lut.v[pc.mode * 512u + 256u + p2]);
+  }
+  const uint base = ((p / VBR_ZP_TILE) / pc.region_tiles) * VBR_ZP_CH_STRIDE;
+  const float q0 = (float(h.v[base + 16448u + b]) + 0.5) / (float(h.v[base + 16704u]) + 128.0);
+  const float hc = float(h.v[base + c * 256u + b]);
+  const float nc = float(h.v[base + 16384u + c]);
+  const float bits = max(1.0, -log2((hc + pc.alpha * q0) / (nc + pc.alpha)));
+  ZcU32(pc.litc).v[p] = uint(min(bits * 256.0 + 0.5, 65535.0));
+}
