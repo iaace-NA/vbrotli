@@ -46,13 +46,20 @@
 // The DP runs in chunks of VBR_BS_DP_CHUNK symbols with VBR_BS_DP_WARM symbols of warm-up on each
 // side (forward DP from zero costs, traceback from the end of the right warm-up).
 #define VBR_BS_DP_TMAX 32u
-#define VBR_BS_DP_CHUNK 2048u
+#define VBR_BS_DP_CHUNK 1024u
 #define VBR_BS_DP_WARM 512u
-#define VBR_BS_DP_SPAN 3072u         // VBR_BS_DP_CHUNK + 2 * VBR_BS_DP_WARM
+#define VBR_BS_DP_SPAN 2048u         // VBR_BS_DP_CHUNK + 2 * VBR_BS_DP_WARM
 #define VBR_BS_DP_WG 64u             // workgroup size of block_split_dp (one subgroup runs the DP)
 #define VBR_BS_DP_INF (1 << 28)      // bit cost of a symbol under an empty (dead) code
 #define VBR_BS_DPI_INIT 0u
 #define VBR_BS_DPI_COST 1u
+// block_split_dpfinal modes (labels -> blocks, in tiles of VBR_BS_DP_FTILE labels).
+#define VBR_BS_DP_FTILE 4096u
+#define VBR_BS_DPF_COUNT 0u          // grid: run starts per tile -> aux[t]
+#define VBR_BS_DPF_SCAN 1u           // single WG: exclusive scan of aux[0..ntiles), num_runs
+#define VBR_BS_DPF_EMIT 2u           // grid: run starts + raw codes, first run per code
+#define VBR_BS_DPF_TYPES 3u          // single WG: type ranks, estimate, fallback, histograms
+#define VBR_BS_DPF_LEN 4u            // grid over runs: lengths + type ids
 
 #ifdef __cplusplus
 namespace vbr {
@@ -135,14 +142,16 @@ struct BsDpDesc {
   uint64_t out_types;   // uint32_t[n]         type id per output block
   uint64_t out_hist;    // uint32_t[TMAX * A]  histogram per type
   uint64_t state;       // BsState
+  uint64_t aux;         // uint32_t[ntiles + 2 * TMAX]: per-tile run counts / offsets, then
+                        // first run per code, then type rank per code
   uint32_t n;           // symbols
   uint32_t alphabet;
   uint32_t nh;          // initial codes (2..TMAX)
   uint32_t stride;      // sample length (< n)
   uint32_t samples;     // nh initial samples + refining samples
   uint32_t nchunks;     // ceil(n / VBR_BS_DP_CHUNK)
+  uint32_t ntiles;      // ceil(n / VBR_BS_DP_FTILE)
   uint32_t pad0;
-  uint32_t pad1;
   int64_t switch_cost;  // C_switch, Q16 bits
 };
 
@@ -159,7 +168,7 @@ static_assert(sizeof(BsDesc) == 26 * 8 + 16 + 8, "BsDesc layout");
 static_assert(sizeof(BsState) == 64 + 24 + 16, "BsState layout");
 static_assert(sizeof(BsGroupState) == 16, "BsGroupState layout");
 static_assert(sizeof(BsPush) == 24, "BsPush layout");
-static_assert(sizeof(BsDpDesc) == 10 * 8 + 32 + 8, "BsDpDesc layout");
+static_assert(sizeof(BsDpDesc) == 11 * 8 + 32 + 8, "BsDpDesc layout");
 }  // namespace vbr
 #endif
 

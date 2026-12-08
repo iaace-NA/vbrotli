@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -79,7 +80,11 @@ struct BlockSplitter::Impl {
     ccompact = make("block_split_ccompact.spv");
     final = make("block_split_final.spv");
     dpinit = make("block_split_dpinit.spv");
-    dppass = make("block_split_dp.spv");
+    // The DP pass is one long serial loop per subgroup: wave32 reductions are cheaper where
+    // available (any subgroup size gives the same labels).
+    const uint32_t dp_sg = sg != 0 ? sg
+                           : (ctx.info().min_subgroup_size <= 32 && ctx.info().max_subgroup_size >= 32 ? 32u : 0u);
+    dppass = ctx.create_compute_pipeline(shader_path("block_split_dp.spv"), sizeof(BsPush), {}, dp_sg);
     dpclust = make("block_split_dpclust.spv");
     dpfinal = make("block_split_dpfinal.spv");
     const auto& tab = block_split_log2_table();
@@ -120,7 +125,7 @@ struct BlockSplitJob::Impl {
   };
   Scratch hist_b, cost_b, dirty_b, pdelta_b, pcombo_b, blist0_b, blist1_b, merges_b, parent_b,
       label_b, clist0_b, clist1_b, cmat_b, alive_b, rbest_b, rbestd_b, gstate_b, firstkey_b,
-      typeof_b, runlabel_b, outblocks_b, outtypes_b, outhist_b, dphist_b, dpins_b, dplabel_b;
+      typeof_b, runlabel_b, outblocks_b, outtypes_b, outhist_b, dphist_b, dpins_b, dplabel_b, dpaux_b;
   Buffer up_h, rb_h;  // host: desc + initial state upload / readback
 
   // Run parameters.
@@ -139,7 +144,7 @@ struct BlockSplitJob::Impl {
   bool dp = false;
   uint32_t dp_pre = 0, dp_post = 0, rb_cap = 0;
   VkDeviceSize dp_hist_bytes = 0;
-  uint32_t dp_samples = 0, dp_stride = 0, dp_nchunks = 0;
+  uint32_t dp_samples = 0, dp_stride = 0, dp_nchunks = 0, dp_ntiles = 0;
   bool labels_init_pending = false;
   uint32_t recorded = 0;
   uint32_t k = 0, bsel = 0, c = 0, csel = 0;
@@ -169,7 +174,7 @@ struct BlockSplitJob::Impl {
     return {&hist_b,   &cost_b,   &dirty_b,   &pdelta_b,  &pcombo_b,    &blist0_b,
             &blist1_b, &merges_b, &parent_b,  &label_b,   &clist0_b,    &clist1_b,
             &cmat_b,   &alive_b,  &rbest_b,   &rbestd_b,  &gstate_b,    &firstkey_b,
-            &typeof_b, &runlabel_b, &outblocks_b, &outtypes_b, &outhist_b, &dphist_b, &dpins_b, &dplabel_b};
+            &typeof_b, &runlabel_b, &outblocks_b, &outtypes_b, &outhist_b, &dphist_b, &dpins_b, &dplabel_b, &dpaux_b};
   }
 
   const Buffer& ensure(Scratch& s, VkDeviceSize bytes) {
@@ -564,6 +569,7 @@ bool BlockSplitJob::Impl::start_dp(VkDeviceAddress sym_addr, const BlockSplitOpt
   const uint32_t per_code = lit ? 544u : cmd ? 530u : 544u;
   const uint32_t stride = lit ? 70u : 40u;
   const uint32_t max_codes = std::clamp<uint32_t>(opts.dp_max_codes, 2u, VBR_BS_DP_TMAX);
+  if (cswitch >= (int64_t(1) << 24)) throw std::invalid_argument("block split: DP switch cost must be < 2^24 (Q16)");
   const uint32_t nh = std::min(n / per_code + 1u, max_codes);
   if (nh < 2 || n <= stride + 1) return false;
   dp = true;
@@ -594,6 +600,9 @@ bool BlockSplitJob::Impl::start_dp(VkDeviceAddress sym_addr, const BlockSplitOpt
   d.stride = stride;
   d.samples = uint32_t(samples);
   d.nchunks = (n + VBR_BS_DP_CHUNK - 1) / VBR_BS_DP_CHUNK;
+  d.ntiles = (n + VBR_BS_DP_FTILE - 1) / VBR_BS_DP_FTILE;
+  d.aux = ensure(dpaux_b, (VkDeviceSize(d.ntiles) + 2 * VBR_BS_DP_TMAX) * 4).address;
+  dp_ntiles = d.ntiles;
   d.switch_cost = cswitch;
   static_assert(sizeof(BsDpDesc) <= sizeof(BsDesc), "desc buffer holds either descriptor");
   BsState st0{};
@@ -606,7 +615,7 @@ bool BlockSplitJob::Impl::start_dp(VkDeviceAddress sym_addr, const BlockSplitOpt
 
   // Readback: state | out_blocks[2 * cap] | out_types[cap] | out_hist; a longer block list is
   // re-read in a second step (kDpMore).
-  rb_cap = std::min<uint32_t>(n, std::max<uint32_t>(4096u, n / 32u));
+  rb_cap = std::min<uint32_t>(n, std::max<uint32_t>(1024u, n / 64u));
   rb_gstate = align16(sizeof(BsState));
   rb_blocks = rb_gstate;
   rb_types = rb_blocks + align16(VkDeviceSize(rb_cap) * 8);
@@ -661,8 +670,15 @@ void BlockSplitJob::Impl::record_dp(VkCommandBuffer cmd) {
     cs_barrier(cmd);
     cur ^= 1u;
   }
-  const BsPush pf = push(0, cur);
-  Context::cmd_dispatch(cmd, sp.dpfinal, &pf, 1);
+  const uint32_t final_modes[5] = {VBR_BS_DPF_COUNT, VBR_BS_DPF_SCAN, VBR_BS_DPF_EMIT, VBR_BS_DPF_TYPES, VBR_BS_DPF_LEN};
+  for (uint32_t fm : final_modes) {
+    const BsPush pf = push(fm, cur);
+    const uint32_t groups = fm == VBR_BS_DPF_SCAN || fm == VBR_BS_DPF_TYPES ? 1u
+                            : fm == VBR_BS_DPF_LEN ? groups_for((uint64_t(n) + VBR_BS_WG - 1) / VBR_BS_WG)
+                                                   : groups_for(dp_ntiles);
+    Context::cmd_dispatch(cmd, sp.dpfinal, &pf, groups);
+    cs_barrier(cmd);
+  }
   Context::cmd_barrier(cmd);
   record_dp_readback(cmd, rb_cap);
 }
@@ -771,7 +787,7 @@ void BlockSplitJob::memory_report(std::vector<std::pair<std::string, uint64_t>>&
   static const char* names[] = {"hist", "cost", "dirty", "pdelta", "pcombo", "blist0", "blist1",
                                 "merges", "parent", "label", "clist0", "clist1", "cmat", "alive",
                                 "rbest", "rbestd", "gstate", "firstkey", "typeof", "runlabel",
-                                "outblocks", "outtypes", "outhist", "dphist", "dpins", "dplabel"};
+                                "outblocks", "outtypes", "outhist", "dphist", "dpins", "dplabel", "dpaux"};
   const std::vector<Impl::Scratch*> sc = impl_->all_scratch();
   for (size_t i = 0; i < sc.size(); ++i) out.emplace_back(prefix + names[i], sc[i]->buf.size);
   out.emplace_back(prefix + "host_up", impl_->up_h.size);

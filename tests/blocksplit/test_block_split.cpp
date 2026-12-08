@@ -421,7 +421,7 @@ bool reference_dp_split(const std::vector<uint16_t>& symv, uint32_t A, int64_t c
           }
         }
         int32_t S = int32_t(cswitch);
-        if (gi < 2000) S = int32_t((cswitch * int64_t(154000 + 7 * gi)) / 200000);
+        if (gi < 2000) S = int32_t(((uint32_t(cswitch) >> 8) * (50463u + (2294u * gi) / 1000u)) >> 8);
         uint32_t mask = 0;
         for (uint32_t k = 0; k < T; ++k) {
           cost[k] -= mn;
@@ -743,6 +743,7 @@ int main(int argc, char** argv) {
         {1u << 21, 520, 20, 100, 100000},  {1u << 22, 256, 300, 100, 100000},
         {1u << 22, 704, 300, 100, 100000}, {1u << 21, 256, 40, 100, 2000},
         {1u << 21, 256, 8, 20000, 100000}, {1u << 22, 520, 300, 100, 3000},
+        {1u << 20, 256, 40, 20, 200}, {1u << 18, 256, 6, 4, 24},  // short blocks (DP: long block list readback)
     };
     for (const Syn& s : syn) {
       cases.push_back({"synthetic D=" + std::to_string(s.D) + " seg=" + std::to_string(s.minseg) + ".." +
@@ -800,10 +801,11 @@ int main(int argc, char** argv) {
       const uint32_t def = ctx->info().subgroup_size;
       for (uint32_t sg = std::max(4u, ctx->info().min_subgroup_size); sg <= ctx->info().max_subgroup_size && sg <= 128;
            sg *= 2) {
-        if (sg == def) continue;
         vbr::BlockSplitter bs_sg(*ctx, sg);
         std::printf("-- required subgroup size %u --\n", sg);
+        // (the DP pass pins its own subgroup size by default, so the default size is rerun too)
         for (const Case& tc : cases) {
+          if (sg == def) break;
           if (!selected_case(tc.name, only)) continue;
           if (tc.sym.size() > (size_t(1) << 21) && tc.name.find("D=300") == std::string::npos) continue;
           check_case(bs_sg, tc, true);

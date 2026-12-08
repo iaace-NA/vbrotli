@@ -6,8 +6,8 @@
 // [s0, e1) = [max(0, c0 - WARM), min(n, c1 + WARM)). Subgroup 0 runs libbrotli's FindBlocks
 // forward loop over the span (lane l holds codes k = r * SubgroupSize + l):
 //   cost[k] += ins[sym * TMAX + k]; min / argmin (lowest k) over k; cost[k] -= min;
-//   if cost[k] >= S: cost[k] = S, switch bit k   (S = C_switch, 0.77 + 0.07 * i / 2000 of it for
-//   the global positions i < 2000)
+//   if cost[k] >= S: cost[k] = S, switch bit k   (S = C_switch; for the global positions i < 2000
+//   ((C >> 8) * (50463 + 2294 * i / 1000)) >> 8, libbrotli's 0.77 + 0.07 * i / 2000 in Q16)
 // keeping the switch mask and argmin per position in shared memory; then one invocation traces
 // back from e1 - 1 (start at the argmin, switch to the position's argmin where its bit is set).
 // The owned labels go to labels[] and into the histograms of the other set (atomics).
@@ -33,9 +33,63 @@ layout(buffer_reference, std430, buffer_reference_align = 1) buffer U8Ref {
 // Codes per lane: TMAX / smallest supported subgroup size (4).
 #define DP_ROWS 8u
 
-shared uint sh_sw[VBR_BS_DP_SPAN];
-shared uint8_t sh_bid[VBR_BS_DP_SPAN];
-shared uint8_t sh_lab[VBR_BS_DP_CHUNK];
+// The forward loop runs in groups of DP_PF steps past len (results there are unused).
+shared uint sh_sw[VBR_BS_DP_SPAN + 128u];
+shared uint8_t sh_bid[VBR_BS_DP_SPAN + 128u];
+shared uint sh_sym[VBR_BS_DP_SPAN / 2u + 8u];
+
+#define DP_PF 8u
+// Costs of symbol sv.
+#define DP_LOAD(q, sv)                                                                       \
+  {                                                                                          \
+    const uint s_ = (sv);                                                                    \
+    for (uint r = 0u; r < DP_ROWS; ++r) {                                                    \
+      const uint k = r * SG + lane;                                                          \
+      q[r] = (r < rows && k < VBR_BS_DP_TMAX) ? ins.v[s_ * VBR_BS_DP_TMAX + min(k, VBR_BS_DP_TMAX - 1u)] : 0; \
+    }                                                                                        \
+  }
+// One FindBlocks step at span position i with the symbol's costs q. The minimum and its lowest
+// code come from one reduction of (min(cost, 2^25) << 5 | k) (live costs stay below 2^23).
+#define DP_STEP(q, i)                                                                        \
+  {                                                                                          \
+    const uint gi_ = s0 + (i);                                                               \
+    int key_ = 0x7FFFFFFF;                                                                   \
+    for (uint r = 0u; r < DP_ROWS; ++r) {                                                    \
+      const uint k = r * SG + lane;                                                          \
+      if (r < rows && k < VBR_BS_DP_TMAX) {                                                  \
+        cost[r] += q[r];                                                                     \
+        key_ = min(key_, (min(cost[r], 1 << 25) << 5) | int(k));                             \
+      }                                                                                      \
+    }                                                                                        \
+    key_ = subgroupMin(key_);                                                                \
+    const int mn_ = key_ >> 5;                                                               \
+    /* libbrotli's cheaper switches at the start: C * (0.77 + 0.07 * i / 2000), in Q16 */     \
+    const int S_ = gi_ < 2000u ? int(((cs_ >> 8u) * (50463u + (2294u * gi_) / 1000u)) >> 8u)  \
+                               : int(cs_);                                                   \
+    uint bits_ = 0u;                                                                         \
+    for (uint r = 0u; r < DP_ROWS; ++r) {                                                    \
+      const uint k = r * SG + lane;                                                          \
+      if (r < rows && k < VBR_BS_DP_TMAX) {                                                  \
+        cost[r] -= mn_;                                                                      \
+        if (cost[r] >= S_) {                                                                 \
+          cost[r] = S_;                                                                      \
+          bits_ |= 1u << k;                                                                  \
+        }                                                                                    \
+      }                                                                                      \
+    }                                                                                        \
+    /* rows == 1 (subgroups >= 32): code k = lane, the mask is a ballot */                   \
+    bits_ = rows == 1u ? subgroupBallot(bits_ != 0u).x : subgroupOr(bits_);                  \
+    /* lane (i mod SG) keeps the step's result; all lanes store at once every SG steps */  \
+    const uint slot_ = (i) & (SG - 1u);                                                      \
+    my_sw = lane == slot_ ? bits_ : my_sw;                                                   \
+    my_bid = lane == slot_ ? uint(key_ & 31) : my_bid;                                       \
+    if (SG < DP_PF && slot_ == SG - 1u) DP_FLUSH((i) - slot_);                               \
+  }
+#define DP_FLUSH(base)                                                                       \
+  {                                                                                          \
+    sh_sw[(base) + lane] = my_sw;                                                            \
+    sh_bid[(base) + lane] = uint8_t(my_bid);                                                 \
+  }
 
 void main() {
   const uint lid = gl_LocalInvocationID.x;
@@ -57,98 +111,94 @@ void main() {
     const uint w0 = c0 - s0;
     const uint w1 = c1 - s0;
     barrier();
+    // Symbols of the span -> shared memory (two per uint), so the DP loop only waits on the
+    // cost-table loads, which are issued DP_PF steps ahead.
+    for (uint j = lid; j < VBR_BS_DP_SPAN / 2u + 8u; j += VBR_BS_DP_WG) {
+      const uint a = 2u * j < len ? min(uint(sym.v[min(s0 + 2u * j, n - 1u)]), A - 1u) : 0u;
+      const uint b = 2u * j + 1u < len ? min(uint(sym.v[min(s0 + 2u * j + 1u, n - 1u)]), A - 1u) : 0u;
+      sh_sym[j] = a | (b << 16);
+    }
+    barrier();
     if (gl_SubgroupID == 0u) {
       const uint SG = gl_SubgroupSize;
       const uint lane = gl_SubgroupInvocationID;
       const uint rows = (VBR_BS_DP_TMAX + SG - 1u) / SG;
       int cost[DP_ROWS];
-      int nins[DP_ROWS];  // costs of the next symbol (loaded one step ahead)
-      {
-        const uint s = min(uint(sym.v[s0]), A - 1u);
-        for (uint r = 0u; r < DP_ROWS; ++r) {
-          cost[r] = 0;
-          const uint k = r * SG + lane;
-          nins[r] = (r < rows && k < VBR_BS_DP_TMAX) ? ins.v[s * VBR_BS_DP_TMAX + min(k, VBR_BS_DP_TMAX - 1u)] : 0;
-        }
+      int q0[DP_ROWS], q1[DP_ROWS], q2[DP_ROWS], q3[DP_ROWS], q4[DP_ROWS], q5[DP_ROWS], q6[DP_ROWS],
+          q7[DP_ROWS];
+      for (uint r = 0u; r < DP_ROWS; ++r) cost[r] = 0;
+      const uint cs_ = uint(cswitch);  // < 2^24 (host)
+      uint my_sw = 0u, my_bid = 0u;
+      // Symbols of the next group of DP_PF steps: one 16-byte shared load (aligned, padded).
+      uvec4 sy = uvec4(sh_sym[0], sh_sym[1], sh_sym[2], sh_sym[3]);
+      DP_LOAD(q0, sy.x & 0xFFFFu);
+      DP_LOAD(q1, sy.x >> 16u);
+      DP_LOAD(q2, sy.y & 0xFFFFu);
+      DP_LOAD(q3, sy.y >> 16u);
+      DP_LOAD(q4, sy.z & 0xFFFFu);
+      DP_LOAD(q5, sy.z >> 16u);
+      DP_LOAD(q6, sy.w & 0xFFFFu);
+      DP_LOAD(q7, sy.w >> 16u);
+      for (uint i = 0u; i < len; i += DP_PF) {
+        const uint g = min(i + DP_PF, VBR_BS_DP_SPAN) >> 1u;
+        sy = uvec4(sh_sym[g], sh_sym[g + 1u], sh_sym[g + 2u], sh_sym[g + 3u]);
+        DP_STEP(q0, i);
+        DP_LOAD(q0, sy.x & 0xFFFFu);
+        DP_STEP(q1, i + 1u);
+        DP_LOAD(q1, sy.x >> 16u);
+        DP_STEP(q2, i + 2u);
+        DP_LOAD(q2, sy.y & 0xFFFFu);
+        DP_STEP(q3, i + 3u);
+        DP_LOAD(q3, sy.y >> 16u);
+        DP_STEP(q4, i + 4u);
+        DP_LOAD(q4, sy.z & 0xFFFFu);
+        DP_STEP(q5, i + 5u);
+        DP_LOAD(q5, sy.z >> 16u);
+        DP_STEP(q6, i + 6u);
+        DP_LOAD(q6, sy.w & 0xFFFFu);
+        DP_STEP(q7, i + 7u);
+        DP_LOAD(q7, sy.w >> 16u);
+        // Group of DP_PF steps done: flush when it completes a subgroup-sized slot block.
+        if (SG >= DP_PF && ((i + DP_PF) & (SG - 1u)) == 0u) DP_FLUSH(i + DP_PF - SG);
       }
-      uint nsym = uint(sym.v[min(s0 + 1u, n - 1u)]);
-      for (uint i = 0u; i < len; ++i) {
-        const uint gi = s0 + i;
-        int cins[DP_ROWS];
-        const uint s1 = min(nsym, A - 1u);
-        nsym = uint(sym.v[min(gi + 2u, n - 1u)]);
-        for (uint r = 0u; r < DP_ROWS; ++r) {
-          cins[r] = nins[r];
-          const uint k = r * SG + lane;
-          nins[r] = (r < rows && k < VBR_BS_DP_TMAX) ? ins.v[s1 * VBR_BS_DP_TMAX + min(k, VBR_BS_DP_TMAX - 1u)] : 0;
-        }
-        int lm = 0x7FFFFFFF;
-        for (uint r = 0u; r < DP_ROWS; ++r) {
-          const uint k = r * SG + lane;
-          if (r < rows && k < VBR_BS_DP_TMAX) {
-            cost[r] += cins[r];
-            lm = min(lm, cost[r]);
-          }
-        }
-        const int mn = subgroupMin(lm);
-        uint lk = VBR_BS_NONE;
-        for (uint r = 0u; r < DP_ROWS; ++r) {
-          const uint k = r * SG + lane;
-          if (r < rows && k < VBR_BS_DP_TMAX && cost[r] == mn && lk == VBR_BS_NONE) lk = k;
-        }
-        const uint am = subgroupMin(lk);
-        int S = int(cswitch);
-        if (gi < 2000u) S = int((cswitch * int64_t(154000u + 7u * gi)) / int64_t(200000));
-        uint bits = 0u;
-        for (uint r = 0u; r < DP_ROWS; ++r) {
-          const uint k = r * SG + lane;
-          if (r < rows && k < VBR_BS_DP_TMAX) {
-            cost[r] -= mn;
-            if (cost[r] >= S) {
-              cost[r] = S;
-              bits |= 1u << k;
-            }
-          }
-        }
-        const uint mask = subgroupOr(bits);
-        if (lane == 0u) {
-          sh_sw[i] = mask;
-          sh_bid[i] = uint8_t(am);
-        }
+      if (SG >= DP_PF && ((len + DP_PF - 1u) / DP_PF * DP_PF & (SG - 1u)) != 0u) {
+        // Last partial slot block (the lanes past it store stale results past len, never read).
+        const uint end = (len + DP_PF - 1u) / DP_PF * DP_PF;
+        DP_FLUSH(end - (end & (SG - 1u)));
       }
     }
     barrier();
     if (lid == 0u) {
-      // Labels of the owned positions go to sh_lab (sh_sw / sh_bid stay read-only, so the loads
-      // do not depend on the walk and are issued in groups of 4).
+      // The labels of the owned positions replace their argmin in sh_bid behind the walk; the
+      // loads do not depend on the walk and are issued in groups of 4.
       uint i = len - 1u;
       uint cur = uint(sh_bid[i]);
-      if (i < w1) sh_lab[i - w0] = uint8_t(cur);
+      if (i < w1) sh_bid[i] = uint8_t(cur);
       while (i >= w0 + 4u) {
         const uint m3 = sh_sw[i - 1u], m2 = sh_sw[i - 2u], m1 = sh_sw[i - 3u], m0 = sh_sw[i - 4u];
         const uint b3 = uint(sh_bid[i - 1u]), b2 = uint(sh_bid[i - 2u]), b1 = uint(sh_bid[i - 3u]),
                    b0 = uint(sh_bid[i - 4u]);
         cur = ((m3 >> cur) & 1u) != 0u ? b3 : cur;
-        if (i - 1u < w1) sh_lab[i - 1u - w0] = uint8_t(cur);
+        if (i - 1u < w1) sh_bid[i - 1u] = uint8_t(cur);
         cur = ((m2 >> cur) & 1u) != 0u ? b2 : cur;
-        if (i - 2u < w1) sh_lab[i - 2u - w0] = uint8_t(cur);
+        if (i - 2u < w1) sh_bid[i - 2u] = uint8_t(cur);
         cur = ((m1 >> cur) & 1u) != 0u ? b1 : cur;
-        if (i - 3u < w1) sh_lab[i - 3u - w0] = uint8_t(cur);
+        if (i - 3u < w1) sh_bid[i - 3u] = uint8_t(cur);
         cur = ((m0 >> cur) & 1u) != 0u ? b0 : cur;
-        if (i - 4u < w1) sh_lab[i - 4u - w0] = uint8_t(cur);
+        if (i - 4u < w1) sh_bid[i - 4u] = uint8_t(cur);
         i -= 4u;
       }
       while (i > w0) {
         --i;
         if (((sh_sw[i] >> cur) & 1u) != 0u) cur = uint(sh_bid[i]);
-        if (i < w1) sh_lab[i - w0] = uint8_t(cur);
+        if (i < w1) sh_bid[i] = uint8_t(cur);
       }
     }
     barrier();
     for (uint i = w0 + lid; i < w1; i += VBR_BS_DP_WG) {
-      const uint k = min(uint(sh_lab[i - w0]), VBR_BS_DP_TMAX - 1u);
+      const uint k = min(uint(sh_bid[i]), VBR_BS_DP_TMAX - 1u);
       labels.v[s0 + i] = uint8_t(k);
-      const uint s = min(uint(sym.v[s0 + i]), A - 1u);
+      const uint s = (sh_sym[i >> 1u] >> ((i & 1u) * 16u)) & 0xFFFFu;
       atomicAdd(nxt.v[k * A + s], 1u);
     }
   }
