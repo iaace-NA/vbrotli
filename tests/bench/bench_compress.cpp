@@ -42,8 +42,20 @@
 // Options: --quality 9,10,11  --only SUBSTR (corpus or file name)  --max-bytes N  --no-silesia
 //          --no-web  --no-match  --synthetic  --silesia-dir DIR  --web-dir DIR  --match-dir DIR
 //          --match-sample N  --mode generic|text  --lgwin N  --iters N  --profile  --no-tier2
-//          --threads N  --chunk-mib N  --cpu-cache FILE  --csv FILE
+//          --threads 8,16 (list; one parallel libbrotli baseline per N)  --chunk-mib N
+//          --cpu-cache FILE  --csv FILE  --no-batch  --batch-range LO-HI (KiB, default 150-800):
+//            corpus "json-batch" = the (sampled) match-v4 + match-v5 streams whose packed size is in
+//            [LO, HI] KiB, reported like the match corpora plus a whole-batch MB/s headline
 //          --validation (enable the Vulkan validation layer; off by default for timing)
+//          --sync-stats (default) / --no-sync-stats: a second, timed compress() per stream with
+//            Context::set_submission_timing(true) -> GPU execution / sync overhead / host split and
+//            round trips (vbr::SyncStats); every MB/s figure comes from the first, untimed pass
+//          --golden-write FILE / --golden-check FILE: sha256 + size of every GPU stream (+ input
+//            sha256) per (corpus, file, quality); check fails (exit 1) on any difference
+//
+// Device memory: every (corpus, quality) gets a fresh Compressor, match corpora run in ascending
+// stream size, and the Tier-2 verification decoder lives only per chunk, so the per-stream peak of
+// Context::memory_in_use_bytes() above the post-constructor level is the stream's own working set.
 #include "brotli_oracle.h"
 #include "compressor.h"
 #include "gpu_tables.h"
@@ -58,6 +70,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -161,6 +174,7 @@ struct Corpus {
   std::vector<Entry> files;
   bool packed = false;        // match corpus (load + pack per chunk)
   bool distribution = false;  // print a distribution table instead of per-file rows
+  bool batch = false;         // json-batch: + whole-batch throughput headline
   int mode = BROTLI_MODE_GENERIC;
 };
 
@@ -249,6 +263,20 @@ std::vector<uint8_t> pack_match(std::span<const uint8_t> s, std::span<const uint
   json_quote(out, t);
   out.push_back('}');
   return out;
+}
+
+// Length of JSON.stringify({ s, t }) for the two files (read-only), without building it.
+uint64_t packed_size(const fs::path& m, const fs::path& t) {
+  uint64_t n = 15;  // {"s":"" ,"t":"" }
+  for (const fs::path& p : {m, t}) {
+    const std::vector<uint8_t> d = read_file(p);
+    n += d.size();
+    for (const uint8_t c : d) {
+      if (c == '"' || c == '\\' || c == 0x08 || c == 0x0C || c == 0x0A || c == 0x0D || c == 0x09) n += 1;
+      else if (c < 0x20) n += 5;
+    }
+  }
+  return n;
 }
 
 // Strict UTF-8 (no overlongs, no surrogates, <= U+10FFFF).
@@ -381,6 +409,9 @@ void scan_match(const std::string& dir, size_t sample, Corpus& v4, Corpus& v5,
       e.est = p.sz + p.sz / 4 + 16;
       c.files.push_back(std::move(e));
     }
+    // Ascending size (the per-stream device-memory numbers rely on it, see print_sizing).
+    std::stable_sort(c.files.begin(), c.files.end(),
+                     [](const Entry& a, const Entry& b) { return a.est < b.est; });
     if (sample > 0) {
       std::snprintf(buf, sizeof(buf), "%s: --match-sample %zu -> %zu of %zu pairs", c.name.c_str(),
                     sample, take, n);
@@ -521,69 +552,71 @@ class CpuCache {
 };
 
 // ---- stage groups ------------------------------------------------------------------------------
+// Grouped by Compressor::stage_name (the q10/q11 work keeps adding stages); a name that matches no
+// group gets its own column. The mapping is printed with the stage tables.
 using C = vbr::Compressor;
-struct Group {
-  const char* name;
-  std::vector<uint32_t> stages;
-  int host;  // 0: none, 1: Stats::split_ms, 2: Stats::cluster_ms
-};
-const std::vector<Group>& groups() {
-  static const std::vector<Group> g = {
-      {"match-find", {C::kStIndex, C::kStCands}, 0},
-      {"dict-match", {C::kStDict}, 0},
-      {"parse/DP", {C::kStScore, C::kStParse, C::kStTokFix}, 0},
-      {"cmd-encode", {C::kStCmdEnc}, 0},
-      {"analysis", {C::kStAnalysis}, 0},
-      {"block-split", {}, 1},
-      {"clustering", {}, 2},  // cluster_ms includes the kStCtxHist submission
-      {"Huffman/trees", {C::kStHist, C::kStHuffman, C::kStTrees}, 0},
-      {"emit/bitpack",
-       {C::kStEmit, C::kStEmitLit, C::kStBitpack, C::kStBlockFin, C::kStLayout, C::kStConcat},
-       0},
-  };
+const std::vector<std::string>& group_names() {
+  static const std::vector<std::string> g = {
+      "match-find", "longer-match", "dict-match", "parse / Zopfli DP", "cmd-encode / analysis",
+      "block-split + cluster", "Huffman / trees / rle-opt", "emit / bitpack"};
   return g;
 }
-// Stages not covered by any group (printed by Compressor::stage_name).
+constexpr int kGrpSplitCluster = 5;  // + Stats::split_ms + Stats::cluster_ms (host wall times)
+constexpr int kInCluster = -2;       // stage runs inside the cluster_ms window: not added again
+constexpr int kUnknown = -1;
+int stage_group(const std::string& n) {
+  auto has = [&](const char* k) { return n.find(k) != std::string::npos; };
+  if (has("lmatch") || has("lkeys") || has("merge") || has("zp_l") || has("long match")) return 1;
+  if (n == "ctx hist") return kInCluster;
+  if (n == "index" || n == "candidates") return 0;
+  if (has("dict")) return 2;
+  if (n == "score" || has("parse") || n == "tokfix" || has("zopfli") || has("zp_") || has("cost")) return 3;
+  if (has("cmd encode") || n == "analysis") return 4;
+  if (has("hist") || has("huffman") || has("tree") || has("rle")) return 6;
+  if (has("emit") || n == "bitpack" || n == "blockfin" || n == "layout" || n == "concat") return 7;
+  return kUnknown;
+}
 const std::vector<uint32_t>& unknown_stages() {
   static const std::vector<uint32_t> u = [] {
-    std::vector<bool> known(C::kNumStages, false);
-    known[C::kStCtxHist] = true;  // inside cluster_ms
-    for (const Group& g : groups()) {
-      for (uint32_t s : g.stages) known[s] = true;
-    }
     std::vector<uint32_t> r;
     for (uint32_t s = 0; s < C::kNumStages; ++s) {
-      if (!known[s]) r.push_back(s);
+      if (stage_group(C::stage_name(s)) == kUnknown) r.push_back(s);
     }
     return r;
   }();
   return u;
 }
-size_t num_cols() { return groups().size() + unknown_stages().size() + 1; }  // + other/host
+size_t num_cols() { return group_names().size() + unknown_stages().size() + 1; }  // + other/host
 std::vector<std::string> col_names() {
-  std::vector<std::string> n;
-  for (const Group& g : groups()) n.push_back(g.name);
+  std::vector<std::string> n = group_names();
   for (uint32_t s : unknown_stages()) n.push_back(C::stage_name(s));
   n.push_back("other/host");
   return n;
 }
+std::string stage_mapping() {
+  std::string m;
+  for (uint32_t s = 0; s < C::kNumStages; ++s) {
+    const int g = stage_group(C::stage_name(s));
+    m += std::string(s ? "; " : "") + C::stage_name(s) + " -> " +
+         (g >= 0 ? group_names()[size_t(g)] : g == kInCluster ? "(inside cluster_ms)" : "own column");
+  }
+  return m;
+}
 std::vector<double> stage_cols(const C::Stats& st, double total_ms) {
-  std::vector<double> v;
+  const size_t ng = group_names().size();
+  std::vector<double> v(num_cols(), 0.0);
+  v[kGrpSplitCluster] = st.split_ms + st.cluster_ms;
+  size_t u = 0;
+  for (uint32_t s = 0; s < C::kNumStages; ++s) {
+    const int g = stage_group(C::stage_name(s));
+    if (g >= 0) v[size_t(g)] += st.stage_ms[s];
+    else if (g == kUnknown) v[ng + u++] += st.stage_ms[s];
+  }
   double sum = 0.0;
-  for (const Group& g : groups()) {
-    double x = g.host == 1 ? st.split_ms : g.host == 2 ? st.cluster_ms : 0.0;
-    for (uint32_t s : g.stages) x += st.stage_ms[s];
-    v.push_back(x);
-    sum += x;
-  }
-  for (uint32_t s : unknown_stages()) {
-    v.push_back(st.stage_ms[s]);
-    sum += st.stage_ms[s];
-  }
-  v.push_back(total_ms - sum);
+  for (size_t k = 0; k + 1 < v.size(); ++k) sum += v[k];
+  v.back() = total_ms - sum;
   return v;
 }
-
 
 // ---- results -----------------------------------------------------------------------------------
 struct Row {
@@ -600,6 +633,16 @@ struct Row {
   std::vector<uint8_t> br;   // GPU stream (kept until the chunk's Tier-2 verification)
   std::string v_lib = "n/a", v_t2 = "n/a";
   std::vector<double> stages;  // profile only
+  // Untimed (headline) pass: host blocks on the GPU and device memory.
+  vbr::SyncStats sync0{};
+  uint64_t ws_bytes = 0;     // peak in-use during compress - in-use right after the Compressor ctor
+  uint64_t delta_bytes = 0;  // peak in-use during compress - in-use right before this compress
+  // --sync-stats timed pass (set_submission_timing(true)).
+  bool timed = false;
+  double t_wall_ms = 0.0;
+  vbr::SyncStats sync1{};
+  std::string gpu_sha;       // sha256 of the GPU stream (golden files)
+  std::string in_sha;
 };
 
 struct Total {
@@ -610,11 +653,17 @@ struct Total {
   size_t files = 0, gpu_files = 0, lib_ok = 0, t2_ok = 0, invalid_utf8 = 0;
   uint64_t in = 0, lib = 0, gpu_in = 0, gpu_lib = 0, gpu = 0;
   double lib_ms = 0.0, gpu_ms = 0.0, gpu_lib_ms = 0.0;
-  double mt_ms = 0.0, mt_lat_ms = 0.0;  // --threads run: wall (sum over chunks), sum of latencies
-  int threads = 0;
+  // --threads runs, one per N of Opts::threads: wall (sum over chunks), sum of stream latencies.
+  std::vector<double> mt_ms, mt_lat_ms;
+  bool batch = false;
   std::vector<double> stages;
   bool profiled = false;
-  double mt_mbps() const { return mt_ms > 0 ? double(in) / 1e3 / mt_ms : 0.0; }
+  uint64_t ctx_fixed_bytes = 0;   // in use after Context::create (staging rings)
+  uint64_t comp_fixed_bytes = 0;  // allocated by the Compressor constructor
+  uint64_t bench_bytes = 0;       // bench-only buffers alive meanwhile (Tier-2 static tables)
+  double mt_mbps(size_t k) const {
+    return k < mt_ms.size() && mt_ms[k] > 0 ? double(in) / 1e3 / mt_ms[k] : 0.0;
+  }
 };
 
 double mbps(uint64_t bytes, double ms) { return ms > 0 ? double(bytes) / 1e3 / ms : 0.0; }
@@ -641,9 +690,14 @@ struct Opts {
   uint32_t lgwin = 22;
   int iters = 1;
   bool profile = false, tier2 = true, validation = false;
-  int threads = 8;
+  std::vector<int> threads = {8, 16};  // parallel libbrotli baselines (--threads 8,16)
+  bool batch = true;                   // json-batch corpus
+  uint64_t batch_lo = 150 * 1024, batch_hi = 800 * 1024;
   uint64_t chunk_bytes = 256ull << 20;
   std::string cpu_cache, csv;
+  bool sync_stats = true;  // separate timed pass per stream (set_submission_timing)
+  std::string golden_write, golden_check;
+  bool golden_any() const { return !golden_write.empty() || !golden_check.empty(); }
 };
 
 std::vector<int> parse_qualities(const std::string& s) {
@@ -666,29 +720,34 @@ struct FatalGpu : std::runtime_error {
 
 class Bench {
  public:
-  Bench(vbr::Context& ctx, const Opts& o) : ctx_(ctx), o_(o), cache_(o.cpu_cache), comp_(ctx) {
+  // ctx_fixed: memory in use right after Context::create (staging rings).
+  Bench(vbr::Context& ctx, const Opts& o, uint64_t ctx_fixed)
+      : ctx_(ctx), o_(o), cache_(o.cpu_cache), ctx_fixed_(ctx_fixed) {
+    const uint64_t before = ctx.memory_in_use_bytes();
     if (o_.tier2) {
       const vbr::StaticTables stt = vbr::build_static_tables();
       gst_ = vbr::upload_static_tables(ctx, stt);
       const vbr::PrefixCodeLUT lut = vbr::build_prefix_code_lut();
       lut_buf_ = ctx.create_device_buffer(sizeof(lut));
       ctx.upload(lut_buf_, &lut, sizeof(lut));
-      vbr::DecodeTables tables{};
-      tables.dict_addr = gst_.dict.address;
-      tables.dict_lut_addr = gst_.lut.address;
-      tables.transforms_addr = gst_.transforms.address;
-      tables.affixes_addr = gst_.affixes.address;
-      tables.prefix_lut_addr = lut_buf_.address;
-      t2_ = std::make_unique<vbr::Tier2Decoder>(ctx, tables);
+      tables_.dict_addr = gst_.dict.address;
+      tables_.dict_lut_addr = gst_.lut.address;
+      tables_.transforms_addr = gst_.transforms.address;
+      tables_.affixes_addr = gst_.affixes.address;
+      tables_.prefix_lut_addr = lut_buf_.address;
     }
+    bench_bytes_ = ctx.memory_in_use_bytes() - before;
   }
   ~Bench() {
-    t2_.reset();
+    comp_.reset();
     if (o_.tier2) {
       ctx_.destroy_buffer(lut_buf_);
       vbr::destroy(ctx_, gst_);
     }
   }
+
+  // golden lines "corpus\tfile\tquality\tgpu_sha256\tgpu_size\tinput_sha256"
+  std::vector<std::string> golden;
 
   int failures = 0;
   std::vector<Row> rows;
@@ -702,25 +761,22 @@ class Bench {
  private:
   // Untimed warm-up at quality q (pipelines, first-use allocations). False = q unsupported.
   bool warm_up(int q) {
-    if (auto it = warm_.find(q); it != warm_.end()) return it->second;
-    std::vector<uint8_t> w(256u << 10);
+    std::vector<uint8_t> w(32u << 10);
     std::mt19937 rng(99);
     for (size_t i = 0; i < w.size(); ++i) w[i] = uint8_t("abcdefgh ijk\n"[rng() % 13]);
     C::Options co;
     co.quality = q;
     co.lgwin = o_.lgwin;
     co.profile = o_.profile;
-    bool ok = true;
     try {
-      (void)comp_.compress(w, co);
+      (void)comp_->compress(w, co);
     } catch (const std::invalid_argument& e) {
       std::fprintf(stderr, "note: GPU quality %d not available: %s\n", q, e.what());
-      ok = false;
+      return false;
     } catch (const vbr::VulkanError& e) {
       throw FatalGpu(std::string("Vulkan error during warm-up: ") + e.what());
     }
-    warm_[q] = ok;
-    return ok;
+    return true;
   }
 
   // Stream bytes of entry e (match corpora: read read-only + pack; sha / UTF-8 flag on first use).
@@ -754,7 +810,14 @@ class Bench {
   // the per-stream latencies to t.
   void cpu_mt(std::span<const std::span<const uint8_t>> data, std::span<const Entry> ents, int q,
               int mode, Total& t) {
-    if (o_.threads <= 0 || data.empty()) return;
+    t.mt_ms.resize(o_.threads.size(), 0.0);
+    t.mt_lat_ms.resize(o_.threads.size(), 0.0);
+    for (size_t k = 0; k < o_.threads.size(); ++k) {
+      if (o_.threads[k] > 0 && !data.empty()) cpu_mt_n(data, ents, q, mode, o_.threads[k], t.mt_ms[k], t.mt_lat_ms[k]);
+    }
+  }
+  void cpu_mt_n(std::span<const std::span<const uint8_t>> data, std::span<const Entry> ents, int q,
+                int mode, int nthreads, double& t_ms, double& t_lat_ms) {
     std::string hashes;
     uint64_t bytes = 0;
     for (size_t i = 0; i < data.size(); ++i) {
@@ -762,12 +825,12 @@ class Bench {
       bytes += data[i].size();
     }
     const std::string key = sha256_hex(bytes_of(hashes)) + ":" + std::to_string(q) + ":" +
-                            std::to_string(o_.lgwin) + ":" + std::to_string(o_.threads) +
+                            std::to_string(o_.lgwin) + ":" + std::to_string(nthreads) +
                             mode_suffix(mode);
     CpuResult wall, lat;
     if (cache_.get("mt:" + key, &wall) && cache_.get("mtlat:" + key, &lat)) {
-      t.mt_ms += wall.ms;
-      t.mt_lat_ms += lat.ms;
+      t_ms += wall.ms;
+      t_lat_ms += lat.ms;
       return;
     }
     std::vector<size_t> order(data.size());
@@ -779,7 +842,7 @@ class Bench {
     std::vector<double> lat_ms(data.size(), 0.0);
     const auto t0 = Clock::now();
     std::vector<std::thread> th;
-    for (int k = 0; k < o_.threads; ++k) {
+    for (int k = 0; k < nthreads; ++k) {
       th.emplace_back([&] {
         for (size_t i; (i = next.fetch_add(1)) < order.size();) {
           try {
@@ -801,8 +864,8 @@ class Bench {
     for (double x : lat_ms) lat.ms += x;
     cache_.put("mt:" + key, wall);
     cache_.put("mtlat:" + key, lat);
-    t.mt_ms += wall.ms;
-    t.mt_lat_ms += lat.ms;
+    t_ms += wall.ms;
+    t_lat_ms += lat.ms;
   }
 
   void gpu_one(std::span<const uint8_t> in, int q, Row& row) {
@@ -811,10 +874,17 @@ class Bench {
     co.lgwin = o_.lgwin;
     co.profile = o_.profile;
     try {
+      const uint64_t before = ctx_.memory_in_use_bytes();
+      ctx_.reset_sync_stats();
       for (int it = 0; it < o_.iters; ++it) {
         C::Stats st;
         const auto t0 = Clock::now();
-        std::vector<uint8_t> br = comp_.compress(in, co, &st);
+        std::vector<uint8_t> br = comp_->compress(in, co, &st);
+        if (it == 0) {
+          row.sync0 = ctx_.sync_stats();
+          row.ws_bytes = row.sync0.peak_bytes - comp_base_;
+          row.delta_bytes = row.sync0.peak_bytes - before;
+        }
         const double ms = ms_since(t0);
         if (it == 0) {
           row.br = std::move(br);
@@ -830,6 +900,23 @@ class Bench {
       }
       row.gpu = true;
       row.gpu_size = row.br.size();
+      if (o_.sync_stats) {  // separate timed pass: GPU timestamps around every submission
+        ctx_.reset_sync_stats();
+        ctx_.set_submission_timing(true);
+        std::vector<uint8_t> br;
+        try {
+          const auto t0 = Clock::now();
+          br = comp_->compress(in, co);
+          row.t_wall_ms = ms_since(t0);
+        } catch (...) {
+          ctx_.set_submission_timing(false);
+          throw;
+        }
+        ctx_.set_submission_timing(false);
+        row.sync1 = ctx_.sync_stats();
+        row.timed = row.sync1.timed_submissions > 0;
+        if (br != row.br) throw std::runtime_error("timed (--sync-stats) pass output differs");
+      }
     } catch (const std::invalid_argument& e) {
       if (q == 9) {
         row.gpu_note = std::string("FAIL: ") + e.what();
@@ -846,6 +933,7 @@ class Bench {
       std::fprintf(stderr, "FAIL %s q%d: compress threw: %s\n", row.file.c_str(), q, e.what());
     }
     if (!row.gpu) return;
+    row.gpu_sha = sha256_hex(row.br);
     const auto dec = vbr::oracle::decompress(row.br, in.size() + 1);
     if (dec && dec->size() == in.size() && std::equal(dec->begin(), dec->end(), in.begin())) {
       row.v_lib = "ok";
@@ -870,7 +958,10 @@ class Bench {
     if (in.empty()) return;
     std::vector<vbr::Tier2Output> out;
     try {
-      out = t2_->decode(in);
+      // A decoder per chunk: its buffers are freed before the next chunk's compressions, so they
+      // never show up in the per-stream device-memory numbers.
+      vbr::Tier2Decoder t2(ctx_, tables_);
+      out = t2.decode(in);
     } catch (const vbr::VulkanError& e) {
       throw FatalGpu(std::string("Vulkan error in the Tier-2 decoder: ") + e.what());
     } catch (const std::exception& e) {
@@ -897,13 +988,24 @@ class Bench {
   void run_quality(Corpus& c, int q) {
     std::fprintf(stderr, "[%s q%d] %zu streams, libbrotli mode %s\n", c.name.c_str(), q,
                  c.files.size(), mode_name(c.mode));
+    // A fresh Compressor per (corpus, quality): its buffers only grow, so this keeps the
+    // per-stream memory numbers of one corpus independent of the previous ones.
+    comp_.reset();
+    const uint64_t before_ctor = ctx_.memory_in_use_bytes();
+    comp_ = std::make_unique<C>(ctx_);
+    comp_base_ = ctx_.memory_in_use_bytes();
     const bool gpu_q = warm_up(q);
     Total t;
+    t.ctx_fixed_bytes = ctx_fixed_;
+    t.comp_fixed_bytes = comp_base_ - before_ctor;
+    t.bench_bytes = bench_bytes_;
     t.corpus = c.name;
     t.quality = q;
     t.mode = c.mode;
     t.distribution = c.distribution;
-    t.threads = o_.threads;
+    t.batch = c.batch;
+    t.mt_ms.assign(o_.threads.size(), 0.0);
+    t.mt_lat_ms.assign(o_.threads.size(), 0.0);
     t.stages.assign(num_cols(), 0.0);
     size_t i = 0;
     while (i < c.files.size()) {
@@ -931,6 +1033,7 @@ class Bench {
         r.quality = q;
         r.mode = c.mode;
         r.in_size = in.size();
+        r.in_sha = c.files[k].sha;
         r.cpu = cpu_one(in, c.files[k].sha, q, c.mode);
         if (gpu_q) gpu_one(in, q, r);
         else r.gpu_note = "n/a";
@@ -949,6 +1052,11 @@ class Bench {
       size_t ok_lib = 0, ok_t2 = 0, ngpu = 0;
       for (size_t k = begin; k < rows.size(); ++k) {
         Row& r = rows[k];
+        if (o_.golden_any()) {
+          golden.push_back(r.corpus + "\t" + r.file + "\t" + std::to_string(r.quality) + "\t" +
+                           (r.gpu ? r.gpu_sha : std::string("n/a")) + "\t" +
+                           (r.gpu ? std::to_string(r.gpu_size) : std::string("n/a")) + "\t" + r.in_sha);
+        }
         r.br.clear();
         r.br.shrink_to_fit();
         t.files++;
@@ -987,11 +1095,11 @@ class Bench {
   vbr::Context& ctx_;
   const Opts& o_;
   CpuCache cache_;
-  C comp_;
-  std::map<int, bool> warm_;
+  uint64_t ctx_fixed_ = 0, bench_bytes_ = 0, comp_base_ = 0;
+  std::unique_ptr<C> comp_;
   vbr::GpuStaticTables gst_{};
   vbr::Buffer lut_buf_{};
-  std::unique_ptr<vbr::Tier2Decoder> t2_;
+  vbr::DecodeTables tables_{};
 };
 
 // ---- reporting ---------------------------------------------------------------------------------
@@ -1101,6 +1209,15 @@ void print_pair_row(const std::vector<Row>& rows, const Total& t) {
 void print_distribution(const Opts& o, const std::vector<Row>& rows, const Total& t) {
   std::printf("\n### %s, quality %d (lgwin %u, libbrotli mode %s): distribution over %zu streams\n\n",
               t.corpus.c_str(), t.quality, o.lgwin, mode_name(t.mode), t.files);
+  if (t.batch) {
+    std::printf("**Batch throughput** (%zu streams, %.1f MB, whole batch, wall clock): GPU %s MB/s "
+                "(sequential compress() calls)", t.files, double(t.in) / 1e6,
+                t.gpu_files ? fmt_mbps(mbps(t.gpu_in, t.gpu_ms)).c_str() : "n/a");
+    for (size_t k = 0; k < o.threads.size(); ++k) {
+      std::printf(", CPU %dT %s MB/s", o.threads[k], fmt_mbps(t.mt_mbps(k)).c_str());
+    }
+    std::printf(", CPU 1T %s MB/s\n\n", fmt_mbps(mbps(t.in, t.lib_ms)).c_str());
+  }
   std::printf("Compressed size per match.json.br pair (one packed stream = one pair; KiB = 1024 bytes):\n\n");
   print_pair_header();
   print_pair_row(rows, t);
@@ -1157,6 +1274,144 @@ void print_distribution(const Opts& o, const std::vector<Row>& rows, const Total
   }
 }
 
+// Per-stream time split of the timed (--sync-stats) pass (vbr::SyncStats):
+//   transfer      = host blocked in upload / download staging waits
+//   GPU compute   = GPU execution (timestamps) of the non-transfer submissions (submit_and_wait)
+//   sync overhead = remaining blocked time (submit_and_wait waits - GPU compute)
+//   host          = compress() wall - all blocked time
+struct TimeSplit {
+  double total = 0, transfer = 0, up_ms = 0, dn_ms = 0, up_mb = 0, dn_mb = 0, compute = 0, sync = 0,
+         host = 0;
+};
+TimeSplit time_split(const Row& r) {
+  const vbr::SyncStats& x = r.sync1;
+  TimeSplit t;
+  t.total = r.t_wall_ms;
+  t.up_ms = x.upload_wait_ms;
+  t.dn_ms = x.download_wait_ms;
+  t.transfer = t.up_ms + t.dn_ms;
+  t.up_mb = double(x.upload_bytes) / 1e6;
+  t.dn_mb = double(x.download_bytes) / 1e6;
+  t.compute = x.gpu_ms - x.transfer_gpu_ms;
+  t.sync = x.submit_wait_ms - t.compute;
+  t.host = r.t_wall_ms - x.wait_ms;
+  return t;
+}
+
+void print_time_breakdown(const Opts& o, const std::vector<Row>& rows, const std::vector<Total>& totals) {
+  std::printf("\n### Time per stream: transfer / GPU compute / sync overhead / host (timed --sync-stats "
+              "pass, means per stream)\n\n");
+  std::printf("| quality | corpus | streams | total ms | p95 | transfer ms | %% | upload ms | upload MB | "
+              "download ms | download MB | GPU compute ms | %% | sync overhead ms | %% | host ms | %% | "
+              "round trips mean | p95 | submit | upload | download |\n");
+  std::printf("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+  size_t mism = 0, untimed = 0;
+  for (int q : o.qualities) {
+    for (const Total& t : totals) {
+      if (t.quality != q) continue;
+      TimeSplit sum;
+      double sw = 0, uw = 0, dw = 0;
+      std::vector<double> rt, walls;
+      for (const Row& r : rows) {
+        if (r.corpus != t.corpus || r.quality != q || !r.gpu) continue;
+        if (!r.timed) {
+          ++untimed;
+          continue;
+        }
+        const TimeSplit x = time_split(r);
+        sum.total += x.total;
+        sum.transfer += x.transfer;
+        sum.up_ms += x.up_ms;
+        sum.dn_ms += x.dn_ms;
+        sum.up_mb += x.up_mb;
+        sum.dn_mb += x.dn_mb;
+        sum.compute += x.compute;
+        sum.sync += x.sync;
+        sum.host += x.host;
+        walls.push_back(x.total);
+        rt.push_back(double(r.sync1.waits));
+        sw += double(r.sync1.submit_waits);
+        uw += double(r.sync1.upload_waits);
+        dw += double(r.sync1.download_waits);
+        mism += r.sync1.waits != r.sync0.waits;
+      }
+      const size_t n = rt.size();
+      if (n == 0) {
+        std::printf("| %d | %s | 0 | n/a |||||||||||||||||||\n", q, t.corpus.c_str());
+        continue;
+      }
+      std::sort(rt.begin(), rt.end());
+      std::sort(walls.begin(), walls.end());
+      const double dn = double(n);
+      auto pc = [&](double x) { return sum.total > 0 ? 100.0 * x / sum.total : 0.0; };
+      double rtm = 0;
+      for (double x : rt) rtm += x / dn;
+      std::printf("| %d | %s | %zu | %s | %s | %s | %.1f | %s | %.2f | %s | %.3f | %s | %.1f | %s | %.1f | %s | "
+                  "%.1f | %.1f | %.0f | %.1f | %.1f | %.1f |\n",
+                  q, t.corpus.c_str(), n, fmt_ms(sum.total / dn).c_str(), fmt_ms(pctl(walls, 95)).c_str(),
+                  fmt_ms(sum.transfer / dn).c_str(), pc(sum.transfer), fmt_ms(sum.up_ms / dn).c_str(),
+                  sum.up_mb / dn, fmt_ms(sum.dn_ms / dn).c_str(), sum.dn_mb / dn,
+                  fmt_ms(sum.compute / dn).c_str(), pc(sum.compute), fmt_ms(sum.sync / dn).c_str(),
+                  pc(sum.sync), fmt_ms(sum.host / dn).c_str(), pc(sum.host), rtm, pctl(rt, 95), sw / dn,
+                  uw / dn, dw / dn);
+    }
+  }
+  std::printf("\ntransfer = host blocked in upload()/download() staging-ring waits (incl. the copies' GPU "
+              "time; MB = bytes moved through the staging ring); GPU compute = GPU timestamps of the "
+              "non-transfer submissions (submit_and_wait); sync overhead = remaining blocked time "
+              "(submission latency, fence signalling, GPU idle while the host waits); host = compress() "
+              "wall - all blocked time. Timestamps are on in this pass only; every MB/s figure comes from "
+              "the untimed pass. Round trips = host blocks on the GPU per stream (timed pass");
+  if (mism) {
+    std::printf("; the untimed pass differs for %zu stream(s): its first compress() of a larger input "
+                "also grows / initializes buffers", mism);
+  }
+  if (untimed) std::printf("; %zu stream(s) without timestamps", untimed);
+  std::printf(").\n");
+}
+
+// Device memory per stream (match corpora; streams run in ascending size order and every
+// (corpus, quality) gets a fresh Compressor, so the high-water mark is the stream's own need).
+void print_sizing(const Opts& o, const std::vector<Row>& rows, const std::vector<Total>& totals) {
+  bool any = false;
+  for (const Total& t : totals) any |= t.distribution && t.gpu_files > 0;
+  if (!any) return;
+  const double mib = 1048576.0;
+  std::printf("\n### Workload sizing (device memory per stream)\n\n");
+  std::printf("| quality | corpus | streams | packed KiB mean | p95 | max | device MiB/stream mean | p95 "
+              "| max | fixed MiB: context (staging) | Compressor ctor | streams in 4 GiB (p95) |\n");
+  std::printf("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+  for (int q : o.qualities) {
+    for (const Total& t : totals) {
+      if (t.quality != q || !t.distribution || t.gpu_files == 0) continue;
+      std::vector<double> sz, ws;
+      for (const Row& r : rows) {
+        if (r.corpus != t.corpus || r.quality != q || !r.gpu) continue;
+        sz.push_back(double(r.in_size) / 1024.0);
+        ws.push_back(double(r.ws_bytes));
+      }
+      std::sort(sz.begin(), sz.end());
+      std::sort(ws.begin(), ws.end());
+      double szm = 0, wsm = 0;
+      for (double x : sz) szm += x / double(sz.size());
+      for (double x : ws) wsm += x / double(ws.size());
+      const double fixed = double(t.ctx_fixed_bytes + t.comp_fixed_bytes);
+      const double p95 = pctl(ws, 95);
+      const double fit = p95 > 0 ? std::floor((4096.0 * mib - fixed) / p95) : 0.0;
+      std::printf("| %d | %s | %zu | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.0f |\n", q,
+                  t.corpus.c_str(), ws.size(), szm, pctl(sz, 95), sz.back(), wsm / mib, p95 / mib,
+                  ws.back() / mib, double(t.ctx_fixed_bytes) / mib, double(t.comp_fixed_bytes) / mib, fit);
+    }
+  }
+  std::printf("\nDevice MiB/stream = peak memory_in_use during the stream's compress() minus the in-use bytes "
+              "right after the Compressor constructor (the buffers compress() sizes for that input; they "
+              "persist and only grow, hence the ascending-size order; streams below the 32 KiB warm-up input "
+              "report the warm-up's size). Fixed = context staging ring (2 x 3 slots) + buffers the Compressor "
+              "constructor allocates (tables etc.); bench-only Tier-2 tables (%.1f MiB) excluded. Streams in "
+              "4 GiB = floor((4096 MiB - fixed) / p95 MiB/stream).\n",
+              totals.empty() ? 0.0 : double(totals.front().bench_bytes) / mib);
+}
+
 void print_tables(const Opts& o, const std::vector<Row>& rows, const std::vector<Total>& totals) {
   for (const Total& t : totals) {
     if (t.distribution) print_distribution(o, rows, t);
@@ -1183,7 +1438,7 @@ void print_tables(const Opts& o, const std::vector<Row>& rows, const std::vector
       std::printf("\n");
       for (size_t c = 0; c < cols.size(); ++c) {
         // Stages outside the known groups (e.g. q10/q11-only stages) only when they took time.
-        const bool extra = c >= groups().size() && c + 1 < cols.size();
+        const bool extra = c >= group_names().size() && c + 1 < cols.size();
         bool any = false;
         for (const Total* t : ts) any |= t->stages[c] != 0.0;
         if (extra && !any) continue;
@@ -1197,54 +1452,82 @@ void print_tables(const Opts& o, const std::vector<Row>& rows, const std::vector
       for (const Total* t : ts) std::printf(" %.1f | 100.0 |", t->gpu_ms);
       std::printf("\n");
     }
-    std::printf("\nblock-split / clustering are host wall times (Stats::split_ms / cluster_ms, incl. their "
-                "GPU submissions; clustering includes the ctx-hist stage); other/host = total - sum "
+    std::printf("\nStage -> group: %s.\n", stage_mapping().c_str());
+    std::printf("\nblock-split + cluster = host wall times Stats::split_ms + cluster_ms (incl. their "
+                "GPU submissions and the ctx-hist stage); other/host = total - sum "
                 "(upload, download, host recording, waits).\n");
   }
 
+  if (o.sync_stats) print_time_breakdown(o, rows, totals);
+  print_sizing(o, rows, totals);
+
   std::printf("\n### Per-stream throughput and latency (lgwin %u)\n\n", o.lgwin);
-  std::printf("| quality | corpus | streams | mean KiB | CPU 1T MB/s | 1T streams/s | 1T ms/stream | "
-              "CPU %dT MB/s | %dT streams/s | %dT ms/stream | GPU MB/s | GPU streams/s | GPU ms/stream |\n",
-              o.threads, o.threads, o.threads);
-  std::printf("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+  std::printf("| quality | corpus | streams | mean KiB | CPU 1T MB/s | 1T streams/s | 1T ms/stream |");
+  for (int n : o.threads) std::printf(" CPU %dT MB/s | %dT streams/s | %dT ms/stream |", n, n, n);
+  std::printf(" GPU MB/s | GPU streams/s | GPU ms/stream |");
+  for (int n : o.threads) std::printf(" GPU vs %dT |", n);
+  std::printf("\n|---:|---|---:|---:|---:|---:|---:|");
+  for (size_t k = 0; k < o.threads.size(); ++k) std::printf("---:|---:|---:|");
+  std::printf("---:|---:|---:|");
+  for (size_t k = 0; k < o.threads.size(); ++k) std::printf("---:|");
+  std::printf("\n");
   for (int q : o.qualities) {
     for (const Total& t : totals) {
       if (t.quality != q) continue;
-      const bool g = t.gpu_files > 0, mt = o.threads > 0 && t.mt_ms > 0;
-      std::printf("| %d | %s | %zu | %.1f | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", q,
-                  t.corpus.c_str(), t.files, t.files ? double(t.in) / 1024.0 / double(t.files) : 0.0,
+      const bool g = t.gpu_files > 0;
+      const double nf = double(std::max<size_t>(t.files, 1)), gm = mbps(t.gpu_in, t.gpu_ms);
+      std::printf("| %d | %s | %zu | %.1f | %s | %s | %s |", q, t.corpus.c_str(), t.files,
+                  t.files ? double(t.in) / 1024.0 / double(t.files) : 0.0,
                   fmt_mbps(mbps(t.in, t.lib_ms)).c_str(), fmt_mbps(per_s(t.files, t.lib_ms)).c_str(),
-                  fmt_ms(t.files ? t.lib_ms / double(t.files) : 0.0).c_str(),
-                  mt ? fmt_mbps(t.mt_mbps()).c_str() : "-",
-                  mt ? fmt_mbps(per_s(t.files, t.mt_ms)).c_str() : "-",
-                  mt ? fmt_ms(t.mt_lat_ms / double(std::max<size_t>(t.files, 1))).c_str() : "-",
-                  g ? fmt_mbps(mbps(t.gpu_in, t.gpu_ms)).c_str() : "n/a",
+                  fmt_ms(t.lib_ms / nf).c_str());
+      for (size_t k = 0; k < o.threads.size(); ++k) {
+        const bool mt = k < t.mt_ms.size() && t.mt_ms[k] > 0;
+        std::printf(" %s | %s | %s |", mt ? fmt_mbps(t.mt_mbps(k)).c_str() : "-",
+                    mt ? fmt_mbps(per_s(t.files, t.mt_ms[k])).c_str() : "-",
+                    mt ? fmt_ms(t.mt_lat_ms[k] / nf).c_str() : "-");
+      }
+      std::printf(" %s | %s | %s |", g ? fmt_mbps(gm).c_str() : "n/a",
                   g ? fmt_mbps(per_s(t.gpu_files, t.gpu_ms)).c_str() : "n/a",
                   g ? fmt_ms(t.gpu_ms / double(t.gpu_files)).c_str() : "n/a");
+      for (size_t k = 0; k < o.threads.size(); ++k) {
+        std::printf(" %s |", g && t.mt_mbps(k) > 0 ? fmt_x(gm / t.mt_mbps(k)).c_str() : "-");
+      }
+      std::printf("\n");
     }
   }
-  std::printf("\nCPU %dT: streams compressed in parallel (wall clock); ms/stream = mean single-stream "
-              "latency inside the threads. GPU: one compress() call per stream, sequential.\n",
-              o.threads);
+  std::printf("\nCPU NT: streams compressed in parallel by N std::threads (wall clock); ms/stream = mean "
+              "single-stream latency inside the threads. GPU: one compress() call per stream, sequential.\n");
 
   std::printf("\n### Summary (lgwin %u)\n\n", o.lgwin);
-  std::printf("| quality | corpus | libbrotli mode | bytes | %% of libbrotli | CPU 1T MB/s | CPU %dT MB/s | "
-              "GPU MB/s | GPU vs %dT |\n",
-              o.threads, o.threads);
-  std::printf("|---:|---|---|---:|---:|---:|---:|---:|---:|\n");
+  std::printf("| quality | corpus | libbrotli mode | bytes | %% of libbrotli | CPU 1T MB/s |");
+  for (int n : o.threads) std::printf(" CPU %dT MB/s |", n);
+  std::printf(" GPU MB/s | GPU vs 1T |");
+  for (int n : o.threads) std::printf(" GPU vs %dT |", n);
+  std::printf("\n|---:|---|---|---:|---:|---:|");
+  for (size_t k = 0; k < o.threads.size(); ++k) std::printf("---:|");
+  std::printf("---:|---:|");
+  for (size_t k = 0; k < o.threads.size(); ++k) std::printf("---:|");
+  std::printf("\n");
   for (int q : o.qualities) {
     for (const Total& t : totals) {
       if (t.quality != q) continue;
-      const double g = mbps(t.gpu_in, t.gpu_ms);
-      std::printf("| %d | %s | %s | %llu | %s | %s | %s | %s | %s |\n", q, t.corpus.c_str(),
-                  mode_name(t.mode), (unsigned long long)t.in,
+      const double g = mbps(t.gpu_in, t.gpu_ms), c1 = mbps(t.gpu_in, t.gpu_lib_ms);
+      std::printf("| %d | %s | %s | %llu | %s | %s |", q, t.corpus.c_str(), mode_name(t.mode),
+                  (unsigned long long)t.in,
                   t.gpu_files ? (pct(t.gpu, t.gpu_lib) + (t.gpu_files != t.files ? " (subset)" : "")).c_str() : "n/a",
-                  fmt_mbps(mbps(t.in, t.lib_ms)).c_str(),
-                  o.threads > 0 ? fmt_mbps(t.mt_mbps()).c_str() : "-",
-                  t.gpu_files ? fmt_mbps(g).c_str() : "n/a",
-                  t.gpu_files && t.mt_mbps() > 0 ? fmt_x(g / t.mt_mbps()).c_str() : "-");
+                  fmt_mbps(mbps(t.in, t.lib_ms)).c_str());
+      for (size_t k = 0; k < o.threads.size(); ++k) {
+        std::printf(" %s |", t.mt_mbps(k) > 0 ? fmt_mbps(t.mt_mbps(k)).c_str() : "-");
+      }
+      std::printf(" %s | %s |", t.gpu_files ? fmt_mbps(g).c_str() : "n/a",
+                  t.gpu_files && c1 > 0 ? fmt_x(g / c1).c_str() : "-");
+      for (size_t k = 0; k < o.threads.size(); ++k) {
+        std::printf(" %s |", t.gpu_files && t.mt_mbps(k) > 0 ? fmt_x(g / t.mt_mbps(k)).c_str() : "-");
+      }
+      std::printf("\n");
     }
   }
+  std::printf("\nGPU vs 1T / NT = GPU MB/s / libbrotli MB/s (end-to-end wall clock, untimed pass).\n");
   bool any_pairs = false;
   for (const Total& t : totals) any_pairs |= t.distribution;
   if (any_pairs) {
@@ -1272,61 +1555,172 @@ void write_csv(const Opts& o, const std::vector<Row>& rows, const std::vector<To
     }
     return r + "\"";
   };
-  std::fprintf(f, "corpus,file,quality,lgwin,lib_mode,input_bytes,lib_bytes,lib_ms,lib_cached,cpu_mbps,"
-                  "cpu_mt_threads,cpu_mt_mbps,gpu_bytes,pct_of_lib,gpu_ms,gpu_mbps,speedup,"
-                  "verify_libbrotli,verify_tier2,gpu_upload_ms,gpu_submit_ms,gpu_download_ms,blocks,"
-                  "uncompressed_blocks,submissions,streams,cpu_streams_per_s,cpu_ms_per_stream,"
-                  "cpu_mt_streams_per_s,cpu_mt_ms_per_stream,gpu_streams_per_s,gpu_ms_per_stream");
-  for (const std::string& c : col_names()) std::fprintf(f, ",%s", q("ms_" + c).c_str());
-  std::fprintf(f, "\n");
-  auto stages = [&](const std::vector<double>& s) {
-    for (size_t k = 0; k < num_cols(); ++k) {
-      if (k < s.size()) std::fprintf(f, ",%.3f", s[k]);
-      else std::fprintf(f, ",");
+  auto d = [](double x, const char* f = "%.3f") { return fmt(f, x); };
+  auto u = [](uint64_t x) { return std::to_string(x); };
+  std::vector<std::string> head = {
+      "corpus", "file", "quality", "lgwin", "lib_mode", "input_bytes", "lib_bytes", "lib_ms", "lib_cached",
+      "cpu_mbps", "gpu_bytes", "pct_of_lib", "gpu_ms", "gpu_mbps", "speedup_vs_1t", "verify_libbrotli",
+      "verify_tier2", "gpu_upload_ms", "gpu_submit_ms", "gpu_download_ms", "blocks",
+      "uncompressed_blocks", "submissions", "streams", "cpu_streams_per_s", "cpu_ms_per_stream"};
+  for (int n : o.threads) {
+    const std::string p = "cpu_" + std::to_string(n) + "t_";
+    for (const char* x : {"mbps", "streams_per_s", "ms_per_stream"}) head.push_back(p + x);
+    head.push_back("gpu_vs_" + std::to_string(n) + "t");
+  }
+  for (const char* x :
+       {"gpu_streams_per_s", "gpu_ms_per_stream", "untimed_round_trips", "submit_waits", "upload_waits",
+        "download_waits", "untimed_wait_ms", "timed_total_ms", "timed_transfer_ms", "timed_upload_ms",
+        "timed_upload_bytes", "timed_download_ms", "timed_download_bytes", "timed_gpu_compute_ms",
+        "timed_sync_overhead_ms", "timed_host_ms", "timed_gpu_exec_ms", "timed_round_trips",
+        "device_ws_bytes", "device_growth_bytes", "ctx_fixed_bytes", "comp_fixed_bytes", "gpu_sha256",
+        "input_sha256"}) {
+    head.push_back(x);
+  }
+  for (const std::string& c : col_names()) head.push_back("ms_" + c);
+  using Rec = std::map<std::string, std::string>;
+  auto emit = [&](const Rec& r) {
+    for (size_t i = 0; i < head.size(); ++i) {
+      if (i) std::fputc(',', f);
+      const auto it = r.find(head[i]);
+      if (it != r.end()) std::fputs(it->second.c_str(), f);
     }
+    std::fputc('\n', f);
   };
+  for (size_t i = 0; i < head.size(); ++i) std::fprintf(f, "%s%s", i ? "," : "", q(head[i]).c_str());
+  std::fputc('\n', f);
+  const std::vector<std::string> cols = col_names();
   for (const Row& r : rows) {
-    std::fprintf(f, "%s,%s,%d,%u,%s,%llu,%llu,%.3f,%d,%.3f,,,", q(r.corpus).c_str(), q(r.file).c_str(),
-                 r.quality, o.lgwin, mode_name(r.mode), (unsigned long long)r.in_size,
-                 (unsigned long long)r.cpu.size, r.cpu.ms, r.cpu.cached ? 1 : 0, mbps(r.in_size, r.cpu.ms));
+    Rec v = {{"corpus", q(r.corpus)}, {"file", q(r.file)}, {"quality", u(uint64_t(r.quality))},
+             {"lgwin", u(o.lgwin)}, {"lib_mode", mode_name(r.mode)}, {"input_bytes", u(r.in_size)},
+             {"lib_bytes", u(r.cpu.size)}, {"lib_ms", d(r.cpu.ms)}, {"lib_cached", r.cpu.cached ? "1" : "0"},
+             {"cpu_mbps", d(mbps(r.in_size, r.cpu.ms))}, {"input_sha256", r.in_sha}};
     if (r.gpu) {
-      std::fprintf(f, "%llu,%.4f,%.3f,%.3f,%.3f,%s,%s,%.3f,%.3f,%.3f,%u,%u,%u",
-                   (unsigned long long)r.gpu_size, 100.0 * double(r.gpu_size) / double(std::max<uint64_t>(r.cpu.size, 1)),
-                   r.gpu_ms, mbps(r.in_size, r.gpu_ms), r.gpu_ms > 0 ? r.cpu.ms / r.gpu_ms : 0.0,
-                   r.v_lib.c_str(), r.v_t2.c_str(), r.st.upload_ms, r.st.gpu_ms, r.st.download_ms,
-                   r.st.blocks, r.st.uncompressed_blocks, r.st.submissions);
+      v["gpu_bytes"] = u(r.gpu_size);
+      v["pct_of_lib"] = d(100.0 * double(r.gpu_size) / double(std::max<uint64_t>(r.cpu.size, 1)), "%.4f");
+      v["gpu_ms"] = d(r.gpu_ms);
+      v["gpu_mbps"] = d(mbps(r.in_size, r.gpu_ms));
+      v["speedup_vs_1t"] = d(r.gpu_ms > 0 ? r.cpu.ms / r.gpu_ms : 0.0);
+      v["verify_libbrotli"] = r.v_lib;
+      v["verify_tier2"] = r.v_t2;
+      v["gpu_upload_ms"] = d(r.st.upload_ms);
+      v["gpu_submit_ms"] = d(r.st.gpu_ms);
+      v["gpu_download_ms"] = d(r.st.download_ms);
+      v["blocks"] = u(r.st.blocks);
+      v["uncompressed_blocks"] = u(r.st.uncompressed_blocks);
+      v["submissions"] = u(r.st.submissions);
+      v["untimed_round_trips"] = u(r.sync0.waits);
+      v["submit_waits"] = u(r.sync0.submit_waits);
+      v["upload_waits"] = u(r.sync0.upload_waits);
+      v["download_waits"] = u(r.sync0.download_waits);
+      v["untimed_wait_ms"] = d(r.sync0.wait_ms);
+      if (r.timed) {
+        const TimeSplit x = time_split(r);
+        v["timed_total_ms"] = d(x.total);
+        v["timed_transfer_ms"] = d(x.transfer);
+        v["timed_upload_ms"] = d(x.up_ms);
+        v["timed_upload_bytes"] = u(r.sync1.upload_bytes);
+        v["timed_download_ms"] = d(x.dn_ms);
+        v["timed_download_bytes"] = u(r.sync1.download_bytes);
+        v["timed_gpu_compute_ms"] = d(x.compute);
+        v["timed_sync_overhead_ms"] = d(x.sync);
+        v["timed_host_ms"] = d(x.host);
+        v["timed_gpu_exec_ms"] = d(r.sync1.gpu_ms);
+        v["timed_round_trips"] = u(r.sync1.waits);
+      }
+      v["device_ws_bytes"] = u(r.ws_bytes);
+      v["device_growth_bytes"] = u(r.delta_bytes);
+      v["gpu_sha256"] = r.gpu_sha;
     } else {
-      std::fprintf(f, ",,,,,%s,n/a,,,,,,", q(r.gpu_note).c_str());
+      v["verify_libbrotli"] = q(r.gpu_note);
+      v["verify_tier2"] = "n/a";
     }
-    std::fprintf(f, ",,,,,,,");
-    stages(r.stages);
-    std::fprintf(f, "\n");
+    for (size_t k = 0; k < r.stages.size() && k < cols.size(); ++k) v["ms_" + cols[k]] = d(r.stages[k]);
+    emit(v);
   }
   for (const Total& t : totals) {
-    std::fprintf(f, "%s,TOTAL,%d,%u,%s,%llu,%llu,%.3f,,%.3f,%d,%.3f,", q(t.corpus).c_str(), t.quality,
-                 o.lgwin, mode_name(t.mode), (unsigned long long)t.in, (unsigned long long)t.lib,
-                 t.lib_ms, mbps(t.in, t.lib_ms), t.threads, t.mt_mbps());
-    if (t.gpu_files) {
-      std::fprintf(f, "%llu,%.4f,%.3f,%.3f,%.3f,%zu/%zu,%zu/%zu,,,,,,", (unsigned long long)t.gpu,
-                   100.0 * double(t.gpu) / double(std::max<uint64_t>(t.gpu_lib, 1)), t.gpu_ms,
-                   mbps(t.gpu_in, t.gpu_ms), t.gpu_ms > 0 ? t.gpu_lib_ms / t.gpu_ms : 0.0, t.lib_ok,
-                   t.gpu_files, t.t2_ok, t.gpu_files);
-    } else {
-      std::fprintf(f, ",,,,,n/a,n/a,,,,,,");
+    const double nf = double(std::max<size_t>(t.files, 1)), g = mbps(t.gpu_in, t.gpu_ms);
+    Rec v = {{"corpus", q(t.corpus)}, {"file", "TOTAL"}, {"quality", u(uint64_t(t.quality))},
+             {"lgwin", u(o.lgwin)}, {"lib_mode", mode_name(t.mode)}, {"input_bytes", u(t.in)},
+             {"lib_bytes", u(t.lib)}, {"lib_ms", d(t.lib_ms)}, {"cpu_mbps", d(mbps(t.in, t.lib_ms))},
+             {"streams", u(t.files)}, {"cpu_streams_per_s", d(per_s(t.files, t.lib_ms))},
+             {"cpu_ms_per_stream", d(t.lib_ms / nf)}, {"ctx_fixed_bytes", u(t.ctx_fixed_bytes)},
+             {"comp_fixed_bytes", u(t.comp_fixed_bytes)}};
+    for (size_t k = 0; k < o.threads.size(); ++k) {
+      const std::string p = "cpu_" + std::to_string(o.threads[k]) + "t_";
+      if (k < t.mt_ms.size() && t.mt_ms[k] > 0) {
+        v[p + "mbps"] = d(t.mt_mbps(k));
+        v[p + "streams_per_s"] = d(per_s(t.files, t.mt_ms[k]));
+        v[p + "ms_per_stream"] = d(t.mt_lat_ms[k] / nf);
+        if (t.gpu_files) v["gpu_vs_" + std::to_string(o.threads[k]) + "t"] = d(g / t.mt_mbps(k));
+      }
     }
-    const double nf = double(std::max<size_t>(t.files, 1));
-    std::fprintf(f, ",%zu,%.3f,%.3f,%.3f,%.3f,", t.files, per_s(t.files, t.lib_ms), t.lib_ms / nf,
-                 per_s(t.files, t.mt_ms), t.mt_lat_ms / nf);
     if (t.gpu_files) {
-      std::fprintf(f, "%.3f,%.3f", per_s(t.gpu_files, t.gpu_ms), t.gpu_ms / double(t.gpu_files));
+      v["gpu_bytes"] = u(t.gpu);
+      v["pct_of_lib"] = d(100.0 * double(t.gpu) / double(std::max<uint64_t>(t.gpu_lib, 1)), "%.4f");
+      v["gpu_ms"] = d(t.gpu_ms);
+      v["gpu_mbps"] = d(g);
+      v["speedup_vs_1t"] = d(t.gpu_ms > 0 ? t.gpu_lib_ms / t.gpu_ms : 0.0);
+      v["verify_libbrotli"] = u(t.lib_ok) + "/" + u(t.gpu_files);
+      v["verify_tier2"] = o.tier2 ? u(t.t2_ok) + "/" + u(t.gpu_files) : std::string("skipped");
+      v["gpu_streams_per_s"] = d(per_s(t.gpu_files, t.gpu_ms));
+      v["gpu_ms_per_stream"] = d(t.gpu_ms / double(t.gpu_files));
     } else {
-      std::fprintf(f, ",");
+      v["verify_libbrotli"] = "n/a";
+      v["verify_tier2"] = "n/a";
     }
-    stages(t.profiled ? t.stages : std::vector<double>{});
-    std::fprintf(f, "\n");
+    if (t.profiled) {
+      for (size_t k = 0; k < t.stages.size() && k < cols.size(); ++k) v["ms_" + cols[k]] = d(t.stages[k]);
+    }
+    emit(v);
   }
   std::fclose(f);
   std::fprintf(stderr, "wrote %s\n", o.csv.c_str());
+}
+
+// --golden-write / --golden-check. Returns the number of differences (check).
+int golden(const Opts& o, const std::vector<std::string>& lines) {
+  if (!o.golden_write.empty()) {
+    FILE* f = std::fopen(o.golden_write.c_str(), "w");
+    if (!f) throw std::runtime_error("cannot write " + o.golden_write);
+    std::fprintf(f, "# bench_compress golden: corpus\tfile\tquality\tgpu_sha256\tgpu_size\tinput_sha256\n");
+    for (const std::string& l : lines) std::fprintf(f, "%s\n", l.c_str());
+    std::fclose(f);
+    std::printf("\ngolden: wrote %zu lines to %s\n", lines.size(), o.golden_write.c_str());
+  }
+  if (o.golden_check.empty()) return 0;
+  std::ifstream in(o.golden_check);
+  if (!in) throw std::runtime_error("cannot read " + o.golden_check);
+  std::map<std::string, std::string> ref;  // "corpus\tfile\tquality" -> rest
+  std::string l;
+  while (std::getline(in, l)) {
+    if (l.empty() || l[0] == '#') continue;
+    size_t p = 0;
+    for (int k = 0; k < 3 && p != std::string::npos; ++k) p = l.find('\t', p + (k ? 1 : 0));
+    if (p == std::string::npos) continue;
+    ref[l.substr(0, p)] = l.substr(p + 1);
+  }
+  int diffs = 0;
+  std::vector<std::string> shown;
+  for (const std::string& line : lines) {
+    size_t p = 0;
+    for (int k = 0; k < 3; ++k) p = line.find('\t', p + (k ? 1 : 0));
+    const std::string key = line.substr(0, p), val = line.substr(p + 1);
+    const auto it = ref.find(key);
+    if (it != ref.end() && it->second == val) continue;
+    ++diffs;
+    if (shown.size() < 20) {
+      std::string k = key;
+      std::replace(k.begin(), k.end(), '\t', ' ');
+      std::string a = it == ref.end() ? std::string("(missing in golden)") : it->second, b = val;
+      std::replace(a.begin(), a.end(), '\t', ' ');
+      std::replace(b.begin(), b.end(), '\t', ' ');
+      shown.push_back(k + ": golden " + a + " | now " + b);
+    }
+  }
+  std::printf("\ngolden check (%s): %zu streams compared, %d difference(s)%s\n", o.golden_check.c_str(),
+              lines.size(), diffs, diffs ? " (first 20 below)" : "");
+  for (const std::string& x : shown) std::printf("- %s\n", x.c_str());
+  return diffs;
 }
 
 int usage() {
@@ -1334,8 +1728,10 @@ int usage() {
                "usage: bench_compress [--quality 9,10,11] [--only SUBSTR] [--max-bytes N] "
                "[--no-silesia] [--no-web] [--no-match] [--synthetic] [--silesia-dir DIR] "
                "[--web-dir DIR] [--match-dir DIR] [--match-sample N] [--mode generic|text] "
-               "[--lgwin N] [--iters N] [--profile] [--no-tier2] [--threads N] [--chunk-mib N] "
-               "[--cpu-cache FILE] [--csv FILE] [--validation]\n");
+               "[--lgwin N] [--iters N] [--profile] [--no-tier2] [--threads 8,16] [--chunk-mib N] "
+               "[--no-batch] [--batch-range LO-HI] "
+               "[--cpu-cache FILE] [--csv FILE] [--validation] [--sync-stats|--no-sync-stats] "
+               "[--golden-write FILE] [--golden-check FILE]\n");
   return 2;
 }
 
@@ -1390,11 +1786,30 @@ int run(int argc, char** argv) {
       else if (a == "--iters" && has) o.iters = std::max(1, std::stoi(argv[++i]));
       else if (a == "--profile") o.profile = true;
       else if (a == "--no-tier2") o.tier2 = false;
-      else if (a == "--threads" && has) o.threads = std::max(0, std::stoi(argv[++i]));
+      else if (a == "--threads" && has) {
+        o.threads.clear();
+        std::stringstream ss(argv[++i]);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+          if (!tok.empty() && std::stoi(tok) > 0) o.threads.push_back(std::stoi(tok));
+        }
+      }
+      else if (a == "--no-batch") o.batch = false;
+      else if (a == "--batch-range" && has) {
+        const std::string r = argv[++i];
+        const size_t dash = r.find('-');
+        if (dash == std::string::npos) throw std::invalid_argument("--batch-range LO-HI (KiB)");
+        o.batch_lo = std::stoull(r.substr(0, dash)) * 1024;
+        o.batch_hi = std::stoull(r.substr(dash + 1)) * 1024;
+      }
       else if (a == "--chunk-mib" && has) o.chunk_bytes = std::max<uint64_t>(1, std::stoull(argv[++i])) << 20;
       else if (a == "--cpu-cache" && has) o.cpu_cache = argv[++i];
       else if (a == "--csv" && has) o.csv = argv[++i];
       else if (a == "--validation") o.validation = true;
+      else if (a == "--sync-stats") o.sync_stats = true;
+      else if (a == "--no-sync-stats") o.sync_stats = false;
+      else if (a == "--golden-write" && has) o.golden_write = argv[++i];
+      else if (a == "--golden-check" && has) o.golden_check = argv[++i];
       else {
         std::fprintf(stderr, "unknown or incomplete option %s\n", a.c_str());
         return usage();
@@ -1429,13 +1844,40 @@ int run(int argc, char** argv) {
     else notes.push_back("web corpus not found at " + o.web_dir + " (skipped)");
   }
   for (Corpus& c : corpora) c.mode = o.mode;
-  if (o.match) {
+  if (o.match || o.batch) {
     if (fs::is_directory(fs::path(o.match_dir) / "match", ec) &&
         fs::is_directory(fs::path(o.match_dir) / "match-timeline", ec)) {
       Corpus v4{"match-v4", {}}, v5{"match-v5", {}};
       scan_match(o.match_dir, o.match_sample, v4, v5, notes);
-      corpora.push_back(std::move(v4));
-      corpora.push_back(std::move(v5));
+      if (o.batch) {  // json-batch: the (sampled) match streams with packed size in [lo, hi]
+        Corpus b{"json-batch", {}};
+        b.packed = b.distribution = b.batch = true;
+        b.mode = BROTLI_MODE_TEXT;
+        for (const Corpus* c : {&v4, &v5}) {
+          for (const Entry& e : c->files) {
+            const uint64_t n = packed_size(e.match, e.timeline);
+            if (n < o.batch_lo || n > o.batch_hi) continue;
+            Entry x = e;
+            x.est = n;
+            b.files.push_back(std::move(x));
+          }
+        }
+        std::stable_sort(b.files.begin(), b.files.end(),
+                         [](const Entry& a, const Entry& c) { return a.est < c.est; });
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "json-batch: %zu of the %zu match streams have a packed size in "
+                      "[%llu, %llu] KiB", b.files.size(), v4.files.size() + v5.files.size(),
+                      (unsigned long long)(o.batch_lo / 1024), (unsigned long long)(o.batch_hi / 1024));
+        notes.push_back(buf);
+        if (o.match) {
+          corpora.push_back(std::move(v4));
+          corpora.push_back(std::move(v5));
+        }
+        corpora.push_back(std::move(b));
+      } else {
+        corpora.push_back(std::move(v4));
+        corpora.push_back(std::move(v5));
+      }
     } else {
       notes.push_back("match corpus not found at " + o.match_dir + " (skipped)");
     }
@@ -1466,6 +1908,7 @@ int run(int argc, char** argv) {
     return 77;
   }
   vbr::Context& ctx = *ctxp;
+  const uint64_t ctx_fixed = ctx.memory_in_use_bytes();
 
   std::printf("# vbrotli compression benchmark\n\n");
   std::printf("- device: %s; validation %s\n", ctx.info().name.c_str(),
@@ -1473,12 +1916,22 @@ int run(int argc, char** argv) {
   std::printf("- lgwin %u; GPU time = vbr::Compressor::compress() wall clock (upload + GPU + "
               "download), best of %d after an untimed warm-up%s\n",
               o.lgwin, o.iters, o.profile ? ", with --profile timestamps" : "");
-  std::printf("- CPU = libbrotli BrotliEncoderCompress (size hint = input length), single thread (and "
-              "%d threads over the corpus streams); MB/s = 10^6 bytes per second of uncompressed input\n",
-              o.threads);
+  {
+    std::string ts;
+    for (int n : o.threads) ts += (ts.empty() ? "" : ", ") + std::to_string(n);
+    std::printf("- CPU = libbrotli BrotliEncoderCompress (size hint = input length), single thread and "
+                "%s std::threads over the corpus streams (%u hardware threads); MB/s = 10^6 bytes per "
+                "second of uncompressed input\n",
+                ts.empty() ? "no" : ts.c_str(), std::thread::hardware_concurrency());
+  }
   std::printf("- libbrotli mode: %s for silesia / web / synthetic; ALWAYS text for match-v4 / match-v5 "
               "(production: q10, BROTLI_MODE_TEXT, lgwin 22). vbr::Compressor has no mode parameter.\n",
               mode_name(o.mode));
+  if (o.batch) {
+    std::printf("- json-batch: production batch profile = every match-v4 / match-v5 stream with packed size "
+                "in [%llu, %llu] KiB (libbrotli text mode); batch MB/s = total bytes / total wall clock\n",
+                (unsigned long long)(o.batch_lo / 1024), (unsigned long long)(o.batch_hi / 1024));
+  }
   if (o.match) {
     std::printf("- match-v4 / match-v5: one stream per match = JSON.stringify({ s: match file, t: "
                 "timeline file }) as in production (production JSON packer)\n");
@@ -1489,14 +1942,16 @@ int run(int argc, char** argv) {
   std::fflush(stdout);
 
   int failures = esc_fail;
+  std::vector<std::string> golden_lines;
   std::vector<Row> rows;
   std::vector<Total> totals;
   try {
-    Bench b(ctx, o);
+    Bench b(ctx, o, ctx_fixed);
     for (Corpus& c : corpora) b.run_corpus(c);
     failures += b.failures;
     rows = std::move(b.rows);
     totals = std::move(b.totals);
+    golden_lines = std::move(b.golden);
   } catch (const FatalGpu& e) {
     std::printf("\nFATAL: %s\n", e.what());
     std::fprintf(stderr, "FATAL: %s\n", e.what());
@@ -1504,6 +1959,7 @@ int run(int argc, char** argv) {
   }
   print_tables(o, rows, totals);
   if (!o.csv.empty()) write_csv(o, rows, totals);
+  failures += golden(o, golden_lines);
 
   const uint32_t verr = ctx.validation_error_count();
   if (ctx.validation_enabled()) std::printf("\nvalidation errors: %u\n", verr);

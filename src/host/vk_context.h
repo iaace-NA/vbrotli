@@ -68,6 +68,27 @@ struct DeviceInfo {
   VkDeviceSize device_local_bytes = 0;
 };
 
+// Host <-> GPU synchronization statistics (Context::sync_stats). Counters are always maintained
+// (a clock read per blocking wait); gpu_ms / timed_submissions only while
+// Context::set_submission_timing(true).
+struct SyncStats {
+  uint64_t waits = 0;           // every host block on the GPU (= submit + upload + download waits)
+  uint64_t submit_waits = 0;    // submit_and_wait (incl. fill_zero)
+  uint64_t upload_waits = 0;    // staging-ring waits inside upload() (slot reuse + final drain)
+  uint64_t download_waits = 0;  // staging-ring waits inside download() (one per chunk)
+  double wait_ms = 0.0;         // host wall time blocked in those vkWaitSemaphores calls
+  double gpu_ms = 0.0;          // GPU execution time of every timed submission (timestamps)
+  uint64_t timed_submissions = 0;
+  uint64_t peak_bytes = 0;      // high-water mark of memory_in_use_bytes()
+  // Split of wait_ms / gpu_ms by kind (wait_ms = submit + upload + download wait ms).
+  double submit_wait_ms = 0.0;
+  double upload_wait_ms = 0.0;
+  double download_wait_ms = 0.0;
+  double transfer_gpu_ms = 0.0;  // part of gpu_ms spent in staging-ring copies
+  uint64_t upload_bytes = 0;     // bytes through upload() / download()
+  uint64_t download_bytes = 0;
+};
+
 class Context {
  public:
   // Creates instance (API 1.3), picks a device, enables required features, creates one compute queue,
@@ -130,6 +151,18 @@ class Context {
   // Records commands into a fresh primary command buffer, submits it on the compute queue
   // signalling the context's timeline semaphore, waits, and frees it. Throws on device loss.
   void submit_and_wait(const std::function<void(VkCommandBuffer)>& record);
+
+  // Synchronization / memory statistics (see SyncStats). reset_sync_stats() zeroes the counters
+  // and sets peak_bytes to the current memory_in_use_bytes().
+  SyncStats sync_stats() const;
+  void reset_sync_stats();
+  // When on, every command buffer the Context submits (submit_and_wait, fill_zero and the
+  // staging-ring copies of upload / download) is bracketed by GPU timestamps (query pool reset in
+  // the same command buffer) and SyncStats::gpu_ms accumulates their execution time. Default off;
+  // no effect (and submission_timing() stays false) if the queue has no timestamp support.
+  // Never changes what the recorded work computes.
+  void set_submission_timing(bool on);
+  bool submission_timing() const;
 
   // Recording helpers (use inside submit_and_wait).
   static void cmd_dispatch(VkCommandBuffer cmd, const Pipeline& p, const void* push_constants,

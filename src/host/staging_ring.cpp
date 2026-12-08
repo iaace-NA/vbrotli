@@ -42,19 +42,30 @@ uint64_t submit_signal(StagingRing& ring, VkCommandBuffer cmd) {
   return value;
 }
 
-void record_copy(StagingSlot& slot, VkBuffer src, VkDeviceSize src_offset, VkBuffer dst,
-                 VkDeviceSize dst_offset, VkDeviceSize bytes) {
+void record_copy(StagingSlot& slot, size_t slot_index, const StagingHooks* hooks, VkBuffer src,
+                 VkDeviceSize src_offset, VkBuffer dst, VkDeviceSize dst_offset,
+                 VkDeviceSize bytes) {
   check(vkResetCommandBuffer(slot.cmd, 0), "vkResetCommandBuffer");
   VkCommandBufferBeginInfo begin{};
   begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   check(vkBeginCommandBuffer(slot.cmd, &begin), "vkBeginCommandBuffer");
+  if (hooks && hooks->begin_copy) hooks->begin_copy(hooks->user, slot.cmd, slot_index);
   VkBufferCopy copy{};
   copy.srcOffset = src_offset;
   copy.dstOffset = dst_offset;
   copy.size = bytes;
   vkCmdCopyBuffer(slot.cmd, src, dst, 1, &copy);
+  if (hooks && hooks->end_copy) hooks->end_copy(hooks->user, slot.cmd, slot_index);
   check(vkEndCommandBuffer(slot.cmd), "vkEndCommandBuffer");
+}
+
+// Waits for slot `slot_index`'s last copy (through the hooks when given).
+void wait_slot(const StagingRing& ring, size_t slot_index, const StagingHooks* hooks) {
+  const uint64_t value = ring.slots[slot_index].last_value;
+  if (hooks && hooks->wait) hooks->wait(hooks->user, ring, value);
+  else staging_ring_wait(ring, value);
+  if (hooks && hooks->copy_done) hooks->copy_done(hooks->user, slot_index);
 }
 
 }  // namespace
@@ -135,34 +146,40 @@ void staging_ring_destroy(StagingRing& ring) {
 }
 
 void staging_ring_upload(StagingRing& ring, const Buffer& dst, const void* src,
-                         VkDeviceSize bytes, VkDeviceSize dst_offset) {
+                         VkDeviceSize bytes, VkDeviceSize dst_offset, const StagingHooks* hooks) {
   check_range(dst_offset, bytes, dst.size, "upload");
   if (bytes == 0) return;
 
   const VkDeviceSize slot_bytes = ring.slot_bytes;
   const VkDeviceSize chunk_count = (bytes + slot_bytes - 1) / slot_bytes;
   for (VkDeviceSize i = 0; i < chunk_count; ++i) {
-    StagingSlot& slot = ring.slots[static_cast<size_t>(i % kSlotCount)];
+    const size_t s = static_cast<size_t>(i % kSlotCount);
+    StagingSlot& slot = ring.slots[s];
     const VkDeviceSize offset = i * slot_bytes;
     const VkDeviceSize chunk = std::min(slot_bytes, bytes - offset);
 
     if (slot.pending) {
-      staging_ring_wait(ring, slot.last_value);
+      wait_slot(ring, s, hooks);
       slot.pending = false;
     }
     std::memcpy(slot.buffer.mapped, static_cast<const uint8_t*>(src) + offset,
                 static_cast<size_t>(chunk));
-    record_copy(slot, slot.buffer.buffer, 0, dst.buffer, dst_offset + offset, chunk);
+    record_copy(slot, s, hooks, slot.buffer.buffer, 0, dst.buffer, dst_offset + offset, chunk);
     slot.last_value = submit_signal(ring, slot.cmd);
     slot.pending = true;
   }
-  for (const StagingSlot& slot : ring.slots) {
-    if (slot.pending) staging_ring_wait(ring, slot.last_value);
+  for (size_t s = 0; s < ring.slots.size(); ++s) {
+    StagingSlot& slot = ring.slots[s];
+    if (slot.pending) {
+      wait_slot(ring, s, hooks);
+      // Done: a later call must not wait for (and count) this copy again.
+      slot.pending = false;
+    }
   }
 }
 
 void staging_ring_download(StagingRing& ring, const Buffer& src, void* dst, VkDeviceSize bytes,
-                           VkDeviceSize src_offset) {
+                           VkDeviceSize src_offset, const StagingHooks* hooks) {
   check_range(src_offset, bytes, src.size, "download");
   if (bytes == 0) return;
 
@@ -170,8 +187,9 @@ void staging_ring_download(StagingRing& ring, const Buffer& src, void* dst, VkDe
   const VkDeviceSize chunk_count = (bytes + slot_bytes - 1) / slot_bytes;
 
   auto drain = [&](VkDeviceSize chunk_index) {
-    StagingSlot& slot = ring.slots[static_cast<size_t>(chunk_index % kSlotCount)];
-    staging_ring_wait(ring, slot.last_value);
+    const size_t s = static_cast<size_t>(chunk_index % kSlotCount);
+    StagingSlot& slot = ring.slots[s];
+    wait_slot(ring, s, hooks);
     const VkDeviceSize offset = chunk_index * slot_bytes;
     const VkDeviceSize chunk = std::min(slot_bytes, bytes - offset);
     std::memcpy(static_cast<uint8_t*>(dst) + offset, slot.buffer.mapped,
@@ -180,7 +198,8 @@ void staging_ring_download(StagingRing& ring, const Buffer& src, void* dst, VkDe
   };
 
   for (VkDeviceSize i = 0; i < chunk_count; ++i) {
-    StagingSlot& slot = ring.slots[static_cast<size_t>(i % kSlotCount)];
+    const size_t s = static_cast<size_t>(i % kSlotCount);
+    StagingSlot& slot = ring.slots[s];
     const VkDeviceSize offset = i * slot_bytes;
     const VkDeviceSize chunk = std::min(slot_bytes, bytes - offset);
 
@@ -189,7 +208,7 @@ void staging_ring_download(StagingRing& ring, const Buffer& src, void* dst, VkDe
       // (its copy may already be done while more recent copies are in flight).
       drain(i - kSlotCount);
     }
-    record_copy(slot, src.buffer, src_offset + offset, slot.buffer.buffer, 0, chunk);
+    record_copy(slot, s, hooks, src.buffer, src_offset + offset, slot.buffer.buffer, 0, chunk);
     slot.last_value = submit_signal(ring, slot.cmd);
     slot.pending = true;
   }

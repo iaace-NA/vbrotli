@@ -23,6 +23,6 @@ target_compile_options(bench_compress PRIVATE -Wall -Wextra)
 
 # Smoke test of the tool itself: synthetic inputs only (incl. a packed-JSON stream; the escaper
 # self-test runs on every invocation), q9, validation on.
-add_test(NAME bench_smoke COMMAND bench_compress --quality 9 --no-silesia --no-web --no-match --synthetic
+add_test(NAME bench_smoke COMMAND bench_compress --quality 9 --no-silesia --no-web --no-match --no-batch --synthetic
                                   --threads 2 --validation)
 set_tests_properties(bench_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)

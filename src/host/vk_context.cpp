@@ -5,6 +5,7 @@
 #include "vk_util.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -410,6 +411,65 @@ struct Context::Impl {
   // created through this context (staging-ring slot buffers included).
   uint64_t memory_budget_bytes = 0;
   uint64_t memory_in_use_bytes = 0;
+
+  // Synchronization statistics / optional submission timestamps (Context::sync_stats).
+  SyncStats sync{};
+  bool timing = false;
+  VkQueryPool ts_pool = VK_NULL_HANDLE;
+  uint32_t ts_valid_bits = 0;  // of the compute queue family (0 = no timestamps)
+  double ts_period_ns = 1.0;
+  // Query pairs: [0,1] submit_and_wait, then 3 upload-ring slots, then 3 readback-ring slots.
+  static constexpr uint32_t kTsQueries = 2 * (1 + 3 + 3);
+
+  void note_alloc() { sync.peak_bytes = std::max(sync.peak_bytes, memory_in_use_bytes); }
+
+  // Blocks until the timeline reaches `value`; counted as one wait of the given kind.
+  void wait_value(uint64_t value, uint64_t& kind, double& kind_ms) {
+    VkSemaphoreWaitInfo wait{};
+    wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wait.semaphoreCount = 1;
+    wait.pSemaphores = &timeline;
+    wait.pValues = &value;
+    const auto t0 = std::chrono::steady_clock::now();
+    const VkResult r = vkWaitSemaphores(device, &wait, UINT64_MAX);
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    sync.wait_ms += ms;
+    kind_ms += ms;
+    ++sync.waits;
+    ++kind;
+    check(r, "vkWaitSemaphores");
+  }
+
+  // Timestamp pair q, q+1 around a command buffer's work (timing on only).
+  void ts_begin(VkCommandBuffer cmd, uint32_t q) const {
+    if (!timing) return;
+    vkCmdResetQueryPool(cmd, ts_pool, q, 2);
+    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, ts_pool, q);
+  }
+  void ts_end(VkCommandBuffer cmd, uint32_t q) const {
+    if (!timing) return;
+    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, ts_pool, q + 1);
+  }
+  // After the submission's wait: accumulate its GPU time.
+  void ts_collect(uint32_t q, bool transfer) {
+    if (!timing) return;
+    uint64_t t[2] = {0, 0};
+    const VkResult r = vkGetQueryPoolResults(device, ts_pool, q, 2, sizeof(t), t, sizeof(uint64_t),
+                                             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    if (r != VK_SUCCESS) return;
+    const uint64_t mask = ts_valid_bits >= 64 ? ~0ull : ((1ull << ts_valid_bits) - 1);
+    const uint64_t ticks = (t[1] - t[0]) & mask;
+    const double ms = double(ticks) * ts_period_ns * 1e-6;
+    sync.gpu_ms += ms;
+    if (transfer) sync.transfer_gpu_ms += ms;
+    ++sync.timed_submissions;
+  }
+
+  // Staging-ring hooks (wait accounting + optional per-copy timestamps). Query pairs:
+  // upload-ring slot s -> 2 + 2s, readback-ring slot s -> 8 + 2s.
+  StagingHooks upload_hooks{}, download_hooks{};
+  void init_hooks();
 };
 
 // ---------------------------------------------------------------------------
@@ -425,6 +485,10 @@ Context::~Context() {
   }
   impl.upload_ring.reset();   // destroys ring buffers before the allocator (VMA would assert)
   impl.readback_ring.reset();
+  if (impl.ts_pool != VK_NULL_HANDLE) {
+    vkDestroyQueryPool(impl.device, impl.ts_pool, nullptr);
+    impl.ts_pool = VK_NULL_HANDLE;
+  }
   if (impl.timeline != VK_NULL_HANDLE) {
     vkDestroySemaphore(impl.device, impl.timeline, nullptr);
     impl.timeline = VK_NULL_HANDLE;
@@ -566,6 +630,7 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
     throw std::runtime_error("selected device has no compute queue family");
   }
   impl.queue_family = family;
+  impl.ts_valid_bits = families[family].timestampValidBits;
 
   const float priority = 1.0f;
   VkDeviceQueueCreateInfo queue_info{};
@@ -594,6 +659,7 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
     vkGetPhysicalDeviceProperties2(impl.physical_device, &properties_2);
 
     const uint32_t subgroup_size = subgroup.properties_11.subgroupSize;
+    impl.ts_period_ns = double(properties_2.properties.limits.timestampPeriod);
     impl.info.name = properties_2.properties.deviceName;
     impl.info.api_version = properties_2.properties.apiVersion;
     impl.info.vendor_id = properties_2.properties.vendorID;
@@ -680,6 +746,8 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
       impl.memory_in_use_bytes += static_cast<uint64_t>(slot.buffer.size);
     }
   }
+  impl.note_alloc();
+  impl.init_hooks();
 
   // --- pipeline cache -------------------------------------------------------------
   {
@@ -730,6 +798,28 @@ bool Context::validation_enabled() const { return impl_->validation_on; }
 uint64_t Context::memory_budget_bytes() const { return impl_->memory_budget_bytes; }
 uint64_t Context::memory_in_use_bytes() const { return impl_->memory_in_use_bytes; }
 
+SyncStats Context::sync_stats() const { return impl_->sync; }
+
+void Context::reset_sync_stats() {
+  impl_->sync = SyncStats{};
+  impl_->sync.peak_bytes = impl_->memory_in_use_bytes;
+}
+
+void Context::set_submission_timing(bool on) {
+  Impl& impl = *impl_;
+  if (on && impl.ts_valid_bits == 0) on = false;  // queue family without timestamps
+  if (on && impl.ts_pool == VK_NULL_HANDLE) {
+    VkQueryPoolCreateInfo qi{};
+    qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qi.queryCount = Impl::kTsQueries;
+    check(vkCreateQueryPool(impl.device, &qi, nullptr, &impl.ts_pool), "vkCreateQueryPool");
+  }
+  impl.timing = on;
+}
+
+bool Context::submission_timing() const { return impl_->timing; }
+
 // ---------------------------------------------------------------------------
 // Buffers
 // ---------------------------------------------------------------------------
@@ -748,6 +838,7 @@ Buffer Context::create_device_buffer(VkDeviceSize size, VkBufferUsageFlags extra
   alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
   Buffer out = allocate_buffer(impl.device, impl.allocator, size, kUsage | extra_usage, alloc_info);
   impl.memory_in_use_bytes += out.size;
+  impl.note_alloc();
   return out;
 }
 
@@ -769,6 +860,7 @@ Buffer Context::create_host_buffer(VkDeviceSize size, bool readback) {
                                : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
   Buffer out = allocate_buffer(impl.device, impl.allocator, size, kUsage, alloc_info);
   impl.memory_in_use_bytes += out.size;
+  impl.note_alloc();
   return out;
 }
 
@@ -784,11 +876,44 @@ void Context::destroy_buffer(Buffer& b) {
 // ---------------------------------------------------------------------------
 void Context::upload(const Buffer& dst, const void* src, VkDeviceSize bytes,
                      VkDeviceSize dst_offset) {
-  staging_ring_upload(*impl_->upload_ring, dst, src, bytes, dst_offset);
+  if (bytes > 0) impl_->sync.upload_bytes += bytes;
+  staging_ring_upload(*impl_->upload_ring, dst, src, bytes, dst_offset, &impl_->upload_hooks);
 }
 
 void Context::download(const Buffer& src, void* dst, VkDeviceSize bytes, VkDeviceSize src_offset) {
-  staging_ring_download(*impl_->readback_ring, src, dst, bytes, src_offset);
+  if (bytes > 0) impl_->sync.download_bytes += bytes;
+  staging_ring_download(*impl_->readback_ring, src, dst, bytes, src_offset, &impl_->download_hooks);
+}
+
+void Context::Impl::init_hooks() {
+  upload_hooks.user = this;
+  upload_hooks.wait = [](void* u, const StagingRing&, uint64_t value) {
+    Impl& i = *static_cast<Impl*>(u);
+    i.wait_value(value, i.sync.upload_waits, i.sync.upload_wait_ms);
+  };
+  upload_hooks.begin_copy = [](void* u, VkCommandBuffer cmd, size_t slot) {
+    static_cast<Impl*>(u)->ts_begin(cmd, uint32_t(2 + 2 * slot));
+  };
+  upload_hooks.end_copy = [](void* u, VkCommandBuffer cmd, size_t slot) {
+    static_cast<Impl*>(u)->ts_end(cmd, uint32_t(2 + 2 * slot));
+  };
+  upload_hooks.copy_done = [](void* u, size_t slot) {
+    static_cast<Impl*>(u)->ts_collect(uint32_t(2 + 2 * slot), true);
+  };
+  download_hooks.user = this;
+  download_hooks.wait = [](void* u, const StagingRing&, uint64_t value) {
+    Impl& i = *static_cast<Impl*>(u);
+    i.wait_value(value, i.sync.download_waits, i.sync.download_wait_ms);
+  };
+  download_hooks.begin_copy = [](void* u, VkCommandBuffer cmd, size_t slot) {
+    static_cast<Impl*>(u)->ts_begin(cmd, uint32_t(8 + 2 * slot));
+  };
+  download_hooks.end_copy = [](void* u, VkCommandBuffer cmd, size_t slot) {
+    static_cast<Impl*>(u)->ts_end(cmd, uint32_t(8 + 2 * slot));
+  };
+  download_hooks.copy_done = [](void* u, size_t slot) {
+    static_cast<Impl*>(u)->ts_collect(uint32_t(8 + 2 * slot), true);
+  };
 }
 
 void Context::fill_zero(const Buffer& dst) {
@@ -913,7 +1038,9 @@ void Context::submit_and_wait(const std::function<void(VkCommandBuffer)>& record
   begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   check(vkBeginCommandBuffer(cmd, &begin_info), "vkBeginCommandBuffer");
+  impl.ts_begin(cmd, 0);
   record(cmd);
+  impl.ts_end(cmd, 0);
   check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
 
   const uint64_t value = ++impl.timeline_value;
@@ -932,12 +1059,8 @@ void Context::submit_and_wait(const std::function<void(VkCommandBuffer)>& record
   submit.pCommandBufferInfos = &command;
   check(vkQueueSubmit2(impl.queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit2");
 
-  VkSemaphoreWaitInfo wait{};
-  wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-  wait.semaphoreCount = 1;
-  wait.pSemaphores = &impl.timeline;
-  wait.pValues = &value;
-  check(vkWaitSemaphores(impl.device, &wait, UINT64_MAX), "vkWaitSemaphores");
+  impl.wait_value(value, impl.sync.submit_waits, impl.sync.submit_wait_ms);
+  impl.ts_collect(0, false);
 
   vkFreeCommandBuffers(impl.device, impl.command_pool, 1, &cmd);
 }
