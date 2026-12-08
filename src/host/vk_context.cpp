@@ -866,6 +866,10 @@ Buffer Context::create_host_buffer(VkDeviceSize size, bool readback) {
 
 void Context::destroy_buffer(Buffer& b) {
   if (b.buffer == VK_NULL_HANDLE) return;
+  if (b.allocation == VK_NULL_HANDLE) {  // a view (Buffer::view): owns nothing
+    b = Buffer{};
+    return;
+  }
   vmaDestroyBuffer(impl_->allocator, b.buffer, b.allocation);
   impl_->memory_in_use_bytes -= b.size;
   b = Buffer{};
@@ -924,7 +928,7 @@ void Context::fill_zero(const Buffer& dst) {
   const VkDeviceSize aligned = dst.size & ~VkDeviceSize(3);
   const VkDeviceSize remainder = dst.size - aligned;
   submit_and_wait([&dst, aligned](VkCommandBuffer cmd) {
-    if (aligned > 0) vkCmdFillBuffer(cmd, dst.buffer, 0, aligned, 0);
+    if (aligned > 0) vkCmdFillBuffer(cmd, dst.buffer, dst.offset, aligned, 0);
   });
   if (remainder > 0) {
     const uint8_t zeros[3] = {0, 0, 0};
@@ -1065,8 +1069,157 @@ void Context::submit_and_wait(const std::function<void(VkCommandBuffer)>& record
   vkFreeCommandBuffers(impl.device, impl.command_pool, 1, &cmd);
 }
 
+namespace {
+thread_local CmdTape* t_capture = nullptr;
+
+CmdTape::Op& tape_op(CmdTape& t, CmdTape::Op::Kind kind) {
+  t.steps.back().emplace_back();
+  CmdTape::Op& op = t.steps.back().back();
+  op.kind = kind;
+  return op;
+}
+
+void tape_pipeline(CmdTape::Op& op, const Pipeline& p, const void* push_constants) {
+  op.pipeline = p.pipeline;
+  op.layout = p.layout;
+  if (p.push_constant_bytes != 0 && push_constants != nullptr) {
+    if (p.push_constant_bytes > sizeof(op.pc)) throw std::logic_error("CmdTape: push constants > 128 bytes");
+    op.pc_bytes = p.push_constant_bytes;
+    std::memcpy(op.pc, push_constants, p.push_constant_bytes);
+  }
+}
+
+void replay_op(VkCommandBuffer cmd, const CmdTape& t, const CmdTape::Op& op) {
+  switch (op.kind) {
+    case CmdTape::Op::Dispatch:
+    case CmdTape::Op::DispatchIndirect:
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.pipeline);
+      if (op.pc_bytes != 0) {
+        vkCmdPushConstants(cmd, op.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, op.pc_bytes, op.pc);
+      }
+      if (op.kind == CmdTape::Op::Dispatch) {
+        vkCmdDispatch(cmd, op.g[0], op.g[1], op.g[2]);
+      } else {
+        vkCmdDispatchIndirect(cmd, op.buf, op.off);
+      }
+      break;
+    case CmdTape::Op::Fill:
+      vkCmdFillBuffer(cmd, op.buf, op.off, op.size, op.data);
+      break;
+    case CmdTape::Op::Copy:
+      vkCmdCopyBuffer(cmd, op.buf, op.buf2, op.region_count, t.regions.data() + op.region_first);
+      break;
+  }
+}
+}  // namespace
+
+void Context::begin_capture(CmdTape* tape) { t_capture = tape; }
+CmdTape* Context::capturing() { return t_capture; }
+
+void Context::replay(VkCommandBuffer cmd, std::span<CmdTape* const> tapes) {
+  size_t steps = 0;
+  for (const CmdTape* t : tapes) steps = std::max(steps, t->steps.size());
+  for (size_t k = 0; k < steps; ++k) {
+    bool any = false;
+    for (const CmdTape* t : tapes) {
+      if (k >= t->steps.size()) continue;
+      for (const CmdTape::Op& op : t->steps[k]) {
+        replay_op(cmd, *t, op);
+        any = true;
+      }
+    }
+    if (any) cmd_barrier(cmd);
+  }
+}
+
+void Context::cmd_fill(VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize off, VkDeviceSize size,
+                       uint32_t data) {
+  if (CmdTape* t = t_capture) {
+    CmdTape::Op& op = tape_op(*t, CmdTape::Op::Fill);
+    op.buf = buf;
+    op.off = off;
+    op.size = size;
+    op.data = data;
+    return;
+  }
+  vkCmdFillBuffer(cmd, buf, off, size, data);
+}
+
+void Context::cmd_copy(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
+                       std::span<const VkBufferCopy> regions) {
+  if (regions.empty()) return;
+  if (CmdTape* t = t_capture) {
+    CmdTape::Op& op = tape_op(*t, CmdTape::Op::Copy);
+    op.buf = src;
+    op.buf2 = dst;
+    op.region_first = uint32_t(t->regions.size());
+    op.region_count = uint32_t(regions.size());
+    t->regions.insert(t->regions.end(), regions.begin(), regions.end());
+    return;
+  }
+  vkCmdCopyBuffer(cmd, src, dst, uint32_t(regions.size()), regions.data());
+}
+
+void Context::cmd_dispatch_indirect(VkCommandBuffer cmd, const Pipeline& p,
+                                    const void* push_constants, VkBuffer buf, VkDeviceSize off) {
+  if (CmdTape* t = t_capture) {
+    CmdTape::Op& op = tape_op(*t, CmdTape::Op::DispatchIndirect);
+    tape_pipeline(op, p, push_constants);
+    op.buf = buf;
+    op.off = off;
+    return;
+  }
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+  if (p.push_constant_bytes != 0 && push_constants != nullptr) {
+    vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.push_constant_bytes,
+                       push_constants);
+  }
+  vkCmdDispatchIndirect(cmd, buf, off);
+}
+
+void Context::cmd_compute_barrier(VkCommandBuffer cmd) {
+  if (CmdTape* t = t_capture) {
+    t->steps.emplace_back();
+    return;
+  }
+  VkMemoryBarrier2 b{};
+  b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+  b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+  b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+  b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+  b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+  VkDependencyInfo dep{};
+  dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+  dep.memoryBarrierCount = 1;
+  dep.pMemoryBarriers = &b;
+  vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+void Context::cmd_host_read_barrier(VkCommandBuffer cmd) {
+  VkMemoryBarrier2 b{};
+  b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+  b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+  b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+  b.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+  b.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+  VkDependencyInfo dep{};
+  dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+  dep.memoryBarrierCount = 1;
+  dep.pMemoryBarriers = &b;
+  vkCmdPipelineBarrier2(cmd, &dep);
+}
+
 void Context::cmd_dispatch(VkCommandBuffer cmd, const Pipeline& p, const void* push_constants,
                            uint32_t gx, uint32_t gy, uint32_t gz) {
+  if (CmdTape* t = t_capture) {
+    CmdTape::Op& op = tape_op(*t, CmdTape::Op::Dispatch);
+    tape_pipeline(op, p, push_constants);
+    op.g[0] = gx;
+    op.g[1] = gy;
+    op.g[2] = gz;
+    return;
+  }
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
   if (p.push_constant_bytes != 0 && push_constants != nullptr) {
     vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.push_constant_bytes,
@@ -1076,6 +1229,10 @@ void Context::cmd_dispatch(VkCommandBuffer cmd, const Pipeline& p, const void* p
 }
 
 void Context::cmd_barrier(VkCommandBuffer cmd) {
+  if (CmdTape* t = t_capture) {
+    t->steps.emplace_back();
+    return;
+  }
   VkMemoryBarrier2 barrier{};
   barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
   barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;

@@ -22,7 +22,11 @@
 #include "vbr_zopfli_abi.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -194,246 +198,9 @@ const char* Compressor::stage_name(uint32_t s) {
       "index",      "candidates", "dictionary", "score",        "q9 parse",   "tokfix",
       "cmd encode", "analysis",   "ctx hist",   "histograms",   "huffman",    "header+trees",
       "emit cmds",  "emit lits",  "bitpack",    "blockfin",     "layout",     "concat",
-      "zopfli dp",  "zopfli finish", "zopfli costs", "long matches"};
+      "zopfli dp",  "zopfli finish", "zopfli costs", "long matches", "block split", "cluster"};
   return s < kNumStages ? names[s] : "?";
 }
-
-struct Compressor::Impl {
-  Context& ctx;
-  StaticTables tables;
-  PrefixCodeLUT lut;
-  MatchFinder mf;
-  DictMatcher dm;
-  HuffmanBuilderGpu huff;
-  TreeSerializerGpu treeser;
-  BitPackerGpu bitpack;
-  BlockSplitter splitter;
-  std::unique_ptr<Q9Parser> parser;
-  std::unique_ptr<ZopfliParser> zparser;  // q10 / q11, created on first use
-  std::unique_ptr<CmdEncoder> enc;
-  std::unique_ptr<GpuScan> scan;
-  uint32_t sized_block = 0;
-  uint32_t last_nb = 0;  // meta-blocks of the last compress() (diagnostics)
-
-  Pipeline p_score, p_tokfix, p_blockfin, p_layout, p_concat;
-  Pipeline p_prep, p_lit, p_dparam, p_achoose, p_drewrite, p_ctxhist, p_hist, p_cmap, p_header,
-      p_emit, p_emitlit, p_rleopt, p_lkeys, p_lmatch, p_zmerge, p_tokhist, p_calcosts;
-
-  // Per-block working buffers (reused block after block).
-  Buffer lk_a, lv_a, lk_b, lv_b, lscr;  // q10 / q11 long-match index (per meta-block window)
-  Buffer input, cands, ccounts, dcands, tokens, lits, ce_out, ce_scratch, entries, bp_scratch;
-  Buffer csym, ctok, dscan, dsym, dctx, lsym, lpp, mode_hist, dcost, ainfo, ctx_lut, blen_tab,
-      chist, ctot, desc, counts, depths, codes, hres, hjobs, tsjobs, bufs;
-  // Per-stream buffers (one slot per block).
-  Buffer qcounts, metas, states, status, info, runs, tsres, bits, out, result;
-  M5Bufs bufs_h{};
-
-  explicit Impl(Context& c)
-      : ctx(c),
-        tables(build_static_tables()),
-        lut(build_prefix_code_lut()),
-        mf(c),
-        dm(c, tables),
-        huff(c),
-        treeser(c),
-        bitpack(c),
-        splitter(c) {
-    auto mk = [&](const char* name, uint32_t bytes) {
-      return ctx.create_compute_pipeline(shader_path(name), bytes);
-    };
-    p_score = mk("m3_score.spv", sizeof(M3ScorePush));
-    p_tokfix = mk("m3_tokfix.spv", sizeof(M3TokFixPush));
-    p_blockfin = mk("m3_blockfin.spv", sizeof(M3BlockFinPush));
-    p_layout = mk("m3_layout.spv", sizeof(M3LayoutPush));
-    p_concat = mk("m3_concat.spv", sizeof(M3ConcatPush));
-    p_prep = mk("m5_prep.spv", sizeof(M5Push));
-    p_lit = mk("m5_lit.spv", sizeof(M5Push));
-    p_dparam = mk("m5_dparam.spv", sizeof(M5Push));
-    p_achoose = mk("m5_achoose.spv", sizeof(M5Push));
-    p_drewrite = mk("m5_drewrite.spv", sizeof(M5Push));
-    p_ctxhist = mk("m5_ctxhist.spv", sizeof(M5Push));
-    p_hist = mk("m5_hist.spv", sizeof(M5Push));
-    p_cmap = mk("m5_cmap.spv", sizeof(M5Push));
-    p_header = mk("m5_header.spv", sizeof(M5Push));
-    p_emit = mk("m5_emit.spv", sizeof(M5Push));
-    p_emitlit = mk("m5_emit_lit.spv", sizeof(M5Push));
-    p_rleopt = mk("m5_rleopt.spv", sizeof(M5Push));
-    p_lkeys = mk("zp_lkeys.spv", sizeof(ZpLKeysPush));
-    p_lmatch = mk("zp_lmatch.spv", sizeof(ZpLMatchPush));
-    p_zmerge = mk("zp_merge.spv", sizeof(ZpMergePush));
-    p_tokhist = mk("zp_tokhist.spv", sizeof(ZpTokHistPush));
-    p_calcosts = mk("zp_calcosts.spv", sizeof(ZpCalCostsPush));
-
-    result = ctx.create_device_buffer(16);
-    bufs = ctx.create_device_buffer(sizeof(M5Bufs));
-    mode_hist = ctx.create_device_buffer(4 * 64 * 256 * 4);
-    dcost = ctx.create_device_buffer(VBR_M5_NUM_DPARAMS * 4);
-    ainfo = ctx.create_device_buffer(sizeof(M5AInfo));
-    ctx_lut = ctx.create_device_buffer(VBR_CONTEXT_LUT_BYTES);
-    ctx.upload(ctx_lut, lut.context_lut, VBR_CONTEXT_LUT_BYTES);
-    uint32_t bt[52];
-    for (int k = 0; k < 26; ++k) {
-      bt[k] = lut.block_len_offset[k];
-      bt[26 + k] = lut.block_len_nbits[k];
-    }
-    blen_tab = ctx.create_device_buffer(sizeof(bt));
-    ctx.upload(blen_tab, bt, sizeof(bt));
-    // Largest possible prefix-code set: 256 literal trees, 256 command trees, 256 distance trees,
-    // 3 x (block type + block count) codes, 2 context-map codes.
-    static_assert(VBR_M5_MAX_SYMS ==
-                  256u * (256u + 704u + kMaxDistAlphabet) + 3u * (258u + 26u) + 2u * (256u + 16u));
-    const VkDeviceSize max_sym = VBR_M5_MAX_SYMS;
-    counts = ctx.create_device_buffer(max_sym * 4);
-    depths = ctx.create_device_buffer(max_sym);
-    codes = ctx.create_device_buffer(max_sym * 2);
-    const VkDeviceSize max_jobs = kMaxJobs;
-    hres = ctx.create_device_buffer(max_jobs * sizeof(HuffmanResult));
-    hjobs = ctx.create_device_buffer(max_jobs * sizeof(HuffmanJob));
-    tsjobs = ctx.create_device_buffer(max_jobs * sizeof(TreeSerJob));
-    ctot = ctx.create_device_buffer(256 * 64 * 4);
-    tsres = ctx.create_device_buffer(max_jobs * sizeof(TreeSerResult));
-  }
-
-  ~Impl() {
-    for (Buffer* b : {&lk_a, &lv_a, &lk_b, &lv_b, &lscr, &input, &cands, &ccounts, &dcands, &tokens, &lits, &ce_out, &ce_scratch,
-                      &entries, &bp_scratch, &csym, &ctok, &dscan, &dsym, &dctx, &lsym, &lpp,
-                      &mode_hist, &dcost, &ainfo, &ctx_lut, &blen_tab, &chist, &ctot, &desc,
-                      &counts, &depths, &codes, &hres, &hjobs, &tsjobs, &bufs, &qcounts, &metas,
-                      &states, &status, &info, &runs, &tsres, &bits, &out, &result}) {
-      ctx.destroy_buffer(*b);
-    }
-    for (Pipeline* p : {&p_score, &p_tokfix, &p_blockfin, &p_layout, &p_concat, &p_prep, &p_lit,
-                        &p_dparam, &p_achoose, &p_drewrite, &p_ctxhist, &p_hist, &p_cmap,
-                        &p_header, &p_emit, &p_emitlit, &p_rleopt, &p_lkeys, &p_lmatch, &p_zmerge, &p_tokhist, &p_calcosts}) {
-      ctx.destroy_pipeline(*p);
-    }
-  }
-
-  void ensure(Buffer& b, VkDeviceSize bytes) {
-    bytes = std::max<VkDeviceSize>((bytes + 255) & ~VkDeviceSize(255), 256);
-    if (b.buffer != VK_NULL_HANDLE && b.size >= bytes) return;
-    ctx.destroy_buffer(b);
-    b = ctx.create_device_buffer(bytes);
-  }
-
-  void size_for_block(uint32_t blk, bool zopfli) {
-    const uint32_t cap = std::max(q9_token_cap(blk), ZopfliParser::token_cap(blk));
-    if (sized_block < blk) {
-      parser.reset();
-      zparser.reset();
-      enc.reset();
-      scan.reset();
-      parser = std::make_unique<Q9Parser>(ctx, blk);
-      enc = std::make_unique<CmdEncoder>(ctx, cap);
-      scan = std::make_unique<GpuScan>(ctx, uint64_t(cap) + 1);
-      sized_block = blk;
-    }
-    if (zopfli && !zparser) zparser = std::make_unique<ZopfliParser>(ctx, sized_block);
-    ensure(cands, VkDeviceSize(blk) * k_for(blk) * 8 + 16);
-    ensure(ccounts, VkDeviceSize(blk) + 16);
-    ensure(dcands, VkDeviceSize(blk) * 8 + 16);
-    ensure(tokens, VkDeviceSize(cap) * sizeof(BrotliToken));
-    ensure(lits, VkDeviceSize(blk) + 16);
-    ensure(ce_out, VkDeviceSize(cap) * sizeof(CmdEncResult));
-    ensure(ce_scratch, CmdEncoder::scratch_bytes(cap));
-    ensure(csym, VkDeviceSize(cap) * 2 + 16);
-    ensure(ctok, VkDeviceSize(cap) * 4 + 16);
-    ensure(dscan, (VkDeviceSize(cap) + 1) * 4 + 16);
-    ensure(dsym, VkDeviceSize(cap) * 2 + 16);
-    ensure(dctx, VkDeviceSize(cap) + 16);
-    ensure(lsym, VkDeviceSize(blk) * 2 + 16);
-    ensure(lpp, VkDeviceSize(blk) * 2 + 16);
-  }
-
-  // Uploads the M5Bufs address table if any address changed.
-  void sync_bufs() {
-    M5Bufs b{};
-    b.tokens = tokens.address;
-    b.lits = lits.address;
-    b.in_bytes = input.address;
-    b.qcounts = qcounts.address;
-    b.metas = metas.address;
-    b.results = ce_out.address;
-    b.ce_scratch = ce_scratch.address;
-    b.csym = csym.address;
-    b.ctok = ctok.address;
-    b.dscan = dscan.address;
-    b.dsym = dsym.address;
-    b.dctx = dctx.address;
-    b.lsym = lsym.address;
-    b.lpp = lpp.address;
-    b.mode_hist = mode_hist.address;
-    b.dcost = dcost.address;
-    b.ainfo = ainfo.address;
-    b.ctx_lut = ctx_lut.address;
-    b.blen_tab = blen_tab.address;
-    b.chist = chist.address;
-    b.ctot = ctot.address;
-    b.desc = desc.address;
-    b.counts = counts.address;
-    b.depths = depths.address;
-    b.codes = codes.address;
-    b.hres = hres.address;
-    b.hjobs = hjobs.address;
-    b.tsjobs = tsjobs.address;
-    b.entries = entries.address;
-    b.states = states.address;
-    if (std::memcmp(&b, &bufs_h, sizeof(b)) != 0) {
-      ctx.upload(bufs, &b, sizeof(b));
-      bufs_h = b;
-    }
-  }
-
-  static void dispatch(VkCommandBuffer cmd, const Pipeline& p, const void* pc, uint64_t items) {
-    const uint64_t groups = (items + 255) / 256;
-    Context::cmd_dispatch(cmd, p, pc, uint32_t(std::clamp<uint64_t>(groups, 1, 65535)));
-  }
-
-  std::vector<uint8_t> compress(std::span<const uint8_t> in, const Options& o, Stats* stats);
-
-  // q10 / q11: extends the block's candidates (cands, frame [bs, bs + len)) with long matches
-  // from a 12-byte-hash index over [lo, bs + len), lo = bs - window (self-contained: bs).
-  void record_long_matches(VkCommandBuffer cmd, uint32_t bs, uint32_t len, uint32_t n_cap,
-                           bool sc, uint32_t window, uint32_t K, const Options& o) {
-    const uint32_t lo = sc ? bs : (bs > window ? bs - window : 0u);
-    const uint32_t m = bs + len - lo;
-    if (len == 0 || m < 2) return;
-    ensure(lk_a, VkDeviceSize(m) * 4);
-    ensure(lv_a, VkDeviceSize(m) * 4);
-    ensure(lk_b, VkDeviceSize(m) * 4);
-    ensure(lv_b, VkDeviceSize(m) * 4);
-    ensure(lscr, RadixSortGpu::scratch_bytes(m));
-    uint32_t gx = 0, gy = 0;
-    GpuScan::grid_for((uint64_t(m) + 255) / 256, gx, gy);
-    const ZpLKeysPush kp{input.address, lk_a.address, lv_a.address, lo, m, n_cap, 0};
-    Context::cmd_dispatch(cmd, p_lkeys, &kp, gx, gy);
-    Context::cmd_barrier(cmd);
-    RadixSortArgs ra;
-    ra.keys_a = lk_a.address;
-    ra.vals_a = lv_a.address;
-    ra.keys_b = lk_b.address;
-    ra.vals_b = lv_b.address;
-    ra.scratch = lscr.address;
-    ra.n = m;
-    ra.key_bits = 32;
-    const bool in_a = mf.sorter().record(cmd, ra);
-    const ZpLMatchPush lp{input.address,
-                          in_a ? lk_a.address : lk_b.address,
-                          in_a ? lv_a.address : lv_b.address,
-                          cands.address,
-                          m,
-                          n_cap,
-                          bs,
-                          bs + len,
-                          window,
-                          kMaxMatchLen,
-                          o.long_match_r != 0 ? o.long_match_r : kLongR,
-                          K};
-    Context::cmd_dispatch(cmd, p_lmatch, &lp, gx, gy);
-    Context::cmd_barrier(cmd);
-  }
-};
-
 namespace {
 
 // Host-side plan of one meta-block's entropy coding (everything the m5 phase-C kernels need
@@ -580,67 +347,1025 @@ void to_host_split(HostSplit& s, const BlockSplitResult& r, uint32_t shift_start
 
 }  // namespace
 
-std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, const Options& o,
-                                                Stats* stats) {
-  const auto t_start = std::chrono::steady_clock::now();
-  if (o.quality < 9 || o.quality > 11) {
-    throw std::invalid_argument("Compressor: quality must be 9, 10 or 11");
+// =============================================================================================
+// Multi-stream waves (Milestone 7 Phase A-lite).
+//
+// A wave = W streams in W slots. Each slot owns the per-stream working set (sized for the largest
+// stream it has seen, grow-only) with lifetime-based aliasing:
+//   mf arena   MatchFinder index (4 x 4 B/byte + sort scratch); after the candidates (dead) it
+//              hosts the long-match 12-byte-hash index and the ZopfliParser main / fin arrays
+//              (single-meta-block or self-contained streams; a multi-block stream keeps its
+//              whole-input index alive, so those get their own buffers: SlotSize::sep)
+//   c arena    MatchCandidate[blk * K] (dead after the DP / q9 score), then the command-encoder
+//              output + scratch, the M5 per-command / per-literal arrays and (if they fit) the
+//              bit-packer entries + scratch
+//   own        everything else (dictionary candidates, tokens, literals, zopfli warm / mark /
+//              litf / tokpos / region histograms, M5 phase-C tables, per-block slots, bits)
+// Shared by all slots: pipelines, the static dictionary tables, ONE Q9Parser (q9 parse and the
+// q10 / q11 cost calibration; its score + parse run stream after stream with barriers), the wave
+// input buffer (inputs packed, one upload) and the wave output buffer (one download).
+// Stages are recorded stage-major (CmdTape capture + Context::replay): stage s of every stream of
+// the wave back to back, one barrier, stage s + 1. Long stages are split into several
+// submissions (stream groups of <= kGroupBytes; DP tile chunks of <= kDpTilesPerWave tiles).
+// =============================================================================================
+
+namespace {
+
+constexpr VkDeviceSize kAlign = 256;
+VkDeviceSize al(VkDeviceSize x) { return (x + kAlign - 1) & ~(kAlign - 1); }
+// Non-DP heavy stages: one submission per group of streams with <= this many block bytes (at
+// least one stream). Candidates run at ~12 (q10) / ~22 (q11) ms/MB on the RX 9060 XT.
+constexpr uint64_t kGroupBytes = 2u << 20;
+constexpr uint64_t kIndexGroupBytes = 16u << 20;  // match index (~0.4 ms/MB)
+// Candidates: positions are split into ranges of kCandChunk (each position's candidates depend
+// only on the index and the data, so any split is exact) and packed into submissions of
+// <= kCandSubmitBytes positions: highly repetitive data costs up to ~210 ms per MiB.
+constexpr uint32_t kCandChunk = 128u << 10;
+constexpr uint64_t kCandSubmitBytes = 256u << 10;
+constexpr uint32_t kCandChunkMulti = 512u << 10;
+// DP: <= this many tiles per submission over all streams of the wave (~1 MiB of DP at q11 is
+// ~40-50 ms), and <= kDpTilesPerSubmit per stream.
+constexpr uint32_t kDpTilesPerWave = 512;
+
+// Slot readback (host buffer) layout.
+constexpr VkDeviceSize kRbAInfo = 0;   // M5AInfo (64 bytes)
+constexpr VkDeviceSize kRbErr = 64;    // uint32[4]: q9 parser, zopfli, cmd encoder, m5 scan errors
+constexpr VkDeviceSize kRbResult = 80; // uint32[4] (m3_layout result)
+constexpr VkDeviceSize kRbCtot = 128;  // uint32[256 * 64]
+constexpr VkDeviceSize kRbTsres = kRbCtot + 256 * 64 * 4;
+constexpr VkDeviceSize kRbBlocks = kRbTsres + VkDeviceSize(kMaxJobs) * sizeof(TreeSerResult);
+constexpr VkDeviceSize kRbPerBlock = sizeof(CmdEncState) + 16 + sizeof(Q9Counts);
+static_assert(sizeof(M5AInfo) <= 64);
+
+// Upper bound of the compressed stream (m3_layout output) of n bytes in nb meta-blocks
+// (+ the self-contained index terms, always reserved).
+VkDeviceSize out_bound(uint32_t n, uint32_t nb) {
+  return VkDeviceSize(n) + VkDeviceSize(nb) * 32 + 16 + 20 * VkDeviceSize(nb) + 64;
+}
+
+// Working-set dimensions of one slot (component-wise max = grow-only sizing).
+struct SlotSize {
+  uint32_t n = 0;        // input bytes
+  uint32_t blk = 0;      // largest meta-block (>= 4096)
+  uint32_t nb = 0;       // meta-blocks
+  uint32_t n_mf = 0;     // match-finder index length (whole input, or a block if self-contained)
+  uint32_t lm = 0;       // long-match index length when it has its own buffer (sep)
+  uint32_t regions = 0;  // zopfli cost regions (0 = no zopfli workspace)
+  bool sep = false;      // index must survive across blocks: no mf-arena aliasing
+  bool two_pass = false; // q11: the candidates live until the second DP pass
+  bool covers(const SlotSize& o) const {
+    return n >= o.n && blk >= o.blk && nb >= o.nb && n_mf >= o.n_mf && lm >= o.lm &&
+           regions >= o.regions && (sep || !o.sep) && (two_pass || !o.two_pass);
   }
-  const bool zq = o.quality >= 10;  // ZopfliParser (optimal parse) instead of the q9 lazy parse
-  if (o.lgwin < 10 || o.lgwin > 24) throw std::invalid_argument("Compressor: lgwin must be 10..24");
-  if (o.block_size < 4096 || o.block_size > (1u << 24) || o.block_size % 4096 != 0) {
-    throw std::invalid_argument("Compressor: block_size must be a multiple of 4096 in [4096, 2^24]");
+  void merge(const SlotSize& o) {
+    n = std::max(n, o.n);
+    blk = std::max(blk, o.blk);
+    nb = std::max(nb, o.nb);
+    n_mf = std::max(n_mf, o.n_mf);
+    lm = std::max(lm, o.lm);
+    regions = std::max(regions, o.regions);
+    sep = sep || o.sep;
+    two_pass = two_pass || o.two_pass;
   }
-  if (in.size() > kMaxInput) throw std::invalid_argument("Compressor: input too large");
-  const uint32_t n = uint32_t(in.size());
+};
+
+uint32_t blocks_of(uint32_t n, const Compressor::Options& o) {
+  return (n + o.block_size - 1) / o.block_size;
+}
+
+SlotSize size_for(uint32_t n, const Compressor::Options& o) {
+  SlotSize z;
+  const bool zq = o.quality >= 10;
   const bool sc = o.self_contained;
+  z.n = n;
+  z.blk = std::min(o.block_size, std::max(n, 4096u));
+  z.nb = blocks_of(n, o);
+  z.n_mf = sc ? std::min(z.blk, n) : n;
+  z.sep = !sc && z.nb > 1;
+  z.two_pass = o.quality >= 11;
   const uint32_t window = (1u << o.lgwin) - 16u;
-  const uint32_t blk = std::min(o.block_size, std::max(n, 4096u));
-  const uint32_t nb = (n + o.block_size - 1) / o.block_size;
-  Stats st;
-  st.blocks = nb;
-  last_nb = nb;
-
-  // ---- buffers -------------------------------------------------------------------------------
-  size_for_block(blk, zq);
-  ensure(input, VkDeviceSize(n) + 64);
-  if (n > 0) mf.reserve(n);
-  const VkDeviceSize nb1 = std::max<uint32_t>(nb, 1);
-  ensure(qcounts, nb1 * sizeof(Q9Counts));
-  ensure(metas, nb1 * sizeof(CmdEncMeta));
-  ensure(states, nb1 * sizeof(CmdEncState));
-  ensure(status, nb1 * sizeof(BitpackStatus));
-  ensure(info, nb1 * 16);
-  ensure(runs, nb1 * 24);
-  std::vector<uint32_t> word_off(nb + 1, 0);
-  std::vector<uint32_t> info_h(size_t(nb1) * 4, 0);
-  for (uint32_t b = 0; b < nb; ++b) {
-    const uint32_t bs = b * o.block_size, len = std::min(o.block_size, n - bs);
-    word_off[b + 1] = word_off[b] + bit_words(len);
-    info_h[4 * b + 0] = bs;
-    info_h[4 * b + 1] = len;
-    info_h[4 * b + 2] = word_off[b];
+  if (zq && o.long_matches && z.sep) {
+    z.lm = uint32_t(std::min<uint64_t>(n, uint64_t(window) + z.blk));
   }
-  ensure(bits, VkDeviceSize(std::max<uint32_t>(word_off[nb], 1)) * 4);
-  const VkDeviceSize out_bytes =
-      VkDeviceSize(n) + VkDeviceSize(nb) * 32 + (sc ? 16 + 20 * VkDeviceSize(nb) : 0) + 64;
-  ensure(out, out_bytes + 16);
-  ensure(desc, VBR_M5_DESC_BYTES + 4096);
-  ensure(chist, 64 * 256 * 4);
-  ensure(entries, 1 << 20);
-  ensure(bp_scratch, BitPackerGpu::scratch_bytes(1 << 17));
+  if (zq) {
+    const uint32_t rt = o.zopfli_region_tiles != 0 ? o.zopfli_region_tiles : VBR_ZP_DEFAULT_REGION_TILES;
+    z.regions = ZopfliParser::regions(z.blk, rt);
+  }
+  return z;
+}
 
-  // ---- uploads -------------------------------------------------------------------------------
-  const auto t_up = std::chrono::steady_clock::now();
+uint32_t token_cap_any(uint32_t blk) { return std::max(q9_token_cap(blk), ZopfliParser::token_cap(blk)); }
+
+// Part sizes of the c-arena reuse after the parse (order: ce_out, ce_scratch, csym, ctok, dscan,
+// dsym, dctx, lsym, lpp).
+std::array<VkDeviceSize, 9> ce_parts(uint32_t blk) {
+  const VkDeviceSize cap = token_cap_any(blk);
+  return {cap * sizeof(CmdEncResult), CmdEncoder::scratch_bytes(uint32_t(cap)), cap * 2 + 16,
+          cap * 4 + 16, (cap + 1) * 4 + 16, cap * 2 + 16, cap + 16, VkDeviceSize(blk) * 2 + 16,
+          VkDeviceSize(blk) * 2 + 16};
+}
+VkDeviceSize ce_total(uint32_t blk) {
+  VkDeviceSize t = 0;
+  for (VkDeviceSize p : ce_parts(blk)) t += al(p);
+  return t;
+}
+VkDeviceSize bits_bytes(uint32_t n, uint32_t nb) {
+  return (VkDeviceSize(n) / 4 + 65 * VkDeviceSize(std::max(nb, 1u)) + 1) * 4;
+}
+
+// RAII guard for Context::begin_capture.
+struct CaptureGuard {
+  explicit CaptureGuard(CmdTape* t) { Context::begin_capture(t); }
+  ~CaptureGuard() { Context::begin_capture(nullptr); }
+};
+
+}  // namespace
+
+struct Compressor::Impl {
+  // One wave slot: a stream's working set + its per-wave run state.
+  struct Slot {
+    SlotSize sz;  // what the buffers are sized for
+    std::vector<std::pair<std::string, Buffer*>> owned;
+    std::vector<std::pair<std::string, Buffer*>> views;
+    Buffer mf_arena, c_arena, lk_arena, zp_mf;
+    Buffer ccounts, dcands, tokens, lits;
+    Buffer zp_warm, zp_join, zp_mark, zp_litf, zp_tokpos, zp_hist, zp_costs, zp_status;
+    Buffer enc_status, m5_status;
+    Buffer mode_hist, dcost, ainfo, ctot, counts, depths, codes, hres, hjobs, tsjobs, tsres, bufs;
+    Buffer qcounts, metas, states, status, info, runs, result, bits;
+    Buffer chist, desc, entries_own, bp_own;  // grow-only, data dependent
+    Buffer rb;                                // host readback
+    // Views.
+    Buffer input, out;  // of the wave buffers
+    Buffer cands, ce_out, ce_scratch, csym, ctok, dscan, dsym, dctx, lsym, lpp, entries, bp_scratch;
+    MatchFinderWorkspace mfws, lkws;
+    ZopfliWorkspace zws;
+    std::unique_ptr<BlockSplitJob> jobs[3];
+    M5Bufs bufs_h{};
+    bool bufs_valid = false;
+
+    // ---- run state (per wave / per block) ----
+    uint32_t idx = 0, n = 0, nb = 0, blk = 0, lgwin = 22, window = 0;
+    std::vector<uint32_t> info_h, word_off;
+    Stats st;
+    uint32_t b = 0, bs = 0, len = 0, cap = 0, ne = 0;
+    M5AInfo a{};
+    uint32_t k0 = 0;
+    HostSplit sp[3];
+    std::vector<uint32_t> lit_map, dist_map, ctot_h, cl_idx;
+    uint32_t lit_trees = 1, ntl = 1;
+    BlockPlan plan;
+    bool lit_split = false, clustering = false;
+
+    uint64_t bytes() const {
+      uint64_t t = 0;
+      for (const auto& [name, b] : owned) t += b->size;
+      return t;
+    }
+    M5Push mpush() const { return M5Push{bufs.address, b, cap, len, 0, 0, 0}; }
+    uint8_t* rbp(VkDeviceSize off) const { return static_cast<uint8_t*>(rb.mapped) + off; }
+    template <class T>
+    const T& rbv(VkDeviceSize off) const { return *reinterpret_cast<const T*>(rbp(off)); }
+  };
+
+  Context& ctx;
+  StaticTables tables;
+  PrefixCodeLUT lut;
+  MatchFinder mf;
+  DictMatcher dm;
+  HuffmanBuilderGpu huff;
+  TreeSerializerGpu treeser;
+  BitPackerGpu bitpack;
+  BlockSplitter splitter;
+  ZopfliParser zp;  // pipelines only
+  CmdEncoder enc;   // pipelines (+ an unused tiny status)
+  GpuScan scan;     // pipeline (+ an unused tiny status)
+  std::unique_ptr<Q9Parser> parser;  // shared by all slots
+  uint32_t parser_n = 0;
+
+  Pipeline p_score, p_tokfix, p_blockfin, p_layout, p_concat;
+  Pipeline p_prep, p_lit, p_dparam, p_achoose, p_drewrite, p_ctxhist, p_hist, p_cmap, p_header,
+      p_emit, p_emitlit, p_rleopt, p_lkeys, p_lmatch, p_zmerge, p_tokhist, p_calcosts;
+  Buffer ctx_lut, blen_tab;  // shared constant tables
+
+  std::vector<std::unique_ptr<Slot>> slots;
+  Buffer wave_in, wave_out;  // per slot: in_stride / out_stride bytes
+  VkDeviceSize in_stride = 0, out_stride = 0;
+  uint32_t wave_slots = 0;   // slots the wave buffers are laid out for
+  Buffer up_h;               // host staging (inputs + small per-step uploads)
+  VkDeviceSize up_used = 0;
+  struct Pending {
+    VkBuffer dst;
+    VkDeviceSize src_off, dst_off, size;
+  };
+  std::vector<Pending> pending;
+  Buffer dl_h;  // host: output download
+  uint32_t last_slot = ~0u;  // slot of the last stream of the last wave (diagnostics)
+
+  // Per-wave submission bookkeeping.
+  struct WaveRun {
+    std::unique_ptr<StageProfiler> prof;
+    double stage_ms[kNumStages] = {};
+    uint32_t submissions = 0;
+    double gpu_ms = 0.0, max_submit_ms = 0.0;
+    double abort_ms = 0.0;
+    double log_ms = 0.0;  // VBR_LOG_SUBMIT_MS: report slower submissions on stderr
+    uint32_t last_stage = ~0u;
+  } wr;
+  std::vector<CmdTape> tapes;
+  std::vector<Slot*> rb_slots;  // slots whose readback must be invalidated after a submission
+
+  explicit Impl(Context& c)
+      : ctx(c),
+        tables(build_static_tables()),
+        lut(build_prefix_code_lut()),
+        mf(c),
+        dm(c, tables),
+        huff(c),
+        treeser(c),
+        bitpack(c),
+        splitter(c),
+        zp(c),
+        enc(c, 1),
+        scan(c, 1) {
+    auto mk = [&](const char* name, uint32_t bytes) {
+      return ctx.create_compute_pipeline(shader_path(name), bytes);
+    };
+    p_score = mk("m3_score.spv", sizeof(M3ScorePush));
+    p_tokfix = mk("m3_tokfix.spv", sizeof(M3TokFixPush));
+    p_blockfin = mk("m3_blockfin.spv", sizeof(M3BlockFinPush));
+    p_layout = mk("m3_layout.spv", sizeof(M3LayoutPush));
+    p_concat = mk("m3_concat.spv", sizeof(M3ConcatPush));
+    p_prep = mk("m5_prep.spv", sizeof(M5Push));
+    p_lit = mk("m5_lit.spv", sizeof(M5Push));
+    p_dparam = mk("m5_dparam.spv", sizeof(M5Push));
+    p_achoose = mk("m5_achoose.spv", sizeof(M5Push));
+    p_drewrite = mk("m5_drewrite.spv", sizeof(M5Push));
+    p_ctxhist = mk("m5_ctxhist.spv", sizeof(M5Push));
+    p_hist = mk("m5_hist.spv", sizeof(M5Push));
+    p_cmap = mk("m5_cmap.spv", sizeof(M5Push));
+    p_header = mk("m5_header.spv", sizeof(M5Push));
+    p_emit = mk("m5_emit.spv", sizeof(M5Push));
+    p_emitlit = mk("m5_emit_lit.spv", sizeof(M5Push));
+    p_rleopt = mk("m5_rleopt.spv", sizeof(M5Push));
+    p_lkeys = mk("zp_lkeys.spv", sizeof(ZpLKeysPush));
+    p_lmatch = mk("zp_lmatch.spv", sizeof(ZpLMatchPush));
+    p_zmerge = mk("zp_merge.spv", sizeof(ZpMergePush));
+    p_tokhist = mk("zp_tokhist.spv", sizeof(ZpTokHistPush));
+    p_calcosts = mk("zp_calcosts.spv", sizeof(ZpCalCostsPush));
+
+    ctx_lut = ctx.create_device_buffer(VBR_CONTEXT_LUT_BYTES);
+    ctx.upload(ctx_lut, lut.context_lut, VBR_CONTEXT_LUT_BYTES);
+    uint32_t bt[52];
+    for (int k = 0; k < 26; ++k) {
+      bt[k] = lut.block_len_offset[k];
+      bt[26 + k] = lut.block_len_nbits[k];
+    }
+    blen_tab = ctx.create_device_buffer(sizeof(bt));
+    ctx.upload(blen_tab, bt, sizeof(bt));
+    // Largest possible prefix-code set: 256 literal trees, 256 command trees, 256 distance trees,
+    // 3 x (block type + block count) codes, 2 context-map codes.
+    static_assert(VBR_M5_MAX_SYMS ==
+                  256u * (256u + 704u + kMaxDistAlphabet) + 3u * (258u + 26u) + 2u * (256u + 16u));
+    if (const char* e = std::getenv("VBR_ABORT_SUBMIT_MS")) wr.abort_ms = std::atof(e);
+    if (const char* e = std::getenv("VBR_LOG_SUBMIT_MS")) wr.log_ms = std::atof(e);
+  }
+
+  ~Impl() {
+    for (auto& s : slots) free_slot(*s);
+    for (Buffer* b : {&ctx_lut, &blen_tab, &wave_in, &wave_out, &up_h, &dl_h}) ctx.destroy_buffer(*b);
+    for (Pipeline* p : {&p_score, &p_tokfix, &p_blockfin, &p_layout, &p_concat, &p_prep, &p_lit,
+                        &p_dparam, &p_achoose, &p_drewrite, &p_ctxhist, &p_hist, &p_cmap,
+                        &p_header, &p_emit, &p_emitlit, &p_rleopt, &p_lkeys, &p_lmatch, &p_zmerge,
+                        &p_tokhist, &p_calcosts}) {
+      ctx.destroy_pipeline(*p);
+    }
+  }
+
+  static void dispatch(VkCommandBuffer cmd, const Pipeline& p, const void* pc, uint64_t items) {
+    const uint64_t groups = (items + 255) / 256;
+    Context::cmd_dispatch(cmd, p, pc, uint32_t(std::clamp<uint64_t>(groups, 1, 65535)));
+  }
+
+  // ---- slot memory -----------------------------------------------------------------------------
+
+  void free_slot(Slot& s) {
+    for (auto& [name, b] : s.owned) ctx.destroy_buffer(*b);
+    s.owned.clear();
+    s.views.clear();
+    s.sz = SlotSize{};
+    s.bufs_valid = false;
+  }
+
+  // Lays out (dry: only sums the bytes) a slot for z. Returns the bytes of the owned buffers.
+  uint64_t layout(Slot* s, const SlotSize& z) {
+    uint64_t total = 0;
+    auto mk = [&](const char* name, Buffer& b, VkDeviceSize bytes) {
+      bytes = std::max<VkDeviceSize>(al(bytes), kAlign);
+      total += bytes;
+      if (s != nullptr) {
+        b = ctx.create_device_buffer(bytes);
+        s->owned.emplace_back(name, &b);
+      }
+    };
+    auto view = [&](const char* name, Buffer& v, const Buffer& parent, VkDeviceSize off, VkDeviceSize bytes) {
+      if (s == nullptr) return;
+      v = parent.view(off, al(bytes));
+      s->views.emplace_back(name, &v);
+    };
+    const uint32_t blk = std::max(z.blk, 4096u);
+    const uint32_t cap = token_cap_any(blk);
+    const uint32_t K = k_for(blk);
+    const uint32_t nb1 = std::max(z.nb, 1u);
+    // mf arena (+ aliases).
+    const VkDeviceSize zp_main = al(VkDeviceSize(blk) * 8), zp_fin = al((VkDeviceSize(blk) + 1) * 8);
+    VkDeviceSize mf_bytes = MatchFinder::workspace_bytes(std::max(z.n_mf, 1u));
+    if (!z.sep && z.regions > 0) mf_bytes = std::max(mf_bytes, zp_main + zp_fin);
+    Buffer dummy;
+    mk("mf_arena", s ? s->mf_arena : dummy, mf_bytes);
+    if (z.sep && z.lm > 0) mk("lk_arena", s ? s->lk_arena : dummy, MatchFinder::workspace_bytes(z.lm));
+    if (z.sep && z.regions > 0) mk("zp_main_fin", s ? s->zp_mf : dummy, zp_main + zp_fin);
+    // c arena: candidates, then the post-parse arrays (+ room for typical bit-packer entries).
+    // (A smaller block of a later stream may use K = 8 where this blk uses K = 4.)
+    const VkDeviceSize cands_bytes =
+        std::max(VkDeviceSize(blk) * K, VkDeviceSize(std::min(blk, 4u << 20)) * 8) * 8 + 16;
+    const VkDeviceSize post = ce_total(blk) + al(VkDeviceSize(1) << 20) + al(BitPackerGpu::scratch_bytes(1u << 17));
+    const VkDeviceSize c_bytes = std::max(al(cands_bytes), post);
+    mk("c_arena", s ? s->c_arena : dummy, c_bytes);
+    // q10 (one DP pass): the zopfli finish arrays mark / litf / tokpos live in the c arena behind
+    // the post-parse arrays (the candidates are dead once the DP is done; the bit-packer entries
+    // that later use that space come after the finish).
+    std::vector<VkDeviceSize> zpp;
+    if (z.regions > 0) zpp = ZopfliParser::workspace_parts(blk, z.regions);
+    const bool zp_tail = z.regions > 0 && !z.two_pass &&
+                         ce_total(blk) + al(zpp[4]) + al(zpp[5]) + al(zpp[6]) <= c_bytes;
+    mk("ccounts", s ? s->ccounts : dummy, VkDeviceSize(blk) + 16);
+    mk("dcands", s ? s->dcands : dummy, VkDeviceSize(blk) * 8 + 16);
+    mk("tokens", s ? s->tokens : dummy, VkDeviceSize(cap) * sizeof(BrotliToken));
+    mk("lits", s ? s->lits : dummy, VkDeviceSize(blk) + 16);
+    if (z.regions > 0) {
+      mk("zp_warm", s ? s->zp_warm : dummy, zpp[1]);
+      mk("zp_join", s ? s->zp_join : dummy, zpp[2]);
+      if (!zp_tail) {
+        mk("zp_mark", s ? s->zp_mark : dummy, zpp[4]);
+        mk("zp_litf", s ? s->zp_litf : dummy, zpp[5]);
+        mk("zp_tokpos", s ? s->zp_tokpos : dummy, zpp[6]);
+      }
+      mk("zp_hist", s ? s->zp_hist : dummy, zpp[7]);
+      mk("zp_costs", s ? s->zp_costs : dummy, zpp[8]);
+      mk("zp_scan_status", s ? s->zp_status : dummy, zpp[9]);
+    }
+    mk("enc_scan_status", s ? s->enc_status : dummy, GpuScan::status_bytes(uint64_t(cap) + 1));
+    mk("m5_scan_status", s ? s->m5_status : dummy, GpuScan::status_bytes(uint64_t(cap) + 1));
+    mk("mode_hist", s ? s->mode_hist : dummy, 4 * 64 * 256 * 4);
+    mk("dcost", s ? s->dcost : dummy, VBR_M5_NUM_DPARAMS * 4);
+    mk("ainfo", s ? s->ainfo : dummy, sizeof(M5AInfo));
+    mk("ctot", s ? s->ctot : dummy, 256 * 64 * 4);
+    mk("counts", s ? s->counts : dummy, VkDeviceSize(VBR_M5_MAX_SYMS) * 4);
+    mk("depths", s ? s->depths : dummy, VBR_M5_MAX_SYMS);
+    mk("codes", s ? s->codes : dummy, VkDeviceSize(VBR_M5_MAX_SYMS) * 2);
+    mk("hres", s ? s->hres : dummy, kMaxJobs * sizeof(HuffmanResult));
+    mk("hjobs", s ? s->hjobs : dummy, kMaxJobs * sizeof(HuffmanJob));
+    mk("tsjobs", s ? s->tsjobs : dummy, kMaxJobs * sizeof(TreeSerJob));
+    mk("tsres", s ? s->tsres : dummy, kMaxJobs * sizeof(TreeSerResult));
+    mk("bufs", s ? s->bufs : dummy, sizeof(M5Bufs));
+    mk("qcounts", s ? s->qcounts : dummy, nb1 * sizeof(Q9Counts));
+    mk("metas", s ? s->metas : dummy, nb1 * sizeof(CmdEncMeta));
+    mk("states", s ? s->states : dummy, nb1 * sizeof(CmdEncState));
+    mk("status", s ? s->status : dummy, nb1 * sizeof(BitpackStatus));
+    mk("info", s ? s->info : dummy, nb1 * 16);
+    mk("runs", s ? s->runs : dummy, nb1 * 24);
+    mk("result", s ? s->result : dummy, 16);
+    mk("bits", s ? s->bits : dummy, bits_bytes(z.n, z.nb));
+    mk("chist", s ? s->chist : dummy, 64 * 256 * 4);
+    mk("desc", s ? s->desc : dummy, VBR_M5_DESC_BYTES + 4096);
+    // Host readback.
+    const VkDeviceSize rb_bytes = kRbBlocks + VkDeviceSize(nb1) * kRbPerBlock;
+    total += al(rb_bytes);
+    if (s != nullptr) {
+      s->rb = ctx.create_host_buffer(al(rb_bytes), true);
+      s->owned.emplace_back("host_readback", &s->rb);
+    }
+    if (s == nullptr) return total;
+
+    // Views.
+    s->mfws = MatchFinder::workspace_at(s->mf_arena.address, std::max(z.n_mf, 1u));
+    view("cands", s->cands, s->c_arena, 0, cands_bytes);
+    {
+      const auto parts = ce_parts(blk);
+      Buffer* v[9] = {&s->ce_out, &s->ce_scratch, &s->csym, &s->ctok, &s->dscan,
+                      &s->dsym,   &s->dctx,       &s->lsym, &s->lpp};
+      const char* names[9] = {"ce_out", "ce_scratch", "csym", "ctok", "dscan", "dsym", "dctx", "lsym", "lpp"};
+      VkDeviceSize off = 0;
+      for (int i = 0; i < 9; ++i) {
+        view(names[i], *v[i], s->c_arena, off, parts[size_t(i)]);
+        off += al(parts[size_t(i)]);
+      }
+    }
+    if (z.regions > 0) {
+      ZopfliWorkspace& w = s->zws;
+      w.max_n = blk;
+      w.max_regions = z.regions;
+      const Buffer& mfb = z.sep ? s->zp_mf : s->mf_arena;
+      view("zp_main", w.main, mfb, 0, VkDeviceSize(blk) * 8);
+      view("zp_fin", w.fin, mfb, zp_main, (VkDeviceSize(blk) + 1) * 8);
+      w.warm = s->zp_warm;
+      w.join = s->zp_join;
+      if (zp_tail) {
+        const VkDeviceSize t0 = ce_total(blk);
+        view("zp_mark", w.mark, s->c_arena, t0, zpp[4]);
+        view("zp_litf", w.litf, s->c_arena, t0 + al(zpp[4]), zpp[5]);
+        view("zp_tokpos", w.tokpos, s->c_arena, t0 + al(zpp[4]) + al(zpp[5]), zpp[6]);
+      } else {
+        w.mark = s->zp_mark;
+        w.litf = s->zp_litf;
+        w.tokpos = s->zp_tokpos;
+      }
+      w.hist = s->zp_hist;
+      w.costs = s->zp_costs;
+      w.scan_status = s->zp_status;
+    }
+    if (z.sep) {
+      if (z.lm > 0) s->lkws = MatchFinder::workspace_at(s->lk_arena.address, z.lm);
+    } else {
+      s->lkws = s->mfws;  // alias: the index is dead once the candidates are collected
+    }
+    s->entries = Buffer{};
+    s->bp_scratch = Buffer{};
+    s->sz = z;
+    s->bufs_valid = false;
+    return total;
+  }
+
+  // Grows slot s to cover z (re-lays out every buffer of the slot when anything grows).
+  void ensure_slot(Slot& s, const SlotSize& z) {
+    if (!s.owned.empty() && s.sz.covers(z)) return;
+    SlotSize nz = s.owned.empty() ? z : s.sz;
+    nz.merge(z);
+    free_slot(s);
+    layout(&s, nz);
+  }
+
+  // Per-slot device + host bytes beyond layout(): block-split / cluster jobs (grow-only,
+  // data dependent) and the wave buffer strides.
+  static uint64_t extra_bytes(const SlotSize& z) {
+    return (4u << 20) + 3 * uint64_t(std::max(z.blk, 4096u)) + al(VkDeviceSize(z.n) + 64) +
+           al(out_bound(z.n, z.nb) + 16);
+  }
+  uint64_t slot_footprint(const SlotSize& z) { return layout(nullptr, z) + extra_bytes(z); }
+
+  uint64_t held_bytes(size_t from) const {
+    uint64_t t = 0;
+    for (size_t i = from; i < slots.size(); ++i) {
+      t += slots[i]->bytes();
+      std::vector<std::pair<std::string, uint64_t>> r;
+      for (const auto& j : slots[i]->jobs) {
+        if (j) j->memory_report(r, "");
+      }
+      for (const auto& [name, bytes] : r) t += bytes;
+    }
+    return t;
+  }
+
+  // W for a wave whose largest stream needs z: limited by want and by the device memory budget.
+  uint32_t pick_wave(const SlotSize& z, uint32_t want, const Options& o) {
+    uint64_t budget = ctx.memory_budget_bytes();
+    if (budget == 0) budget = ctx.info().device_local_bytes;
+    const uint64_t in_use = ctx.memory_in_use_bytes();
+    const uint64_t held = held_bytes(0) + wave_in.size + wave_out.size + up_h.size + dl_h.size;
+    const uint64_t fixed = in_use > held ? in_use - held : 0;
+    uint64_t parser_extra = 0;
+    if ((o.quality < 10 || o.calibrate_costs) && z.blk > parser_n) {
+      parser_extra = uint64_t(z.blk) * 36 + (1u << 20);  // Q9Parser: ~31 B/byte + scan status
+      if (parser) parser_extra = parser_extra > uint64_t(parser_n) * 36 ? parser_extra - uint64_t(parser_n) * 36 : 0;
+    }
+    const uint64_t headroom = std::max<uint64_t>(64ull << 20, budget / 16);
+    const uint64_t fp = slot_footprint(z) + al(VkDeviceSize(z.n) + 64);  // + staging of its input
+    const uint64_t used = fixed + parser_extra + headroom;
+    const uint64_t avail = budget > used ? budget - used : 0;
+    const uint64_t w = fp != 0 ? avail / fp : want;
+    return uint32_t(std::clamp<uint64_t>(w, 1, std::max(want, 1u)));
+  }
+
+  // Makes slots [0, W) cover z, the wave buffers big enough, and the shared parser.
+  uint64_t budget_bytes() const {
+    const uint64_t b = ctx.memory_budget_bytes();
+    return b != 0 ? b : ctx.info().device_local_bytes;
+  }
+
+  // Makes slots [0, W) cover z, the wave buffers big enough, and the shared parser. Buffers are
+  // grow-only while everything fits the device memory budget; when keeping them would not fit
+  // (e.g. slots sized for a 50 MB multi-block stream before a wave of smaller ones), the slots
+  // beyond W are released and oversized slots / wave buffers are re-laid out for exactly z.
+  void prepare(uint32_t W, const SlotSize& z, const Options& o) {
+    const uint64_t budget = budget_bytes();
+    const uint64_t headroom = std::max<uint64_t>(64ull << 20, budget / 16);
+    const uint64_t lz = layout(nullptr, z);
+    auto growth = [&]() {
+      uint64_t g = 0;
+      for (uint32_t i = 0; i < W; ++i) {
+        if (i >= slots.size() || slots[i]->owned.empty()) {
+          g += lz;
+        } else if (!slots[i]->sz.covers(z)) {
+          SlotSize m = slots[i]->sz;
+          m.merge(z);
+          const uint64_t lm = layout(nullptr, m), h = slots[i]->bytes();
+          g += lm > h ? lm - h : 0;
+        }
+      }
+      // Wave buffers + staging for W streams of up to z.n bytes.
+      return g + uint64_t(W) * (al(VkDeviceSize(z.n) + 64) * 2 + al(out_bound(z.n, z.nb) + 16) * 2);
+    };
+    bool fits = ctx.memory_in_use_bytes() + growth() + headroom <= budget;
+    if (!fits && slots.size() > W) {
+      for (size_t i = W; i < slots.size(); ++i) free_slot(*slots[i]);
+      slots.resize(W);
+      fits = ctx.memory_in_use_bytes() + growth() + headroom <= budget;
+    }
+    const bool exact = !fits;
+    if (exact) {
+      for (size_t i = 0; i < std::min<size_t>(W, slots.size()); ++i) {
+        Slot& s = *slots[i];
+        if (!s.sz.covers(z) || s.bytes() > lz + lz / 4 + (16u << 20)) free_slot(s);
+      }
+      for (Buffer* b : {&wave_in, &wave_out, &up_h, &dl_h}) ctx.destroy_buffer(*b);
+      in_stride = out_stride = 0;
+      wave_slots = 0;
+    }
+    while (slots.size() < W) {
+      slots.push_back(std::make_unique<Slot>());
+      Slot& s = *slots.back();
+      for (auto& j : s.jobs) j = std::make_unique<BlockSplitJob>(splitter);
+    }
+    for (uint32_t i = 0; i < W; ++i) ensure_slot(*slots[i], z);
+    // Wave buffers: in / out strides for the largest slot of the wave.
+    VkDeviceSize is = 0, os = 0;
+    for (uint32_t i = 0; i < W; ++i) {
+      is = std::max(is, al(VkDeviceSize(slots[i]->sz.n) + 64));
+      os = std::max(os, al(out_bound(slots[i]->sz.n, slots[i]->sz.nb) + 16));
+    }
+    if (is > in_stride || os > out_stride || W > wave_slots) {
+      in_stride = std::max(in_stride, is);
+      out_stride = std::max(out_stride, os);
+      wave_slots = std::max(wave_slots, W);
+      ctx.destroy_buffer(wave_in);
+      ctx.destroy_buffer(wave_out);
+      wave_in = ctx.create_device_buffer(in_stride * wave_slots);
+      wave_out = ctx.create_device_buffer(out_stride * wave_slots);
+    }
+    for (uint32_t i = 0; i < W; ++i) {
+      slots[i]->input = wave_in.view(in_stride * i, in_stride);
+      slots[i]->out = wave_out.view(out_stride * i, out_stride);
+      slots[i]->bufs_valid = false;
+    }
+    if ((o.quality < 10 || o.calibrate_costs) && parser_n < z.blk) {
+      parser.reset();
+      parser = std::make_unique<Q9Parser>(ctx, z.blk);
+      parser_n = z.blk;
+    }
+    // Staging: every input of the wave + small per-step uploads.
+    ensure_host(up_h, in_stride * W + (1u << 20), false);
+  }
+
+  void ensure_host(Buffer& b, VkDeviceSize bytes, bool readback) {
+    if (b.buffer != VK_NULL_HANDLE && b.size >= bytes) return;
+    ctx.destroy_buffer(b);
+    b = ctx.create_host_buffer(al(bytes), readback);
+  }
+
+  // ---- staging uploads (copied at the start of the next submission) ----------------------------
+
+  uint8_t* stage_upload(const Buffer& dst, VkDeviceSize dst_off, VkDeviceSize bytes) {
+    if (dst_off + bytes > dst.size) throw std::logic_error("Compressor: staged upload out of range");
+    const VkDeviceSize off = al(up_used);
+    if (off + bytes > up_h.size) {
+      Buffer nb = ctx.create_host_buffer(al(std::max(up_h.size * 2, off + bytes)), false);
+      if (up_used) std::memcpy(nb.mapped, up_h.mapped, up_used);
+      ctx.destroy_buffer(up_h);
+      up_h = nb;
+    }
+    pending.push_back(Pending{dst.buffer, off, dst.offset + dst_off, bytes});
+    up_used = off + bytes;
+    return static_cast<uint8_t*>(up_h.mapped) + off;
+  }
+  void stage_upload(const Buffer& dst, VkDeviceSize dst_off, const void* src, VkDeviceSize bytes) {
+    if (bytes == 0) return;
+    std::memcpy(stage_upload(dst, dst_off, bytes), src, bytes);
+  }
+
+  void sync_bufs(Slot& s) {
+    M5Bufs b{};
+    b.tokens = s.tokens.address;
+    b.lits = s.lits.address;
+    b.in_bytes = s.input.address;
+    b.qcounts = s.qcounts.address;
+    b.metas = s.metas.address;
+    b.results = s.ce_out.address;
+    b.ce_scratch = s.ce_scratch.address;
+    b.csym = s.csym.address;
+    b.ctok = s.ctok.address;
+    b.dscan = s.dscan.address;
+    b.dsym = s.dsym.address;
+    b.dctx = s.dctx.address;
+    b.lsym = s.lsym.address;
+    b.lpp = s.lpp.address;
+    b.mode_hist = s.mode_hist.address;
+    b.dcost = s.dcost.address;
+    b.ainfo = s.ainfo.address;
+    b.ctx_lut = ctx_lut.address;
+    b.blen_tab = blen_tab.address;
+    b.chist = s.chist.address;
+    b.ctot = s.ctot.address;
+    b.desc = s.desc.address;
+    b.counts = s.counts.address;
+    b.depths = s.depths.address;
+    b.codes = s.codes.address;
+    b.hres = s.hres.address;
+    b.hjobs = s.hjobs.address;
+    b.tsjobs = s.tsjobs.address;
+    b.entries = s.entries.address;
+    b.states = s.states.address;
+    if (!s.bufs_valid || std::memcmp(&b, &s.bufs_h, sizeof(b)) != 0) {
+      stage_upload(s.bufs, 0, &b, sizeof(b));
+      s.bufs_h = b;
+      s.bufs_valid = true;
+    }
+  }
+
+  // Grow-only own buffer (data-dependent sizes: chist, desc, entries, bp scratch).
+  void grow(Slot& s, Buffer& b, const char* name, VkDeviceSize bytes) {
+    bytes = std::max<VkDeviceSize>(al(bytes), kAlign);
+    if (b.buffer != VK_NULL_HANDLE && b.size >= bytes) return;
+    const bool listed = b.buffer != VK_NULL_HANDLE;
+    ctx.destroy_buffer(b);
+    b = ctx.create_device_buffer(bytes);
+    if (!listed) {
+      bool found = false;
+      for (const auto& [n, p] : s.owned) found = found || p == &b;
+      if (!found) s.owned.emplace_back(name, &b);
+    }
+  }
+
+  // ---- submissions -------------------------------------------------------------------------------
+
+  void stamp(VkCommandBuffer cmd, uint32_t st) {
+    if (st < kNumStages) wr.last_stage = st;
+    if (wr.prof && st < kNumStages) wr.prof->stamp(cmd, st);
+  }
+
+  void submit(const std::function<void(VkCommandBuffer)>& rec) {
+    if (up_used != 0) vmaFlushAllocation(ctx.allocator(), up_h.allocation, 0, VK_WHOLE_SIZE);
+    const auto t = std::chrono::steady_clock::now();
+    wr.last_stage = ~0u;
+    ctx.submit_and_wait([&](VkCommandBuffer cmd) {
+      if (!pending.empty()) {
+        for (const Pending& p : pending) {
+          const VkBufferCopy r{up_h.offset + p.src_off, p.dst_off, p.size};
+          vkCmdCopyBuffer(cmd, up_h.buffer, p.dst, 1, &r);
+        }
+        Context::cmd_barrier(cmd);
+      }
+      if (wr.prof) wr.prof->begin(cmd);
+      rec(cmd);
+      Context::cmd_host_read_barrier(cmd);
+    });
+    pending.clear();
+    up_used = 0;
+    const double ms = ms_since(t);
+    ++wr.submissions;
+    wr.gpu_ms += ms;
+    wr.max_submit_ms = std::max(wr.max_submit_ms, ms);
+    if (wr.prof) wr.prof->collect(wr.stage_ms);
+    for (Slot* s : rb_slots) vmaInvalidateAllocation(ctx.allocator(), s->rb.allocation, 0, VK_WHOLE_SIZE);
+    if (wr.log_ms > 0 && ms > wr.log_ms) {
+      std::fprintf(stderr, "vbrotli: submission %.1f ms (last stage: %s, %zu streams in the wave)\n", ms,
+                   stage_name(wr.last_stage), rb_slots.size());
+    }
+    if (wr.abort_ms > 0 && ms > wr.abort_ms) {
+      throw std::runtime_error("Compressor: a submission took " + std::to_string(ms) +
+                               " ms (> VBR_ABORT_SUBMIT_MS)");
+    }
+  }
+
+  // Records rec(slot) for every slot of ss stage-major (see Context::replay), then stamps st.
+  template <class F>
+  void run_stage(VkCommandBuffer cmd, const std::vector<Slot*>& ss, uint32_t st, F&& rec) {
+    run_items(cmd, ss, st, [&](VkCommandBuffer c, Slot* s) { rec(c, *s); });
+  }
+  // Same over arbitrary independent work items (e.g. position ranges of several streams).
+  template <class T, class F>
+  void run_items(VkCommandBuffer cmd, const std::vector<T>& xs, uint32_t st, F&& rec) {
+    if (tapes.size() < xs.size()) tapes.resize(xs.size());
+    std::vector<CmdTape*> tp;
+    for (size_t i = 0; i < xs.size(); ++i) {
+      CmdTape& t = tapes[i];
+      t.clear();
+      {
+        CaptureGuard g(&t);
+        rec(VkCommandBuffer(VK_NULL_HANDLE), xs[i]);
+      }
+      tp.push_back(&t);
+    }
+    Context::replay(cmd, tp);
+    stamp(cmd, st);
+  }
+  struct CandItem {
+    Slot* s;
+    uint32_t a, b;
+  };
+  template <class F>
+  void run_stage(VkCommandBuffer cmd, const std::vector<CandItem>& xs, uint32_t st, F&& rec) {
+    run_items(cmd, xs, st, rec);
+  }
+
+  static void rb_copy(VkCommandBuffer cmd, const Buffer& src, VkDeviceSize src_off, const Slot& s,
+                      VkDeviceSize rb_off, VkDeviceSize bytes) {
+    if (bytes == 0) return;
+    const VkBufferCopy r{src.offset + src_off, s.rb.offset + rb_off, bytes};
+    Context::cmd_copy(cmd, src.buffer, s.rb.buffer, {&r, 1});
+  }
+
+  // Consecutive groups of ss with <= cap bytes (by key) each (>= 1 slot).
+  template <class Key>
+  static std::vector<std::vector<Slot*>> groups(const std::vector<Slot*>& ss, uint64_t cap, Key key) {
+    std::vector<std::vector<Slot*>> g;
+    uint64_t acc = 0;
+    for (Slot* s : ss) {
+      const uint64_t k = key(*s);
+      if (g.empty() || (!g.back().empty() && acc + k > cap)) {
+        g.emplace_back();
+        acc = 0;
+      }
+      g.back().push_back(s);
+      acc += k;
+    }
+    return g;
+  }
+
+  // Lock-step block-split / cluster jobs: one submission (and one host round trip) per step.
+  uint32_t lockstep(const std::vector<BlockSplitJob*>& jobs, uint32_t st) {
+    uint32_t steps = 0;
+    std::vector<CmdTape> jt;
+    for (;;) {
+      std::vector<BlockSplitJob*> act;
+      for (BlockSplitJob* j : jobs) {
+        if (!j->done()) act.push_back(j);
+      }
+      if (act.empty()) break;
+      if (jt.size() < act.size()) jt.resize(act.size());
+      submit([&](VkCommandBuffer cmd) {
+        std::vector<CmdTape*> tp;
+        for (size_t i = 0; i < act.size(); ++i) {
+          jt[i].clear();
+          {
+            CaptureGuard g(&jt[i]);
+            act[i]->record_step(VK_NULL_HANDLE);
+          }
+          tp.push_back(&jt[i]);
+        }
+        Context::replay(cmd, tp);
+        stamp(cmd, st);
+      });
+      for (BlockSplitJob* j : act) j->finish_step();
+      ++steps;
+    }
+    return steps;
+  }
+
+  // ---- stage recorders (one stream; captured) -----------------------------------------------------
+
+  void rec_long_matches(VkCommandBuffer cmd, const Slot& s, uint32_t n_cap, bool sc, uint32_t K,
+                        const Options& o) {
+    const uint32_t bs = s.bs, len = s.len, window = s.window;
+    const uint32_t lo = sc ? bs : (bs > window ? bs - window : 0u);
+    const uint32_t m = bs + len - lo;
+    if (len == 0 || m < 2) return;
+    if (m > s.lkws.capacity) throw std::logic_error("Compressor: long-match workspace too small");
+    const MatchFinderWorkspace& w = s.lkws;
+    uint32_t gx = 0, gy = 0;
+    GpuScan::grid_for((uint64_t(m) + 255) / 256, gx, gy);
+    const ZpLKeysPush kp{s.input.address, w.keys_a, w.vals_a, lo, m, n_cap, 0};
+    Context::cmd_dispatch(cmd, p_lkeys, &kp, gx, gy);
+    Context::cmd_barrier(cmd);
+    RadixSortArgs ra;
+    ra.keys_a = w.keys_a;
+    ra.vals_a = w.vals_a;
+    ra.keys_b = w.keys_b;
+    ra.vals_b = w.vals_b;
+    ra.scratch = w.scratch;
+    ra.n = m;
+    ra.key_bits = 32;
+    const bool in_a = mf.sorter().record(cmd, ra);
+    const ZpLMatchPush lp{s.input.address,
+                          in_a ? w.keys_a : w.keys_b,
+                          in_a ? w.vals_a : w.vals_b,
+                          s.cands.address,
+                          m,
+                          n_cap,
+                          bs,
+                          bs + len,
+                          window,
+                          kMaxMatchLen,
+                          o.long_match_r != 0 ? o.long_match_r : kLongR,
+                          K};
+    Context::cmd_dispatch(cmd, p_lmatch, &lp, gx, gy);
+    Context::cmd_barrier(cmd);
+  }
+
+  M3ScorePush score_push(const Slot& s, uint32_t K, bool sc, const Options& o) const {
+    return M3ScorePush{s.cands.address, s.ccounts.address, s.dcands.address,
+                       parser->best_score().address, parser->best_len().address,
+                       parser->best_key().address, s.len, K, sc ? 0u : s.bs, s.bs, s.window,
+                       o.dictionary ? 1u : 0u};
+  }
+
+  ZopfliDpArgs dp_args(const Slot& s, uint32_t K, bool sc, const Options& o) const {
+    ZopfliDpArgs da;
+    da.n = s.len;
+    da.K = K;
+    da.cand_base = 0;
+    da.cand_end = s.len;
+    da.window = s.window;
+    da.max_zopfli_len = o.quality >= 11 ? VBR_ZP_MAXZ_Q11 : VBR_ZP_MAXZ_Q10;
+    da.region_tiles = o.zopfli_region_tiles != 0 ? o.zopfli_region_tiles : VBR_ZP_DEFAULT_REGION_TILES;
+    da.abs_base = s.bs;
+    da.back_base = sc ? 0u : s.bs;
+    da.short_mask = o.short_mask;
+    da.data = s.input.address;
+    da.cands = s.cands.address;
+    da.dcands = o.dictionary ? s.dcands.address : 0;
+    return da;
+  }
+
+  ZopfliFinishArgs finish_args(const Slot& s, const Options& o) const {
+    ZopfliFinishArgs fa;
+    fa.n = s.len;
+    fa.region_tiles = o.zopfli_region_tiles != 0 ? o.zopfli_region_tiles : VBR_ZP_DEFAULT_REGION_TILES;
+    fa.window = s.window;
+    fa.abs_base = s.bs;
+    fa.data = s.input.address + s.bs;
+    fa.tokens = s.tokens.address;
+    fa.lits = s.lits.address;
+    fa.counts = s.qcounts.address + uint64_t(s.b) * sizeof(Q9Counts);
+    return fa;
+  }
+
+  // Tail shared by both parsers: tokens -> absolute offsets + padding, command encoding, M5
+  // analysis (three stages); the ainfo readback.
+  void record_tail(VkCommandBuffer cmd, const std::vector<Slot*>& A, const Options& o, bool fills) {
+    run_stage(cmd, A, kStTokFix, [&](VkCommandBuffer c, Slot& s) {
+      if (fills) {
+        Context::cmd_fill(c, s.dscan.buffer, s.dscan.offset, (VkDeviceSize(s.cap) + 1) * 4, 0);
+        Context::cmd_fill(c, s.mode_hist, 0);
+      }
+      const uint64_t qc = s.qcounts.address + uint64_t(s.b) * sizeof(Q9Counts);
+      M3TokFixPush tf{s.tokens.address, qc, s.cap, s.bs, s.len, 0};
+      dispatch(c, p_tokfix, &tf, s.cap);
+      Context::cmd_barrier(c);
+    });
+    run_stage(cmd, A, kStCmdEnc, [&](VkCommandBuffer c, Slot& s) {
+      CmdEncBuffers eb;
+      eb.tokens = s.tokens.address;
+      eb.out = s.ce_out.address;
+      eb.meta = s.metas.address + uint64_t(s.b) * sizeof(CmdEncMeta);
+      eb.scratch = s.ce_scratch.address;
+      eb.state = s.states.address + uint64_t(s.b) * sizeof(CmdEncState);
+      eb.n = s.cap;
+      enc.record(c, eb, s.enc_status);
+      Context::cmd_barrier(c);
+    });
+    run_stage(cmd, A, kStAnalysis, [&](VkCommandBuffer c, Slot& s) {
+      const M5Push mpush = s.mpush();
+      dispatch(c, p_prep, &mpush, s.cap);
+      dispatch(c, p_lit, &mpush, s.len);
+      Context::cmd_barrier(c);
+      scan.record(c, s.dscan.address, s.dscan.address, uint64_t(s.cap) + 1, s.m5_status);
+      Context::cmd_barrier(c);
+      M5Push ap = mpush;
+      ap.mode = o.distance_params ? 0u : 1u;  // 1: only candidate 0 (NPOSTFIX = NDIRECT = 0)
+      Context::cmd_dispatch(c, p_dparam, &ap, o.distance_params ? VBR_M5_NUM_DPARAMS : 1);
+      Context::cmd_barrier(c);
+      Context::cmd_dispatch(c, p_achoose, &ap, 1);
+      Context::cmd_barrier(c);
+      dispatch(c, p_drewrite, &mpush, s.cap);
+      Context::cmd_barrier(c);
+    });
+    for (Slot* s : A) rb_copy(cmd, s->ainfo, 0, *s, kRbAInfo, sizeof(M5AInfo));
+  }
+
+  // m3_layout + m3_concat of the finished streams F, and their final readbacks.
+  void record_finalize(VkCommandBuffer cmd, const std::vector<Slot*>& F, bool sc, bool zq) {
+    if (F.empty()) return;
+    run_stage(cmd, F, kStLayout, [&](VkCommandBuffer c, Slot& s) {
+      M3LayoutPush lyp{s.info.address, s.status.address, s.runs.address, s.out.address,
+                       s.result.address, s.bits.address, s.input.address, s.lgwin, sc ? 1u : 0u,
+                       s.nb, 0};
+      Context::cmd_dispatch(c, p_layout, &lyp, 1);
+      Context::cmd_barrier(c);
+    });
+    std::vector<Slot*> C;
+    for (Slot* s : F) {
+      if (s->nb > 0) C.push_back(s);
+    }
+    if (!C.empty()) {
+      run_stage(cmd, C, kStConcat, [&](VkCommandBuffer c, Slot& s) {
+        uint32_t max_words = 0;
+        for (uint32_t k = 0; k < s.nb; ++k) max_words = std::max(max_words, bit_words(s.info_h[4 * k + 1]));
+        M3ConcatPush cp{s.runs.address, s.out.address, s.nb, 0};
+        Context::cmd_dispatch(c, p_concat, &cp, std::clamp<uint32_t>((max_words + 255) / 256, 1, 65535), s.nb);
+        Context::cmd_barrier(c);
+      });
+    }
+    for (Slot* s : F) {
+      rb_copy(cmd, s->result, 0, *s, kRbResult, 16);
+      if (s->nb == 0) continue;
+      const VkDeviceSize nb = s->nb;
+      rb_copy(cmd, s->states, 0, *s, kRbBlocks, nb * sizeof(CmdEncState));
+      rb_copy(cmd, s->info, 0, *s, kRbBlocks + nb * sizeof(CmdEncState), nb * 16);
+      rb_copy(cmd, s->qcounts, 0, *s, kRbBlocks + nb * (sizeof(CmdEncState) + 16), nb * sizeof(Q9Counts));
+      if (zq) rb_copy(cmd, s->zp_status, 4, *s, kRbErr + 4, 4);
+      rb_copy(cmd, s->enc_status, 4, *s, kRbErr + 8, 4);
+      rb_copy(cmd, s->m5_status, 4, *s, kRbErr + 12, 4);
+    }
+  }
+
+  // ---- one wave ---------------------------------------------------------------------------------
+
+  struct Item {
+    uint32_t idx;
+    std::span<const uint8_t> in;
+  };
+
+  void run_wave(const std::vector<Item>& items, const Options& o,
+                std::vector<std::vector<uint8_t>>& outputs, std::vector<Stats>* stream_stats,
+                BatchStats* bs);
+};
+
+void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o,
+                                std::vector<std::vector<uint8_t>>& outputs,
+                                std::vector<Stats>* stream_stats, BatchStats* bstats) {
+  const auto t_wave = std::chrono::steady_clock::now();
+  const uint32_t W = uint32_t(items.size());
+  const bool zq = o.quality >= 10;  // ZopfliParser (optimal parse) instead of the q9 lazy parse
+  const bool sc = o.self_contained;
+  SlotSize z;
+  for (const Item& it : items) z.merge(size_for(uint32_t(it.in.size()), o));
+  prepare(W, z, o);
   {
-    std::vector<uint8_t> padded(size_t(n) + 64, 0);
-    if (n) std::memcpy(padded.data(), in.data(), n);
-    ctx.upload(input, padded.data(), padded.size());
-    std::vector<CmdEncMeta> m(nb1);
+    std::unique_ptr<StageProfiler> prof = std::move(wr.prof);
+    const double abort_ms = wr.abort_ms, log_ms = wr.log_ms;
+    wr = WaveRun{};
+    wr.prof = std::move(prof);
+    wr.abort_ms = abort_ms;
+    wr.log_ms = log_ms;
+    if (o.profile && !wr.prof) wr.prof = std::make_unique<StageProfiler>(ctx, 4096);
+    if (!o.profile) wr.prof.reset();
+  }
+  const uint64_t waits0 = ctx.sync_stats().waits;
+
+  std::vector<Slot*> all(W);
+  uint32_t max_nb = 0;
+  for (uint32_t i = 0; i < W; ++i) {
+    Slot& s = *slots[i];
+    all[i] = &s;
+    s.idx = items[i].idx;
+    s.n = uint32_t(items[i].in.size());
+    s.nb = blocks_of(s.n, o);
+    s.blk = std::min(o.block_size, std::max(s.n, 4096u));
+    s.lgwin = o.lgwin;  // per stream (Phase B: effective window from the stream size)
+    s.window = (1u << s.lgwin) - 16u;
+    s.st = Stats{};
+    s.st.blocks = s.nb;
+    max_nb = std::max(max_nb, s.nb);
+    const uint32_t nb1 = std::max(s.nb, 1u);
+    s.word_off.assign(size_t(s.nb) + 1, 0);
+    s.info_h.assign(size_t(nb1) * 4, 0);
+    for (uint32_t b = 0; b < s.nb; ++b) {
+      const uint32_t bsb = b * o.block_size, len = std::min(o.block_size, s.n - bsb);
+      s.word_off[b + 1] = s.word_off[b] + bit_words(len);
+      s.info_h[4 * b + 0] = bsb;
+      s.info_h[4 * b + 1] = len;
+      s.info_h[4 * b + 2] = s.word_off[b];
+    }
+    if (VkDeviceSize(std::max<uint32_t>(s.word_off[s.nb], 1)) * 4 > s.bits.size ||
+        out_bound(s.n, s.nb) + 16 > s.out.size) {
+      throw std::logic_error("Compressor: slot buffers too small");
+    }
+  }
+  rb_slots = all;
+
+  // ---- uploads: inputs (packed, one copy), per-block command-encoder metas, block info --------
+  const auto t_up = std::chrono::steady_clock::now();
+  for (uint32_t i = 0; i < W; ++i) {
+    Slot& s = *all[i];
+    uint8_t* p = stage_upload(s.input, 0, VkDeviceSize(s.n) + 64);
+    if (s.n) std::memcpy(p, items[i].in.data(), s.n);
+    std::memset(p + s.n, 0, 64);
+    const uint32_t nb1 = std::max(s.nb, 1u);
+    auto* m = reinterpret_cast<CmdEncMeta*>(stage_upload(s.metas, 0, sizeof(CmdEncMeta) * nb1));
     for (uint32_t b = 0; b < nb1; ++b) {
-      CmdEncMeta& x = m[b];
-      x = CmdEncMeta{};
-      x.lgwin = o.lgwin;
+      CmdEncMeta x{};
+      x.lgwin = s.lgwin;
       // Normal streams: block 0 starts from the RFC ring; later blocks get theirs from
       // m3_blockfin on the GPU. Self-contained: no usable ring in any block.
       const uint32_t* ring = sc ? kRingNone : kRingStart;
@@ -652,567 +1377,764 @@ std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, con
         x.copy_extra[k] = lut.copy_len_extra[k];
       }
       for (int k = 0; k < 32; ++k) x.dict_size_bits[k] = tables.lut.size_bits_by_length[k];
+      std::memcpy(&m[b], &x, sizeof(x));
     }
-    ctx.upload(metas, m.data(), sizeof(CmdEncMeta) * nb1);
-    ctx.upload(info, info_h.data(), info_h.size() * 4);
+    stage_upload(s.info, 0, s.info_h.data(), s.info_h.size() * 4);
+    s.entries = Buffer{};  // placed per block
+    sync_bufs(s);
+    if (bstats) bstats->upload_bytes += uint64_t(s.n) + 64;
   }
-  st.upload_ms = ms_since(t_up);
+  const double up_ms = ms_since(t_up);
 
-  // ---- GPU pipeline --------------------------------------------------------------------------
-  const auto t_gpu = std::chrono::steady_clock::now();
-  MatchFindParams mp;
-  mp.window = window;
-  mp.max_len = kMaxMatchLen;
-  mp.R = o.match_r != 0 ? o.match_r : (o.quality >= 11 ? kRQ11 : (zq ? kRZopfli : kR));
-  const uint32_t kK = k_for(blk);
-  mp.K = kK;
-  mp.min_len = 4;
-  const uint64_t in_a = input.address;
-  std::unique_ptr<StageProfiler> prof;
-  if (o.profile) prof = std::make_unique<StageProfiler>(ctx, 4096);
-  auto stamp = [&](VkCommandBuffer cmd, uint32_t s) {
-    if (prof) prof->stamp(cmd, s);
-  };
-  auto submit = [&](const std::function<void(VkCommandBuffer)>& rec) {
-    ctx.submit_and_wait([&](VkCommandBuffer cmd) {
-      if (prof) prof->begin(cmd);
-      rec(cmd);
-    });
-    ++st.submissions;
-    if (prof) prof->collect(st.stage_ms);
-  };
-
-  // Stream initialisation: zeroed bit regions / output, the global match index.
+  // ---- stream initialisation (one submission incl. the upload copies) -------------------------
+  std::vector<Slot*> empty;
+  for (Slot* s : all) {
+    if (s->nb == 0) empty.push_back(s);
+  }
   submit([&](VkCommandBuffer cmd) {
-    vkCmdFillBuffer(cmd, bits.buffer, 0, VK_WHOLE_SIZE, 0);
-    vkCmdFillBuffer(cmd, out.buffer, 0, VK_WHOLE_SIZE, 0);
-    if (!sc && n > 0) mf.record_index(cmd, in_a, n);
-    Context::cmd_barrier(cmd);
-    stamp(cmd, kStIndex);
+    run_stage(cmd, all, ~0u, [&](VkCommandBuffer c, Slot& s) {
+      Context::cmd_fill(c, s.bits, 0);
+      Context::cmd_fill(c, s.out, 0);
+    });
+    record_finalize(cmd, empty, sc, zq);
   });
-
-  std::vector<uint32_t> ctot_h;
-  std::vector<uint32_t> lit_map, dist_map;
-  BlockPlan plan;
-  for (uint32_t b = 0; b < nb; ++b) {
-    const uint32_t bs = info_h[4 * b], len = info_h[4 * b + 1];
-    const uint32_t cap = token_cap(len, zq);
-    const uint64_t qc = qcounts.address + uint64_t(b) * sizeof(Q9Counts);
-    sync_bufs();
-    const M5Push mpush{bufs.address, b, cap, len, 0, 0, 0};
-
-    // ---- phase A: parse, command encoding, analysis ------------------------------------------
-    // Tail shared by both parsers: block tokens (block frame) -> absolute offsets + padding,
-    // command encoding, M5 analysis.
-    auto record_tail = [&](VkCommandBuffer cmd) {
-      M3TokFixPush tf{tokens.address, qc, cap, bs, len, 0};
-      dispatch(cmd, p_tokfix, &tf, cap);
-      Context::cmd_barrier(cmd);
-      stamp(cmd, kStTokFix);
-      CmdEncBuffers eb;
-      eb.tokens = tokens.address;
-      eb.out = ce_out.address;
-      eb.meta = metas.address + uint64_t(b) * sizeof(CmdEncMeta);
-      eb.scratch = ce_scratch.address;
-      eb.state = states.address + uint64_t(b) * sizeof(CmdEncState);
-      eb.n = cap;
-      enc->record(cmd, eb);
-      Context::cmd_barrier(cmd);
-      stamp(cmd, kStCmdEnc);
-      // Analysis: per-command arrays, literal contexts, distance parameters, context mode.
-      dispatch(cmd, p_prep, &mpush, cap);
-      dispatch(cmd, p_lit, &mpush, len);
-      Context::cmd_barrier(cmd);
-      scan->record(cmd, dscan.address, dscan.address, uint64_t(cap) + 1);
-      Context::cmd_barrier(cmd);
-      M5Push ap = mpush;
-      ap.mode = o.distance_params ? 0u : 1u;  // 1: only candidate 0 (NPOSTFIX = NDIRECT = 0)
-      Context::cmd_dispatch(cmd, p_dparam, &ap, o.distance_params ? VBR_M5_NUM_DPARAMS : 1);
-      Context::cmd_barrier(cmd);
-      Context::cmd_dispatch(cmd, p_achoose, &ap, 1);
-      Context::cmd_barrier(cmd);
-      dispatch(cmd, p_drewrite, &mpush, cap);
-      Context::cmd_barrier(cmd);
-      stamp(cmd, kStAnalysis);
-    };
-    if (!zq) {
+  // The global match index (not self-contained: over the whole input).
+  if (!sc) {
+    std::vector<Slot*> I;
+    for (Slot* s : all) {
+      if (s->n > 0) I.push_back(s);
+    }
+    for (const auto& g : groups(I, kIndexGroupBytes, [](const Slot& s) { return uint64_t(s.n); })) {
       submit([&](VkCommandBuffer cmd) {
-        if (sc) {
-          mf.record_index(cmd, in_a + bs, len);
-          stamp(cmd, kStIndex);
-          mf.record_candidates(cmd, in_a + bs, len, mp, 0, len, cands.address, ccounts.address);
-        } else {
-          mf.record_candidates(cmd, in_a, n, mp, bs, bs + len, cands.address, ccounts.address);
+        run_stage(cmd, g, kStIndex, [&](VkCommandBuffer c, Slot& s) {
+          mf.record_index(c, s.input.address, s.n, s.mfws);
+        });
+      });
+    }
+  }
+
+  // ---- meta-blocks, all streams of the wave in lock step ----------------------------------------
+  for (uint32_t b = 0; b < max_nb; ++b) {
+    std::vector<Slot*> A;
+    for (Slot* s : all) {
+      if (s->nb > b) A.push_back(s);
+    }
+    for (Slot* s : A) {
+      s->b = b;
+      s->bs = s->info_h[4 * b];
+      s->len = s->info_h[4 * b + 1];
+      s->cap = token_cap(s->len, zq);
+    }
+    auto kK = [&](const Slot& s) { return k_for(s.blk); };
+    auto mparams = [&](const Slot& s) {
+      MatchFindParams mp;
+      mp.window = s.window;
+      mp.max_len = kMaxMatchLen;
+      mp.R = o.match_r != 0 ? o.match_r : (o.quality >= 11 ? kRQ11 : (zq ? kRZopfli : kR));
+      mp.K = kK(s);
+      mp.min_len = 4;
+      return mp;
+    };
+    auto len_key = [](const Slot& s) { return uint64_t(s.len); };
+    const auto G = groups(A, kGroupBytes, len_key);
+
+    // ---- phase A: (per-block index), candidates, (long matches), dictionary ------------------
+    if (sc) {
+      for (const auto& g : G) {
+        submit([&](VkCommandBuffer cmd) {
+          run_stage(cmd, g, kStIndex, [&](VkCommandBuffer c, Slot& s) {
+            mf.record_index(c, s.input.address + s.bs, s.len, s.mfws);
+          });
+        });
+      }
+    }
+    {
+      // Block-relative position ranges [a, b) of every stream, packed into submissions.
+      std::vector<std::vector<CandItem>> subs(1);
+      uint64_t acc = 0;
+      for (Slot* s : A) {
+        // A whole-input index (multi-block stream, not self-contained) costs a pass over all n
+        // index entries per dispatch: larger ranges there (two per 1 MiB block).
+        const uint32_t chunk = (!sc && s->nb > 1) ? kCandChunkMulti : kCandChunk;
+        for (uint32_t a = 0; a < s->len; a += chunk) {
+          const uint32_t e = std::min(s->len, a + chunk);
+          if (!subs.back().empty() && acc + (e - a) > kCandSubmitBytes) {
+            subs.emplace_back();
+            acc = 0;
+          }
+          subs.back().push_back(CandItem{s, a, e});
+          acc += e - a;
         }
-        stamp(cmd, kStCands);
-        if (o.dictionary) dm.record(cmd, in_a + bs, len, dcands.address);
-        vkCmdFillBuffer(cmd, dscan.buffer, 0, (VkDeviceSize(cap) + 1) * 4, 0);
-        vkCmdFillBuffer(cmd, mode_hist.buffer, 0, VK_WHOLE_SIZE, 0);
-        Context::cmd_barrier(cmd);
-        stamp(cmd, kStDict);
-        M3ScorePush sp{cands.address, ccounts.address, dcands.address,
-                       parser->best_score().address, parser->best_len().address,
-                       parser->best_key().address, len, kK, sc ? 0u : bs, bs, window,
-                       o.dictionary ? 1u : 0u};
-        dispatch(cmd, p_score, &sp, len);
-        Context::cmd_barrier(cmd);
-        stamp(cmd, kStScore);
-        Q9ParseArgs pa;
-        pa.n = len;
-        pa.data = in_a + bs;
-        pa.tokens = tokens.address;
-        pa.lits = lits.address;
-        pa.counts = qc;
-        parser->record_parse(cmd, pa);
-        stamp(cmd, kStParse);
-        record_tail(cmd);
+      }
+      for (const auto& items : subs) {
+        if (items.empty()) continue;
+        submit([&](VkCommandBuffer cmd) {
+          run_stage(cmd, items, kStCands, [&](VkCommandBuffer c, const CandItem& it) {
+            Slot& s = *it.s;
+            const uint32_t K = kK(s);
+            const uint64_t out = s.cands.address + uint64_t(it.a) * K * sizeof(MatchCandidate);
+            const uint64_t cnt = s.ccounts.address + it.a;
+            if (sc) {
+              mf.record_candidates(c, s.input.address + s.bs, s.len, mparams(s), it.a, it.b, out, cnt, s.mfws);
+            } else {
+              mf.record_candidates(c, s.input.address, s.n, mparams(s), s.bs + it.a, s.bs + it.b, out, cnt,
+                                   s.mfws);
+            }
+          });
+        });
+      }
+    }
+    for (const auto& g : G) {
+      submit([&](VkCommandBuffer cmd) {
+        if (zq && o.long_matches) {
+          run_stage(cmd, g, kStLongMatch, [&](VkCommandBuffer c, Slot& s) {
+            rec_long_matches(c, s, sc ? s.bs + s.len : s.n, sc, kK(s), o);
+          });
+        }
+        run_stage(cmd, g, kStDict, [&](VkCommandBuffer c, Slot& s) {
+          if (o.dictionary) dm.record(c, s.input.address + s.bs, s.len, s.dcands.address);
+          Context::cmd_barrier(c);
+        });
+      });
+    }
+
+    if (!zq) {
+      // q9: score + lazy parse stream after stream (shared Q9Parser), then the tail.
+      submit([&](VkCommandBuffer cmd) {
+        for (Slot* s : A) {
+          const M3ScorePush sp = score_push(*s, kK(*s), sc, o);
+          dispatch(cmd, p_score, &sp, s->len);
+          Context::cmd_barrier(cmd);
+          stamp(cmd, kStScore);
+          Q9ParseArgs pa;
+          pa.n = s->len;
+          pa.data = s->input.address + s->bs;
+          pa.tokens = s->tokens.address;
+          pa.lits = s->lits.address;
+          pa.counts = s->qcounts.address + uint64_t(b) * sizeof(Q9Counts);
+          parser->record_parse(cmd, pa);
+          stamp(cmd, kStParse);
+          rb_copy(cmd, parser->scan_status(), 4, *s, kRbErr + 0, 4);
+          Context::cmd_barrier(cmd);
+        }
+        record_tail(cmd, A, o, true);
       });
     } else {
       // q10 / q11: ZopfliParser over the block frame [bs, bs + len); references may reach
-      // before bs (not in self-contained mode). Candidates once, the DP in submissions of
-      // kDpTilesPerSubmit tiles, q11 = static-cost pass + cost tables + second pass.
-      submit([&](VkCommandBuffer cmd) {
-        if (sc) {
-          mf.record_index(cmd, in_a + bs, len);
-          stamp(cmd, kStIndex);
-          mf.record_candidates(cmd, in_a + bs, len, mp, 0, len, cands.address, ccounts.address);
-        } else {
-          mf.record_candidates(cmd, in_a, n, mp, bs, bs + len, cands.address, ccounts.address);
-        }
-        stamp(cmd, kStCands);
-        if (o.long_matches) record_long_matches(cmd, bs, len, sc ? bs + len : n, sc, window, kK, o);
-        stamp(cmd, kStLongMatch);
-        if (o.dictionary) dm.record(cmd, in_a + bs, len, dcands.address);
-        Context::cmd_barrier(cmd);
-        stamp(cmd, kStDict);
-      });
-      ZopfliDpArgs da;
-      da.n = len;
-      da.K = kK;
-      da.cand_base = 0;
-      da.cand_end = len;
-      da.window = window;
-      da.max_zopfli_len = o.quality >= 11 ? VBR_ZP_MAXZ_Q11 : VBR_ZP_MAXZ_Q10;
-      da.region_tiles = o.zopfli_region_tiles != 0 ? o.zopfli_region_tiles : VBR_ZP_DEFAULT_REGION_TILES;
-      da.abs_base = bs;
-      da.back_base = sc ? 0u : bs;
-      da.short_mask = o.short_mask;
-      da.data = in_a;
-      da.cands = cands.address;
-      da.dcands = o.dictionary ? dcands.address : 0;
-      ZopfliFinishArgs fa;
-      fa.n = len;
-      fa.region_tiles = da.region_tiles;
-      fa.window = window;
-      fa.abs_base = bs;
-      fa.data = in_a + bs;
-      fa.tokens = tokens.address;
-      fa.lits = lits.address;
-      fa.counts = qc;
-      const uint32_t nt = ZopfliParser::tiles(len);
-      const int passes = o.quality >= 11 ? 2 : 1;
+      // before bs (not in self-contained mode).
       if (o.calibrate_costs) {
-        // Cost calibration: the q9 lazy parse of the block, its region histograms -> cost
-        // tables for the first DP pass (instead of the static libbrotli estimates).
+        // Cost calibration: the q9 lazy parse of the block (shared parser, stream after stream),
+        // its region histograms -> cost tables for the first DP pass.
         submit([&](VkCommandBuffer cmd) {
-          M3ScorePush sp{cands.address, ccounts.address, dcands.address,
-                         parser->best_score().address, parser->best_len().address,
-                         parser->best_key().address, len, kK, sc ? 0u : bs, bs, window,
-                         o.dictionary ? 1u : 0u};
-          dispatch(cmd, p_score, &sp, len);
-          Context::cmd_barrier(cmd);
-          Q9ParseArgs pa;
-          pa.n = len;
-          pa.data = in_a + bs;
-          pa.tokens = tokens.address;
-          pa.lits = lits.address;
-          pa.counts = qc;
-          parser->record_parse(cmd, pa);
-          vkCmdFillBuffer(cmd, zparser->hist_buf().buffer, 0, VK_WHOLE_SIZE, 0);
-          Context::cmd_barrier(cmd);
-          const ZpTokHistPush hp{tokens.address, lits.address, qc,
-                                 zparser->hist_buf().address, window, bs, da.region_tiles, 0};
-          uint32_t gx = 0, gy = 0;
-          GpuScan::grid_for((uint64_t(q9_token_cap(len)) + 255) / 256, gx, gy);
-          Context::cmd_dispatch(cmd, p_tokhist, &hp, gx, gy);
-          Context::cmd_barrier(cmd);
-          const uint32_t nreg = ZopfliParser::regions(len, da.region_tiles);
-          const ZpCalCostsPush cp{zparser->hist_buf().address, zparser->cost_buf().address, nreg,
-                                  o.calibrate_mix};
-          GpuScan::grid_for(nreg, gx, gy);
-          Context::cmd_dispatch(cmd, p_calcosts, &cp, gx, gy);
-          Context::cmd_barrier(cmd);
-          stamp(cmd, kStParse);
+          for (Slot* s : A) {
+            const M3ScorePush sp = score_push(*s, kK(*s), sc, o);
+            dispatch(cmd, p_score, &sp, s->len);
+            Context::cmd_barrier(cmd);
+            Q9ParseArgs pa;
+            pa.n = s->len;
+            pa.data = s->input.address + s->bs;
+            pa.tokens = s->tokens.address;
+            pa.lits = s->lits.address;
+            pa.counts = s->qcounts.address + uint64_t(b) * sizeof(Q9Counts);
+            parser->record_parse(cmd, pa);
+          }
+          run_stage(cmd, A, kStParse, [&](VkCommandBuffer c, Slot& s) {
+            const ZopfliDpArgs da = dp_args(s, kK(s), sc, o);
+            const uint64_t qc = s.qcounts.address + uint64_t(b) * sizeof(Q9Counts);
+            Context::cmd_fill(c, s.zws.hist, 0);
+            Context::cmd_barrier(c);
+            const ZpTokHistPush hp{s.tokens.address, s.lits.address, qc,
+                                   s.zws.hist.address, s.window, s.bs, da.region_tiles, 0};
+            uint32_t gx = 0, gy = 0;
+            GpuScan::grid_for((uint64_t(q9_token_cap(s.len)) + 255) / 256, gx, gy);
+            Context::cmd_dispatch(c, p_tokhist, &hp, gx, gy);
+            Context::cmd_barrier(c);
+            const uint32_t nreg = ZopfliParser::regions(s.len, da.region_tiles);
+            const ZpCalCostsPush cp{s.zws.hist.address, s.zws.costs.address, nreg, o.calibrate_mix};
+            GpuScan::grid_for(nreg, gx, gy);
+            Context::cmd_dispatch(c, p_calcosts, &cp, gx, gy);
+            Context::cmd_barrier(c);
+          });
         });
       }
+      const int passes = o.quality >= 11 ? 2 : 1;
+      const uint32_t chunk = std::max<uint32_t>(
+          1, std::min<uint32_t>(kDpTilesPerSubmit, kDpTilesPerWave / uint32_t(A.size())));
+      uint32_t max_nt = 0;
+      for (Slot* s : A) max_nt = std::max(max_nt, ZopfliParser::tiles(s->len));
       for (int pass = 1; pass <= passes; ++pass) {
-        da.use_costs = pass == 2 || o.calibrate_costs;
-        for (uint32_t t0 = 0; t0 < nt; t0 += kDpTilesPerSubmit) {
-          da.tile_begin = t0;
-          da.tile_end = std::min(nt, t0 + kDpTilesPerSubmit);
+        for (uint32_t t0 = 0; t0 < max_nt; t0 += chunk) {
+          std::vector<Slot*> D;
+          for (Slot* s : A) {
+            if (t0 < ZopfliParser::tiles(s->len)) D.push_back(s);
+          }
           submit([&](VkCommandBuffer cmd) {
-            zparser->record_dp(cmd, da);
-            stamp(cmd, kStZopfliDp);
+            run_stage(cmd, D, kStZopfliDp, [&](VkCommandBuffer c, Slot& s) {
+              ZopfliDpArgs da = dp_args(s, kK(s), sc, o);
+              da.use_costs = pass == 2 || o.calibrate_costs;
+              da.tile_begin = t0;
+              da.tile_end = std::min(ZopfliParser::tiles(s.len), t0 + chunk);
+              zp.record_dp(c, da, s.zws);
+            });
           });
         }
         if (pass < passes) {
-          fa.collect_hist = true;
           submit([&](VkCommandBuffer cmd) {
-            zparser->record_finish(cmd, fa);
-            stamp(cmd, kStZopfliFinish);
-            if (o.pass2_mix > 0.0f) {
-              const uint32_t nreg = ZopfliParser::regions(len, da.region_tiles);
-              const ZpCalCostsPush cp{zparser->hist_buf().address, zparser->cost_buf().address,
-                                      nreg, o.pass2_mix};
-              uint32_t gx = 0, gy = 0;
-              GpuScan::grid_for(nreg, gx, gy);
-              Context::cmd_dispatch(cmd, p_calcosts, &cp, gx, gy);
-              Context::cmd_barrier(cmd);
-            } else {
-              zparser->record_costs(cmd, len, da.region_tiles);
-            }
-            stamp(cmd, kStZopfliCosts);
+            run_stage(cmd, A, kStZopfliFinish, [&](VkCommandBuffer c, Slot& s) {
+              ZopfliFinishArgs fa = finish_args(s, o);
+              fa.collect_hist = true;
+              zp.record_finish(c, fa, s.zws);
+            });
+            run_stage(cmd, A, kStZopfliCosts, [&](VkCommandBuffer c, Slot& s) {
+              const uint32_t rt = finish_args(s, o).region_tiles;
+              if (o.pass2_mix > 0.0f) {
+                const uint32_t nreg = ZopfliParser::regions(s.len, rt);
+                const ZpCalCostsPush cp{s.zws.hist.address, s.zws.costs.address, nreg, o.pass2_mix};
+                uint32_t gx = 0, gy = 0;
+                GpuScan::grid_for(nreg, gx, gy);
+                Context::cmd_dispatch(c, p_calcosts, &cp, gx, gy);
+                Context::cmd_barrier(c);
+              } else {
+                zp.record_costs(c, s.len, rt, s.zws);
+              }
+            });
           });
         }
       }
-      fa.collect_hist = false;
       submit([&](VkCommandBuffer cmd) {
-        vkCmdFillBuffer(cmd, dscan.buffer, 0, (VkDeviceSize(cap) + 1) * 4, 0);
-        vkCmdFillBuffer(cmd, mode_hist.buffer, 0, VK_WHOLE_SIZE, 0);
-        zparser->record_finish(cmd, fa);
-        const ZpMergePush zm{tokens.address, qc};
-        uint32_t gx = 0, gy = 0;
-        GpuScan::grid_for((uint64_t(cap) + 255) / 256, gx, gy);
-        Context::cmd_dispatch(cmd, p_zmerge, &zm, gx, gy);
-        Context::cmd_barrier(cmd);
-        stamp(cmd, kStZopfliFinish);
-        record_tail(cmd);
+        run_stage(cmd, A, kStZopfliFinish, [&](VkCommandBuffer c, Slot& s) {
+          Context::cmd_fill(c, s.dscan.buffer, s.dscan.offset, (VkDeviceSize(s.cap) + 1) * 4, 0);
+          Context::cmd_fill(c, s.mode_hist, 0);
+          ZopfliFinishArgs fa = finish_args(s, o);
+          fa.collect_hist = false;
+          zp.record_finish(c, fa, s.zws);
+          const ZpMergePush zm{s.tokens.address, fa.counts};
+          uint32_t gx = 0, gy = 0;
+          GpuScan::grid_for((uint64_t(s.cap) + 255) / 256, gx, gy);
+          Context::cmd_dispatch(c, p_zmerge, &zm, gx, gy);
+          Context::cmd_barrier(c);
+        });
+        record_tail(cmd, A, o, false);
       });
     }
-    M5AInfo a{};
-    ctx.download(ainfo, &a, sizeof(a));
-    if (!o.distance_params && (a.npostfix != 0 || a.ndirect != 0)) {
-      throw std::runtime_error("Compressor: distance parameters chosen while disabled");
+    for (Slot* s : A) {
+      M5AInfo& a = s->a;
+      std::memcpy(&a, s->rbp(kRbAInfo), sizeof(a));
+      if (!o.distance_params && (a.npostfix != 0 || a.ndirect != 0)) {
+        throw std::runtime_error("Compressor: distance parameters chosen while disabled");
+      }
+      if (a.num_lits > s->len || a.num_cmds > s->cap || a.num_dists > a.num_cmds || a.num_cmds == 0) {
+        throw std::runtime_error("Compressor: inconsistent phase-A counts in block " + std::to_string(b));
+      }
+      s->st.npostfix_blocks += a.npostfix != 0 ? 1u : 0u;
+      s->st.ndirect_blocks += a.ndirect != 0 ? 1u : 0u;
+      ++s->st.ctx_mode_blocks[a.ctx_mode & 3];
     }
-    if (a.num_lits > len || a.num_cmds > cap || a.num_dists > a.num_cmds || a.num_cmds == 0) {
-      throw std::runtime_error("Compressor: inconsistent phase-A counts in block " + std::to_string(b));
-    }
-    st.npostfix_blocks += a.npostfix != 0 ? 1u : 0u;
-    st.ndirect_blocks += a.ndirect != 0 ? 1u : 0u;
-    ++st.ctx_mode_blocks[a.ctx_mode & 3];
 
-    // ---- block splits (host-orchestrated BlockSplitter runs) ---------------------------------
+    // ---- block splits: literals / commands / distances of every stream, lock-step jobs -------
     const auto t_split = std::chrono::steady_clock::now();
-    HostSplit sp[3];
-    // Self-contained blocks: the literals at block positions 0 and 1 have context bytes from
-    // before the block, which an isolated decoder does not have. They form a block of their own
-    // type 0 whose context map entries all point at tree 0 (context-free).
-    const uint32_t k0 = sc ? std::min<uint32_t>(2u, std::min(a.first_lit_run, a.num_lits)) : 0u;
     {
-      HostSplit& s = sp[0];
-      const uint32_t rest = a.num_lits - k0;
-      if (k0 > 0) {
-        s.start = {0};
-        s.len = {k0};
-        s.type = {0};
-        s.ntypes = 1;
-      }
-      bool done = false;
-      if (rest > 0 && o.block_split) {
-        Buffer sub = lsym;
-        sub.address += VkDeviceSize(k0) * 2;
-        sub.size -= VkDeviceSize(k0) * 2;
-        BlockSplitOptions bo;
-        bo.alphabet_size = 256;
-        const BlockSplitResult r = splitter.run(sub, rest, bo);
-        if (r.num_types + (k0 > 0 ? 1u : 0u) <= 256u) {
-          to_host_split(s, r, k0, k0 > 0 ? 1u : 0u);
-          done = true;
+      std::vector<BlockSplitJob*> jobs;
+      for (Slot* s : A) {
+        const M5AInfo& a = s->a;
+        // Self-contained blocks: the literals at block positions 0 and 1 have context bytes from
+        // before the block, which an isolated decoder does not have. They form a block of their
+        // own type 0 whose context map entries all point at tree 0 (context-free).
+        s->k0 = sc ? std::min<uint32_t>(2u, std::min(a.first_lit_run, a.num_lits)) : 0u;
+        for (HostSplit& h : s->sp) h = HostSplit{};
+        const uint32_t rest = a.num_lits - s->k0;
+        s->lit_split = rest > 0 && o.block_split;
+        if (s->lit_split) {
+          BlockSplitOptions bo;
+          bo.alphabet_size = 256;
+          s->jobs[0]->start_split(s->lsym.address + VkDeviceSize(s->k0) * 2, rest, bo, false);
+          jobs.push_back(s->jobs[0].get());
+        }
+        if (o.block_split) {
+          BlockSplitOptions bo;
+          bo.alphabet_size = 704;
+          s->jobs[1]->start_split(s->csym.address, a.num_cmds, bo, false);
+          jobs.push_back(s->jobs[1].get());
+          if (a.num_dists > 0) {
+            bo.alphabet_size = a.dist_alphabet;
+            s->jobs[2]->start_split(s->dsym.address, a.num_dists, bo, false);
+            jobs.push_back(s->jobs[2].get());
+          }
         }
       }
-      if (!done) {
-        if (k0 > 0 && rest > 0) {
-          s.start.push_back(k0);
-          s.len.push_back(rest);
-          s.type.push_back(1);
-          s.ntypes = 2;
-        } else if (k0 == 0) {
-          s.single(a.num_lits);
+      const uint32_t steps = lockstep(jobs, kStBlockSplit);
+      if (bstats) bstats->split_steps += steps;
+      for (Slot* s : A) {
+        const M5AInfo& a = s->a;
+        const uint32_t k0 = s->k0;
+        HostSplit& h = s->sp[0];
+        const uint32_t rest = a.num_lits - k0;
+        if (k0 > 0) {
+          h.start = {0};
+          h.len = {k0};
+          h.type = {0};
+          h.ntypes = 1;
+        }
+        bool done = false;
+        if (s->lit_split) {
+          const BlockSplitResult& r = s->jobs[0]->result();
+          if (r.num_types + (k0 > 0 ? 1u : 0u) <= 256u) {
+            to_host_split(h, r, k0, k0 > 0 ? 1u : 0u);
+            done = true;
+          }
+        }
+        if (!done) {
+          if (k0 > 0 && rest > 0) {
+            h.start.push_back(k0);
+            h.len.push_back(rest);
+            h.type.push_back(1);
+            h.ntypes = 2;
+          } else if (k0 == 0) {
+            h.single(a.num_lits);
+          }
+        }
+        if (o.block_split) {
+          to_host_split(s->sp[1], s->jobs[1]->result(), 0, 0);
+          if (a.num_dists > 0) to_host_split(s->sp[2], s->jobs[2]->result(), 0, 0);
+        }
+        if (s->sp[1].start.empty()) s->sp[1].single(a.num_cmds);
+        if (s->sp[2].start.empty()) s->sp[2].single(a.num_dists);
+        for (int k = 0; k < 3; ++k) {
+          s->st.block_types[k] += s->sp[k].ntypes;
+          s->st.block_switches[k] += uint32_t(s->sp[k].start.size()) - 1;
         }
       }
     }
-    if (o.block_split) {
-      BlockSplitOptions bo;
-      bo.alphabet_size = 704;
-      to_host_split(sp[1], splitter.run(csym, a.num_cmds, bo), 0, 0);
-      if (a.num_dists > 0) {
-        bo.alphabet_size = a.dist_alphabet;
-        to_host_split(sp[2], splitter.run(dsym, a.num_dists, bo), 0, 0);
-      }
-    }
-    if (sp[1].start.empty()) sp[1].single(a.num_cmds);
-    if (sp[2].start.empty()) sp[2].single(a.num_dists);
-    st.split_ms += ms_since(t_split);
-    for (int k = 0; k < 3; ++k) {
-      st.block_types[k] += sp[k].ntypes;
-      st.block_switches[k] += uint32_t(sp[k].start.size()) - 1;
-    }
+    const double split_ms = ms_since(t_split);
 
-    // ---- literal context map --------------------------------------------------------------------
+    // ---- literal context map ------------------------------------------------------------------
     const auto t_cl = std::chrono::steady_clock::now();
-    const uint32_t ntl = sp[0].ntypes;
-    lit_map.assign(size_t(ntl) * 64, 0);
-    uint32_t lit_trees = 1;
-    if (!o.context_modeling) {
-      for (uint32_t t = 0; t < ntl; ++t) {
-        for (uint32_t c = 0; c < 64; ++c) lit_map[t * 64 + c] = t;
-      }
-      lit_trees = ntl;
-    } else if (a.num_lits > k0) {
-      // Plan with a provisional map so m5_ctxhist can read cat[0] / ctx_mode / num_lits.
-      dist_map.assign(4, 0);
-      plan_block(plan, a, len, sp, lit_map, 1, dist_map, 1);
-      ensure(desc, VBR_M5_DESC_BYTES + plan.area.size() * 4);
-      ensure(chist, VkDeviceSize(ntl) * 64 * 256 * 4);
-      sync_bufs();
-      ctx.upload(desc, &plan.d, sizeof(M5Desc));
-      ctx.upload(desc, plan.area.data(), plan.area.size() * 4, VBR_M5_DESC_BYTES);
-      M5Push cp = mpush;
-      cp.p0 = k0;
-      submit([&](VkCommandBuffer cmd) {
-        vkCmdFillBuffer(cmd, chist.buffer, 0, VkDeviceSize(ntl) * 64 * 256 * 4, 0);
-        vkCmdFillBuffer(cmd, ctot.buffer, 0, VkDeviceSize(ntl) * 64 * 4, 0);
-        Context::cmd_barrier(cmd);
-        dispatch(cmd, p_ctxhist, &cp, a.num_lits - k0);
-        Context::cmd_barrier(cmd);
-        stamp(cmd, kStCtxHist);
-      });
-      ctot_h.resize(size_t(ntl) * 64);
-      ctx.download(ctot, ctot_h.data(), ctot_h.size() * 4);
-      std::vector<uint32_t> idx;
-      for (uint32_t h = (k0 > 0 ? 64u : 0u); h < ntl * 64; ++h) {
-        if (ctot_h[h] != 0) idx.push_back(h);
-      }
-      const HistClusterResult cr = splitter.cluster(chist, idx, 256);
-      lit_trees = std::max<uint32_t>(cr.num_clusters, 1);
-      for (size_t i = 0; i < idx.size(); ++i) lit_map[idx[i]] = cr.cluster_of[i];
-      // Empty contexts copy their predecessor in the type (cheap MTF/RLE runs).
-      for (uint32_t t = (k0 > 0 ? 1u : 0u); t < ntl; ++t) {
-        uint32_t first = ~0u;
-        for (uint32_t c = 0; c < 64 && first == ~0u; ++c) {
-          if (ctot_h[t * 64 + c] != 0) first = lit_map[t * 64 + c];
-        }
-        uint32_t prev = first == ~0u ? (t > 0 ? lit_map[t * 64 - 1] : 0u) : first;
-        for (uint32_t c = 0; c < 64; ++c) {
-          if (ctot_h[t * 64 + c] != 0) prev = lit_map[t * 64 + c];
-          else lit_map[t * 64 + c] = prev;
-        }
-      }
-      ++st.clustered_blocks;
-    }
-    st.lit_trees += lit_trees;
-    // Distance context map: trivial (tree = block type).
-    const uint32_t ntd = sp[2].ntypes;
-    dist_map.assign(size_t(ntd) * 4, 0);
-    for (uint32_t t = 0; t < ntd; ++t) {
-      for (uint32_t c = 0; c < 4; ++c) dist_map[t * 4 + c] = t;
-    }
-    st.cluster_ms += ms_since(t_cl);
-
-    // ---- phase C: prefix codes, header, command stream, bits ------------------------------------
-    plan_block(plan, a, len, sp, lit_map, lit_trees, dist_map, ntd);
-    const uint32_t ne = plan.num_entries;
-    ensure(desc, VBR_M5_DESC_BYTES + plan.area.size() * 4);
-    ensure(entries, VkDeviceSize(ne) * sizeof(BitpackEntry));
-    ensure(bp_scratch, BitPackerGpu::scratch_bytes(ne));
-    sync_bufs();
-    ctx.upload(desc, &plan.d, sizeof(M5Desc));
-    ctx.upload(desc, plan.area.data(), plan.area.size() * 4, VBR_M5_DESC_BYTES);
-    ctx.upload(hjobs, plan.hj.data(), plan.hj.size() * sizeof(HuffmanJob));
-    ctx.upload(tsjobs, plan.tj.data(), plan.tj.size() * sizeof(TreeSerJob));
-    const uint32_t hsyms = plan.hj.back().counts_offset + VBR_TREESER_MAX_ALPHABET;
-    submit([&](VkCommandBuffer cmd) {
-      vkCmdFillBuffer(cmd, counts.buffer, 0, std::min<VkDeviceSize>(VkDeviceSize(hsyms) * 4, counts.size), 0);
-      vkCmdFillBuffer(cmd, entries.buffer, 0, VkDeviceSize(ne) * sizeof(BitpackEntry), 0);
-      Context::cmd_barrier(cmd);
-      dispatch(cmd, p_hist, &mpush, std::max(a.num_lits, cap));
-      Context::cmd_dispatch(cmd, p_cmap, &mpush, 2);
-      Context::cmd_barrier(cmd);
-      if (o.optimize_histograms) {
-        const uint32_t ntrees = lit_trees + sp[1].ntypes + ntd;
-        Context::cmd_dispatch(cmd, p_rleopt, &mpush, (ntrees + 63) / 64);
-        Context::cmd_barrier(cmd);
-      }
-      stamp(cmd, kStHist);
-      HuffmanBuilderGpu::Args ha;
-      ha.counts = counts.address;
-      ha.jobs = hjobs.address;
-      ha.depths = depths.address;
-      ha.codes = codes.address;
-      ha.results = hres.address;
-      ha.num_jobs = plan.d.num_jobs;
-      huff.record(cmd, ha);
-      Context::cmd_barrier(cmd);
-      stamp(cmd, kStHuffman);
-      const uint32_t nhdr = std::max({plan.d.num_jobs, plan.d.map[0].size, plan.d.map[1].size});
-      dispatch(cmd, p_header, &mpush, nhdr);
-      Context::cmd_barrier(cmd);
-      TreeSerializerGpu::Args ta;
-      ta.lengths = depths.address;
-      ta.jobs = tsjobs.address;
-      ta.entries = entries.address;
-      ta.results = tsres.address;
-      ta.num_jobs = plan.d.num_jobs;
-      treeser.record(cmd, ta);
-      Context::cmd_barrier(cmd);
-      stamp(cmd, kStTrees);
-      dispatch(cmd, p_emit, &mpush, a.num_cmds);
-      stamp(cmd, kStEmit);
-      dispatch(cmd, p_emitlit, &mpush, a.num_lits);
-      Context::cmd_barrier(cmd);
-      stamp(cmd, kStEmitLit);
-      BitPackerGpu::Args ba;
-      ba.entries = entries.address;
-      ba.num_entries = ne;
-      ba.scratch = bp_scratch.address;
-      ba.out = bits.address + uint64_t(word_off[b]) * 4;
-      ba.out_capacity_words = bit_words(len);
-      ba.initial_bit_offset = 0;
-      ba.status = status.address + uint64_t(b) * sizeof(BitpackStatus);
-      bitpack.record(cmd, ba);
-      Context::cmd_barrier(cmd);
-      stamp(cmd, kStBitpack);
-      M3BlockFinPush fp{status.address, states.address, metas.address, info.address, b, nb,
-                        sc ? 1u : 0u, 0};
-      Context::cmd_dispatch(cmd, p_blockfin, &fp, 1);
-      Context::cmd_barrier(cmd);
-      stamp(cmd, kStBlockFin);
-    });
-    // Error reports of this block (small downloads).
     {
-      std::vector<TreeSerResult> tr(plan.d.num_jobs);
-      ctx.download(tsres, tr.data(), sizeof(TreeSerResult) * tr.size());
-      for (const TreeSerResult& r : tr) {
-        if (r.flags & (VBR_TREESER_FLAG_ERROR | VBR_TREESER_FLAG_OVERFLOW)) {
+      std::vector<Slot*> C;
+      for (Slot* s : A) {
+        const M5AInfo& a = s->a;
+        s->ntl = s->sp[0].ntypes;
+        s->lit_map.assign(size_t(s->ntl) * 64, 0);
+        s->lit_trees = 1;
+        s->clustering = false;
+        if (!o.context_modeling) {
+          for (uint32_t t = 0; t < s->ntl; ++t) {
+            for (uint32_t c = 0; c < 64; ++c) s->lit_map[t * 64 + c] = t;
+          }
+          s->lit_trees = s->ntl;
+        } else if (a.num_lits > s->k0) {
+          // Plan with a provisional map so m5_ctxhist can read cat[0] / ctx_mode / num_lits.
+          s->dist_map.assign(4, 0);
+          plan_block(s->plan, a, s->len, s->sp, s->lit_map, 1, s->dist_map, 1);
+          grow(*s, s->desc, "desc", VBR_M5_DESC_BYTES + s->plan.area.size() * 4);
+          grow(*s, s->chist, "chist", VkDeviceSize(s->ntl) * 64 * 256 * 4);
+          sync_bufs(*s);
+          stage_upload(s->desc, 0, &s->plan.d, sizeof(M5Desc));
+          stage_upload(s->desc, VBR_M5_DESC_BYTES, s->plan.area.data(), s->plan.area.size() * 4);
+          s->clustering = true;
+          C.push_back(s);
+        }
+      }
+      if (!C.empty()) {
+        submit([&](VkCommandBuffer cmd) {
+          run_stage(cmd, C, kStCtxHist, [&](VkCommandBuffer c, Slot& s) {
+            Context::cmd_fill(c, s.chist.buffer, s.chist.offset, VkDeviceSize(s.ntl) * 64 * 256 * 4, 0);
+            Context::cmd_fill(c, s.ctot.buffer, s.ctot.offset, VkDeviceSize(s.ntl) * 64 * 4, 0);
+            Context::cmd_barrier(c);
+            M5Push cp = s.mpush();
+            cp.p0 = s.k0;
+            dispatch(c, p_ctxhist, &cp, s.a.num_lits - s.k0);
+            Context::cmd_barrier(c);
+          });
+          for (Slot* s : C) rb_copy(cmd, s->ctot, 0, *s, kRbCtot, VkDeviceSize(s->ntl) * 64 * 4);
+        });
+        std::vector<BlockSplitJob*> jobs;
+        for (Slot* s : C) {
+          const uint32_t* ct = reinterpret_cast<const uint32_t*>(s->rbp(kRbCtot));
+          s->ctot_h.assign(ct, ct + size_t(s->ntl) * 64);
+          s->cl_idx.clear();
+          for (uint32_t h = (s->k0 > 0 ? 64u : 0u); h < s->ntl * 64; ++h) {
+            if (s->ctot_h[h] != 0) s->cl_idx.push_back(h);
+          }
+          if (!s->cl_idx.empty()) {
+            s->jobs[0]->start_cluster(s->chist, s->cl_idx, 256, false);
+            jobs.push_back(s->jobs[0].get());
+          }
+        }
+        const uint32_t steps = lockstep(jobs, kStCluster);
+        if (bstats) bstats->cluster_steps += steps;
+        for (Slot* s : C) {
+          const HistClusterResult cr = s->cl_idx.empty() ? HistClusterResult{} : s->jobs[0]->cluster_result();
+          s->lit_trees = std::max<uint32_t>(cr.num_clusters, 1);
+          for (size_t i = 0; i < s->cl_idx.size(); ++i) s->lit_map[s->cl_idx[i]] = cr.cluster_of[i];
+          // Empty contexts copy their predecessor in the type (cheap MTF/RLE runs).
+          std::vector<uint32_t>& lit_map = s->lit_map;
+          const std::vector<uint32_t>& ctot_h = s->ctot_h;
+          for (uint32_t t = (s->k0 > 0 ? 1u : 0u); t < s->ntl; ++t) {
+            uint32_t first = ~0u;
+            for (uint32_t c = 0; c < 64 && first == ~0u; ++c) {
+              if (ctot_h[t * 64 + c] != 0) first = lit_map[t * 64 + c];
+            }
+            uint32_t prev = first == ~0u ? (t > 0 ? lit_map[t * 64 - 1] : 0u) : first;
+            for (uint32_t c = 0; c < 64; ++c) {
+              if (ctot_h[t * 64 + c] != 0) prev = lit_map[t * 64 + c];
+              else lit_map[t * 64 + c] = prev;
+            }
+          }
+          ++s->st.clustered_blocks;
+        }
+      }
+      for (Slot* s : A) {
+        s->st.lit_trees += s->lit_trees;
+        // Distance context map: trivial (tree = block type).
+        const uint32_t ntd = s->sp[2].ntypes;
+        s->dist_map.assign(size_t(ntd) * 4, 0);
+        for (uint32_t t = 0; t < ntd; ++t) {
+          for (uint32_t c = 0; c < 4; ++c) s->dist_map[t * 4 + c] = t;
+        }
+      }
+    }
+    const double cluster_ms = ms_since(t_cl);
+    for (Slot* s : A) {
+      s->st.split_ms += split_ms;
+      s->st.cluster_ms += cluster_ms;
+    }
+
+    // ---- phase C: prefix codes, header, command stream, bits (+ layout of finished streams) ---
+    std::vector<Slot*> F;
+    for (Slot* s : A) {
+      plan_block(s->plan, s->a, s->len, s->sp, s->lit_map, s->lit_trees, s->dist_map, s->sp[2].ntypes);
+      s->ne = s->plan.num_entries;
+      const VkDeviceSize eb = VkDeviceSize(s->ne) * sizeof(BitpackEntry);
+      const VkDeviceSize bb = BitPackerGpu::scratch_bytes(s->ne);
+      const VkDeviceSize ce = ce_total(std::max(s->sz.blk, 4096u));
+      if (ce + al(eb) + al(bb) <= s->c_arena.size) {
+        s->entries = s->c_arena.view(ce, al(eb));
+        s->bp_scratch = s->c_arena.view(ce + al(eb), al(bb));
+      } else {
+        grow(*s, s->entries_own, "entries", eb);
+        grow(*s, s->bp_own, "bp_scratch", bb);
+        s->entries = s->entries_own;
+        s->bp_scratch = s->bp_own;
+      }
+      grow(*s, s->desc, "desc", VBR_M5_DESC_BYTES + s->plan.area.size() * 4);
+      sync_bufs(*s);
+      stage_upload(s->desc, 0, &s->plan.d, sizeof(M5Desc));
+      stage_upload(s->desc, VBR_M5_DESC_BYTES, s->plan.area.data(), s->plan.area.size() * 4);
+      stage_upload(s->hjobs, 0, s->plan.hj.data(), s->plan.hj.size() * sizeof(HuffmanJob));
+      stage_upload(s->tsjobs, 0, s->plan.tj.data(), s->plan.tj.size() * sizeof(TreeSerJob));
+      if (s->nb == b + 1) F.push_back(s);
+    }
+    submit([&](VkCommandBuffer cmd) {
+      run_stage(cmd, A, kStHist, [&](VkCommandBuffer c, Slot& s) {
+        const BlockPlan& plan = s.plan;
+        const uint32_t hsyms = plan.hj.back().counts_offset + VBR_TREESER_MAX_ALPHABET;
+        Context::cmd_fill(c, s.counts.buffer, s.counts.offset,
+                          std::min<VkDeviceSize>(VkDeviceSize(hsyms) * 4, s.counts.size), 0);
+        Context::cmd_fill(c, s.entries.buffer, s.entries.offset, VkDeviceSize(s.ne) * sizeof(BitpackEntry), 0);
+        Context::cmd_barrier(c);
+        const M5Push mpush = s.mpush();
+        dispatch(c, p_hist, &mpush, std::max(s.a.num_lits, s.cap));
+        Context::cmd_dispatch(c, p_cmap, &mpush, 2);
+        Context::cmd_barrier(c);
+        if (o.optimize_histograms) {
+          const uint32_t ntrees = s.lit_trees + s.sp[1].ntypes + s.sp[2].ntypes;
+          Context::cmd_dispatch(c, p_rleopt, &mpush, (ntrees + 63) / 64);
+          Context::cmd_barrier(c);
+        }
+      });
+      run_stage(cmd, A, kStHuffman, [&](VkCommandBuffer c, Slot& s) {
+        HuffmanBuilderGpu::Args ha;
+        ha.counts = s.counts.address;
+        ha.jobs = s.hjobs.address;
+        ha.depths = s.depths.address;
+        ha.codes = s.codes.address;
+        ha.results = s.hres.address;
+        ha.num_jobs = s.plan.d.num_jobs;
+        huff.record(c, ha);
+        Context::cmd_barrier(c);
+      });
+      run_stage(cmd, A, kStTrees, [&](VkCommandBuffer c, Slot& s) {
+        const BlockPlan& plan = s.plan;
+        const M5Push mpush = s.mpush();
+        const uint32_t nhdr = std::max({plan.d.num_jobs, plan.d.map[0].size, plan.d.map[1].size});
+        dispatch(c, p_header, &mpush, nhdr);
+        Context::cmd_barrier(c);
+        TreeSerializerGpu::Args ta;
+        ta.lengths = s.depths.address;
+        ta.jobs = s.tsjobs.address;
+        ta.entries = s.entries.address;
+        ta.results = s.tsres.address;
+        ta.num_jobs = plan.d.num_jobs;
+        treeser.record(c, ta);
+        Context::cmd_barrier(c);
+      });
+      run_stage(cmd, A, kStEmit, [&](VkCommandBuffer c, Slot& s) {
+        const M5Push mpush = s.mpush();
+        dispatch(c, p_emit, &mpush, s.a.num_cmds);
+      });
+      run_stage(cmd, A, kStEmitLit, [&](VkCommandBuffer c, Slot& s) {
+        const M5Push mpush = s.mpush();
+        dispatch(c, p_emitlit, &mpush, s.a.num_lits);
+        Context::cmd_barrier(c);
+      });
+      run_stage(cmd, A, kStBitpack, [&](VkCommandBuffer c, Slot& s) {
+        BitPackerGpu::Args ba;
+        ba.entries = s.entries.address;
+        ba.num_entries = s.ne;
+        ba.scratch = s.bp_scratch.address;
+        ba.out = s.bits.address + uint64_t(s.word_off[s.b]) * 4;
+        ba.out_capacity_words = bit_words(s.len);
+        ba.initial_bit_offset = 0;
+        ba.status = s.status.address + uint64_t(s.b) * sizeof(BitpackStatus);
+        bitpack.record(c, ba);
+        Context::cmd_barrier(c);
+      });
+      run_stage(cmd, A, kStBlockFin, [&](VkCommandBuffer c, Slot& s) {
+        M3BlockFinPush fp{s.status.address, s.states.address, s.metas.address, s.info.address,
+                          s.b, s.nb, sc ? 1u : 0u, 0};
+        Context::cmd_dispatch(c, p_blockfin, &fp, 1);
+        Context::cmd_barrier(c);
+      });
+      for (Slot* s : A) rb_copy(cmd, s->tsres, 0, *s, kRbTsres, VkDeviceSize(s->plan.d.num_jobs) * sizeof(TreeSerResult));
+      record_finalize(cmd, F, sc, zq);
+    });
+    // Error reports of this block.
+    for (Slot* s : A) {
+      const auto* tr = reinterpret_cast<const TreeSerResult*>(s->rbp(kRbTsres));
+      for (uint32_t j = 0; j < s->plan.d.num_jobs; ++j) {
+        if (tr[j].flags & (VBR_TREESER_FLAG_ERROR | VBR_TREESER_FLAG_OVERFLOW)) {
           throw std::runtime_error("Compressor: tree serializer error in block " + std::to_string(b));
         }
       }
     }
   }
+  const double gpu_wall = wr.gpu_ms;
 
-  // ---- stream layout + concatenation ---------------------------------------------------------
-  submit([&](VkCommandBuffer cmd) {
-    M3LayoutPush lyp{info.address, status.address, runs.address, out.address,
-                     result.address, bits.address, in_a, o.lgwin, sc ? 1u : 0u, nb, 0};
-    Context::cmd_dispatch(cmd, p_layout, &lyp, 1);
-    Context::cmd_barrier(cmd);
-    stamp(cmd, kStLayout);
-    if (nb > 0) {
-      uint32_t max_words = 0;
-      for (uint32_t k = 0; k < nb; ++k) max_words = std::max(max_words, bit_words(info_h[4 * k + 1]));
-      M3ConcatPush cp{runs.address, out.address, nb, 0};
-      Context::cmd_dispatch(cmd, p_concat, &cp,
-                            std::clamp<uint32_t>((max_words + 255) / 256, 1, 65535), nb);
-      Context::cmd_barrier(cmd);
-      stamp(cmd, kStConcat);
-    }
-  });
-  st.gpu_ms = ms_since(t_gpu);
-
-  // ---- read back -------------------------------------------------------------------------------
+  // ---- read back: ONE download of every stream of the wave --------------------------------------
   const auto t_dn = std::chrono::steady_clock::now();
-  uint32_t res[4] = {};
-  ctx.download(result, res, sizeof(res));
-  if (VkDeviceSize(res[0]) > out_bytes) {
-    throw std::runtime_error("Compressor: output size " + std::to_string(res[0]) +
-                             " exceeds the buffer bound");
+  std::vector<VkDeviceSize> dl_off(W);
+  VkDeviceSize dl_total = 0;
+  for (uint32_t i = 0; i < W; ++i) {
+    Slot& s = *all[i];
+    const uint32_t r0 = s.rbv<uint32_t>(kRbResult);
+    if (VkDeviceSize(r0) > out_bound(s.n, s.nb)) {
+      throw std::runtime_error("Compressor: output size " + std::to_string(r0) +
+                               " exceeds the buffer bound");
+    }
+    dl_off[i] = dl_total;
+    dl_total += al(r0);
   }
-  std::vector<uint8_t> br(res[0]);
-  if (res[0]) ctx.download(out, br.data(), res[0]);
-  st.download_ms = ms_since(t_dn);
+  ensure_host(dl_h, std::max<VkDeviceSize>(dl_total, kAlign), true);
+  ctx.submit_and_wait([&](VkCommandBuffer cmd) {
+    for (uint32_t i = 0; i < W; ++i) {
+      const Slot& s = *all[i];
+      const uint32_t r0 = s.rbv<uint32_t>(kRbResult);
+      if (r0 == 0) continue;
+      const VkBufferCopy r{s.out.offset, dl_h.offset + dl_off[i], r0};
+      vkCmdCopyBuffer(cmd, s.out.buffer, dl_h.buffer, 1, &r);
+    }
+    Context::cmd_host_read_barrier(cmd);
+  });
+  vmaInvalidateAllocation(ctx.allocator(), dl_h.allocation, 0, VK_WHOLE_SIZE);
+  for (uint32_t i = 0; i < W; ++i) {
+    const Slot& s = *all[i];
+    const uint32_t r0 = s.rbv<uint32_t>(kRbResult);
+    const uint8_t* src = static_cast<const uint8_t*>(dl_h.mapped) + dl_off[i];
+    outputs[s.idx].assign(src, src + r0);
+    if (bstats) {
+      bstats->download_bytes += r0;
+      bstats->output_bytes += r0;
+    }
+  }
+  const double dn_ms = ms_since(t_dn);
 
-  // Error reports + statistics (small downloads).
-  if (nb > 0) {
-    std::vector<CmdEncState> cs(nb);
-    ctx.download(states, cs.data(), sizeof(CmdEncState) * nb);
-    std::vector<uint32_t> inf(size_t(nb) * 4);
-    ctx.download(info, inf.data(), inf.size() * 4);
-    std::vector<Q9Counts> qc(nb);
-    ctx.download(qcounts, qc.data(), sizeof(Q9Counts) * nb);
-    for (uint32_t k = 0; k < nb; ++k) {
-      if (cs[k].error_bits != 0) {
-        throw std::runtime_error("Compressor: command encoder error bits " +
-                                 std::to_string(cs[k].error_bits) + " in block " +
-                                 std::to_string(k));
+  // Error reports + statistics.
+  for (uint32_t i = 0; i < W; ++i) {
+    Slot& s = *all[i];
+    Stats& st = s.st;
+    if (s.nb > 0) {
+      const VkDeviceSize nb = s.nb;
+      const auto* cs = reinterpret_cast<const CmdEncState*>(s.rbp(kRbBlocks));
+      const auto* inf = reinterpret_cast<const uint32_t*>(s.rbp(kRbBlocks + nb * sizeof(CmdEncState)));
+      const auto* qc = reinterpret_cast<const Q9Counts*>(s.rbp(kRbBlocks + nb * (sizeof(CmdEncState) + 16)));
+      for (uint32_t k = 0; k < s.nb; ++k) {
+        if (cs[k].error_bits != 0) {
+          throw std::runtime_error("Compressor: command encoder error bits " +
+                                   std::to_string(cs[k].error_bits) + " in block " +
+                                   std::to_string(k));
+        }
+        st.uncompressed_blocks += inf[4 * k + 3] != 0 ? 1u : 0u;
+        st.tokens += qc[k].num_tokens;
+        st.literals += qc[k].num_literals;
+        st.copies += qc[k].num_copies;
       }
-      st.uncompressed_blocks += inf[4 * k + 3] != 0 ? 1u : 0u;
-      st.tokens += qc[k].num_tokens;
-      st.literals += qc[k].num_literals;
-      st.copies += qc[k].num_copies;
+      // (Only the parser that ran: the other one's scan status may never have been written.)
+      const uint32_t* err = reinterpret_cast<const uint32_t*>(s.rbp(kRbErr));
+      const uint32_t perr = zq ? err[1] : err[0];
+      if (perr != 0 || err[2] != 0 || err[3] != 0) {
+        throw std::runtime_error("Compressor: GPU scan look-back failure (parser " +
+                                 std::to_string(perr) + " enc " + std::to_string(err[2]) +
+                                 " m5 " + std::to_string(err[3]) + ")");
+      }
     }
-    // (Only the parser that ran: the other one's scan status may never have been written.)
-    const uint32_t perr = zq ? zparser->scan_error() : parser->scan_error();
-    if (perr != 0 || enc->scan_error() != 0 || scan->last_error() != 0) {
-      throw std::runtime_error("Compressor: GPU scan look-back failure (parser " +
-                               std::to_string(perr) + " enc " + std::to_string(enc->scan_error()) +
-                               " m5 " + std::to_string(scan->last_error()) + ")");
-    }
+    st.upload_ms = up_ms;
+    st.gpu_ms = gpu_wall;
+    st.download_ms = dn_ms;
+    st.submissions = wr.submissions;
+    for (uint32_t k = 0; k < kNumStages; ++k) st.stage_ms[k] = wr.stage_ms[k];
+    st.total_ms = ms_since(t_wave);
+    if (stream_stats) (*stream_stats)[s.idx] = st;
   }
-  st.total_ms = ms_since(t_start);
-  if (stats) *stats = st;
-  return br;
+  last_slot = W - 1;
+  if (bstats) {
+    BatchStats::Wave wv;
+    wv.streams = W;
+    for (Slot* s : all) {
+      wv.max_n = std::max(wv.max_n, s->n);
+      wv.bytes += s->n;
+      if (s->nb > 1) ++bstats->multi_block_streams;
+    }
+    wv.blocks = max_nb;
+    wv.submissions = wr.submissions;
+    wv.wall_ms = ms_since(t_wave);
+    wv.max_submit_ms = wr.max_submit_ms;
+    bstats->wave.push_back(wv);
+    ++bstats->waves;
+    bstats->max_wave = std::max(bstats->max_wave, W);
+    bstats->streams += W;
+    bstats->input_bytes += wv.bytes;
+    bstats->upload_ms += up_ms;
+    bstats->download_ms += dn_ms;
+    bstats->gpu_ms += gpu_wall;
+    bstats->max_submit_ms = std::max(bstats->max_submit_ms, wr.max_submit_ms);
+    bstats->submissions += wr.submissions;
+    bstats->round_trips += uint32_t(ctx.sync_stats().waits - waits0);
+    for (uint32_t k = 0; k < kNumStages; ++k) bstats->stage_ms[k] += wr.stage_ms[k];
+  }
+  rb_slots.clear();
+}
+
+// ---- batch driver ---------------------------------------------------------------------------------
+
+namespace {
+void check_options(const Compressor::Options& o) {
+  if (o.quality < 9 || o.quality > 11) {
+    throw std::invalid_argument("Compressor: quality must be 9, 10 or 11");
+  }
+  if (o.lgwin < 10 || o.lgwin > 24) throw std::invalid_argument("Compressor: lgwin must be 10..24");
+  if (o.block_size < 4096 || o.block_size > (1u << 24) || o.block_size % 4096 != 0) {
+    throw std::invalid_argument("Compressor: block_size must be a multiple of 4096 in [4096, 2^24]");
+  }
+}
+}  // namespace
+
+std::vector<std::vector<uint8_t>> Compressor::compress_batch(
+    std::span<const std::span<const uint8_t>> inputs, const Options& o, BatchStats* stats) {
+  const auto t0 = std::chrono::steady_clock::now();
+  check_options(o);
+  for (const auto& in : inputs) {
+    if (in.size() > kMaxInput) throw std::invalid_argument("Compressor: input too large");
+  }
+  Impl& m = *impl_;
+  if (stats) {
+    *stats = BatchStats{};
+    stats->stream.assign(inputs.size(), Stats{});
+  }
+  std::vector<std::vector<uint8_t>> out(inputs.size());
+  // Size-sorted order; single-meta-block streams first, then multi-block ones (their own waves).
+  std::vector<uint32_t> order(inputs.size());
+  for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+  auto multi = [&](uint32_t i) { return blocks_of(uint32_t(inputs[i].size()), o) > 1; };
+  std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+    const bool ma = multi(a), mb = multi(b);
+    if (ma != mb) return !ma;
+    return inputs[a].size() < inputs[b].size();
+  });
+  const uint32_t want = o.wave_size != 0 ? o.wave_size : kDefaultWave;
+  size_t i = 0;
+  while (i < order.size()) {
+    // W from the footprint of the largest stream the wave could contain (sorted ascending).
+    size_t j = i;
+    while (j + 1 < order.size() && j + 1 < i + want && multi(order[j + 1]) == multi(order[i])) ++j;
+    const SlotSize zmax = size_for(uint32_t(inputs[order[j]].size()), o);
+    const uint32_t W = std::min<uint32_t>(m.pick_wave(zmax, want, o), uint32_t(j - i + 1));
+    std::vector<Impl::Item> items;
+    for (size_t k = i; k < i + W; ++k) items.push_back(Impl::Item{order[k], inputs[order[k]]});
+    m.run_wave(items, o, out, stats ? &stats->stream : nullptr, stats);
+    i += W;
+  }
+  if (stats) stats->total_ms = ms_since(t0);
+  return out;
+}
+
+uint32_t Compressor::reserve(uint32_t max_n, const Options& o, uint32_t wave) {
+  check_options(o);
+  Impl& m = *impl_;
+  const uint32_t want = wave != 0 ? wave : (o.wave_size != 0 ? o.wave_size : kDefaultWave);
+  const SlotSize z = size_for(max_n, o);
+  const uint32_t W = m.pick_wave(z, want, o);
+  m.prepare(W, z, o);
+  return W;
+}
+
+std::vector<uint8_t> Compressor::compress(std::span<const uint8_t> input, const Options& opts,
+                                          Stats* stats) {
+  const std::span<const uint8_t> one[1] = {input};
+  BatchStats bs;
+  auto r = compress_batch(one, opts, stats ? &bs : nullptr);
+  if (stats) {
+    *stats = bs.stream[0];
+    stats->total_ms = bs.total_ms;
+  }
+  return std::move(r[0]);
 }
 
 Compressor::Compressor(Context& ctx) : impl_(std::make_unique<Impl>(ctx)) {}
+Compressor::~Compressor() = default;
 
 std::vector<std::pair<std::string, uint64_t>> Compressor::memory_report() const {
   std::vector<std::pair<std::string, uint64_t>> r;
   const Impl& m = *impl_;
-  const std::pair<const char*, const Buffer*> own[] = {
-      {"lk_a", &m.lk_a},       {"lv_a", &m.lv_a},         {"lk_b", &m.lk_b},
-      {"lv_b", &m.lv_b},       {"lscr", &m.lscr},         {"input", &m.input},
-      {"cands", &m.cands},     {"ccounts", &m.ccounts},   {"dcands", &m.dcands},
-      {"tokens", &m.tokens},   {"lits", &m.lits},         {"ce_out", &m.ce_out},
-      {"ce_scratch", &m.ce_scratch}, {"entries", &m.entries}, {"bp_scratch", &m.bp_scratch},
-      {"csym", &m.csym},       {"ctok", &m.ctok},         {"dscan", &m.dscan},
-      {"dsym", &m.dsym},       {"dctx", &m.dctx},         {"lsym", &m.lsym},
-      {"lpp", &m.lpp},         {"mode_hist", &m.mode_hist}, {"dcost", &m.dcost},
-      {"ainfo", &m.ainfo},     {"ctx_lut", &m.ctx_lut},   {"blen_tab", &m.blen_tab},
-      {"chist", &m.chist},     {"ctot", &m.ctot},         {"desc", &m.desc},
-      {"counts", &m.counts},   {"depths", &m.depths},     {"codes", &m.codes},
-      {"hres", &m.hres},       {"hjobs", &m.hjobs},       {"tsjobs", &m.tsjobs},
-      {"bufs", &m.bufs},       {"qcounts", &m.qcounts},   {"metas", &m.metas},
-      {"states", &m.states},   {"status", &m.status},     {"info", &m.info},
-      {"runs", &m.runs},       {"tsres", &m.tsres},       {"bits", &m.bits},
-      {"out", &m.out},         {"result", &m.result}};
-  for (const auto& [name, b] : own) r.emplace_back(std::string("Compressor.") + name, b->size);
+  r.emplace_back("Compressor.ctx_lut", m.ctx_lut.size);
+  r.emplace_back("Compressor.blen_tab", m.blen_tab.size);
+  r.emplace_back("Compressor.wave_in", m.wave_in.size);
+  r.emplace_back("Compressor.wave_out", m.wave_out.size);
+  r.emplace_back("Compressor.host_staging", m.up_h.size);
+  r.emplace_back("Compressor.host_download", m.dl_h.size);
+  for (size_t i = 0; i < m.slots.size(); ++i) {
+    const Impl::Slot& s = *m.slots[i];
+    const std::string p = "Slot" + std::to_string(i) + ".";
+    for (const auto& [name, b] : s.owned) r.emplace_back(p + name, b->size);
+    for (const auto& [name, b] : s.views) r.emplace_back(p + name + " (alias)", 0);
+    const char* jn[3] = {"split_lit.", "split_cmd.", "split_dist."};
+    for (int k = 0; k < 3; ++k) {
+      if (s.jobs[k]) s.jobs[k]->memory_report(r, p + jn[k]);
+    }
+  }
   m.mf.memory_report(r, "MatchFinder.");
   m.dm.memory_report(r, "DictMatcher.");
   m.splitter.memory_report(r, "BlockSplitter.");
-  if (m.parser) m.parser->memory_report(r, "Q9Parser.");
-  if (m.zparser) m.zparser->memory_report(r, "ZopfliParser.");
-  if (m.enc) r.emplace_back("CmdEncoder.scan_status", m.enc->device_bytes());
-  if (m.scan) r.emplace_back("GpuScan(m5).status", m.scan->device_bytes());
+  if (m.parser) m.parser->memory_report(r, "Q9Parser(shared).");
+  m.zp.memory_report(r, "ZopfliParser.");
+  r.emplace_back("CmdEncoder.scan_status", m.enc.device_bytes());
+  r.emplace_back("GpuScan(m5).status", m.scan.device_bytes());
   return r;
 }
 
 void Compressor::last_parse_output(std::vector<uint8_t>& tokens, std::vector<uint8_t>& lits) const {
-  Impl& m = *impl_;
+  const Impl& m = *impl_;
   tokens.clear();
   lits.clear();
-  if (m.last_nb == 0) return;
+  if (m.last_slot >= m.slots.size()) return;
+  const Impl::Slot& s = *m.slots[m.last_slot];
+  if (s.nb == 0) return;
   Q9Counts qc{};
-  m.ctx.download(m.qcounts, &qc, sizeof(qc), VkDeviceSize(m.last_nb - 1) * sizeof(Q9Counts));
+  m.ctx.download(s.qcounts, &qc, sizeof(qc), VkDeviceSize(s.nb - 1) * sizeof(Q9Counts));
   tokens.resize(size_t(qc.num_tokens) * sizeof(BrotliToken));
   lits.resize(qc.num_literals);
-  if (!tokens.empty()) m.ctx.download(m.tokens, tokens.data(), tokens.size());
-  if (!lits.empty()) m.ctx.download(m.lits, lits.data(), lits.size());
-}
-Compressor::~Compressor() = default;
-
-std::vector<uint8_t> Compressor::compress(std::span<const uint8_t> input, const Options& opts,
-                                          Stats* stats) {
-  return impl_->compress(input, opts, stats);
+  if (!tokens.empty()) m.ctx.download(s.tokens, tokens.data(), tokens.size());
+  if (!lits.empty()) m.ctx.download(s.lits, lits.data(), lits.size());
 }
 
 // --- CPU index reader --------------------------------------------------------------------------

@@ -35,6 +35,9 @@ class CmdEncoder {
   // Records the whole pipeline. The caller orders the token/meta producers before and the
   // consumers of out/state after (Context::cmd_barrier). Works for n == 0 (writes state).
   void record(VkCommandBuffer cmd, const CmdEncBuffers& b) const;
+  // Same with a caller-owned scan status range (>= GpuScan::status_bytes(n + 1) bytes), e.g. one
+  // per stream of a multi-stream wave; max_n is not checked against the own status buffer.
+  void record(VkCommandBuffer cmd, const CmdEncBuffers& b, const Buffer& scan_status) const;
 
   // Convenience: submit_and_wait(record(...)).
   void run(const CmdEncBuffers& b);

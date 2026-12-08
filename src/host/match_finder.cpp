@@ -127,31 +127,73 @@ void MatchFinder::reserve(uint32_t n) {
   capacity_ = cap;
 }
 
+namespace {
+VkDeviceSize align256(VkDeviceSize x) { return (x + 255) & ~VkDeviceSize(255); }
+}  // namespace
+
+VkDeviceSize MatchFinder::workspace_bytes(uint32_t n) {
+  const uint32_t cap = std::max(n, 1u);
+  return 4 * align256(VkDeviceSize(cap) * 4) + align256(RadixSortGpu::scratch_bytes(cap));
+}
+
+MatchFinderWorkspace MatchFinder::workspace_at(uint64_t base, uint32_t n) {
+  const uint32_t cap = std::max(n, 1u);
+  const VkDeviceSize a = align256(VkDeviceSize(cap) * 4);
+  MatchFinderWorkspace ws;
+  ws.keys_a = base;
+  ws.vals_a = base + a;
+  ws.keys_b = base + 2 * a;
+  ws.vals_b = base + 3 * a;
+  ws.scratch = base + 4 * a;
+  ws.capacity = cap;
+  return ws;
+}
+
+MatchFinderWorkspace MatchFinder::own_ws() const {
+  MatchFinderWorkspace ws;
+  ws.keys_a = keys_a_.address;
+  ws.vals_a = vals_a_.address;
+  ws.keys_b = keys_b_.address;
+  ws.vals_b = vals_b_.address;
+  ws.scratch = scratch_.address;
+  ws.capacity = capacity_;
+  ws.sorted_in_a = sorted_in_a_;
+  return ws;
+}
+
 void MatchFinder::record_index(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n) {
   if (n > capacity_ || keys_a_.buffer == VK_NULL_HANDLE) {
     throw std::invalid_argument("MatchFinder: reserve(" + std::to_string(n) + ") was not called");
   }
+  MatchFinderWorkspace ws = own_ws();
+  record_index(cmd, data_addr, n, ws);
+  sorted_in_a_ = ws.sorted_in_a;
+}
+
+void MatchFinder::record_index(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n,
+                               MatchFinderWorkspace& ws) const {
+  if (n > ws.capacity) throw std::invalid_argument("MatchFinder: workspace too small");
   if (data_addr % 8 != 0) throw std::invalid_argument("MatchFinder: data not 8-byte aligned");
   if (n == 0) return;
 
   uint32_t gx = 0, gy = 0;
   grid_2d((n + 255) / 256, kGridX, gx, gy);
-  const MatchKeysPush kp{data_addr, keys_a_.address, vals_a_.address, n, 0};
+  const MatchKeysPush kp{data_addr, ws.keys_a, ws.vals_a, n, 0};
   Context::cmd_dispatch(cmd, keys_, &kp, gx, gy);
   Context::cmd_barrier(cmd);
 
   RadixSortArgs sa;
-  sa.keys_a = keys_a_.address;
-  sa.vals_a = vals_a_.address;
-  sa.keys_b = keys_b_.address;
-  sa.vals_b = vals_b_.address;
-  sa.scratch = scratch_.address;
+  sa.keys_a = ws.keys_a;
+  sa.vals_a = ws.vals_a;
+  sa.keys_b = ws.keys_b;
+  sa.vals_b = ws.vals_b;
+  sa.scratch = ws.scratch;
   sa.n = n;
   sa.key_bits = 32;
-  sorted_in_a_ = sorter_.record(cmd, sa);  // ends with a barrier
+  ws.sorted_in_a = sorter_.record(cmd, sa);  // ends with a barrier
 
   // Bytes 4..11 of every sorted entry into the ping-pong buffers the sort no longer needs.
-  const MatchGatherPush gp{sorted_vals(), data_addr, ext_lo(), ext_hi(), n, 0};
+  const MatchGatherPush gp{ws.sorted_vals(), data_addr, ws.ext_lo(), ws.ext_hi(), n, 0};
   Context::cmd_dispatch(cmd, gather_, &gp, gx, gy);
   Context::cmd_barrier(cmd);
 }
@@ -162,6 +204,14 @@ void MatchFinder::record_candidates(VkCommandBuffer cmd, uint64_t data_addr, uin
   if (n > capacity_ || keys_a_.buffer == VK_NULL_HANDLE) {
     throw std::invalid_argument("MatchFinder: reserve(" + std::to_string(n) + ") was not called");
   }
+  record_candidates(cmd, data_addr, n, p, begin, end, out_addr, counts_addr, own_ws());
+}
+
+void MatchFinder::record_candidates(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n,
+                                    const MatchFindParams& p, uint32_t begin, uint32_t end,
+                                    uint64_t out_addr, uint64_t counts_addr,
+                                    const MatchFinderWorkspace& ws) const {
+  if (n > ws.capacity) throw std::invalid_argument("MatchFinder: workspace too small");
   if (p.K < 1 || p.K > 8) throw std::invalid_argument("MatchFinder: K must be 1..8");
   if (p.max_len > 65535) throw std::invalid_argument("MatchFinder: max_len > 65535");
   if (p.min_len < 1) throw std::invalid_argument("MatchFinder: min_len must be >= 1");
@@ -172,12 +222,12 @@ void MatchFinder::record_candidates(VkCommandBuffer cmd, uint64_t data_addr, uin
 
   uint32_t gx = 0, gy = 0;
   grid_2d((n + 255) / 256, kGridX, gx, gy);
-  const MatchFindPush fp{sorted_keys(),
-                         sorted_vals(),
+  const MatchFindPush fp{ws.sorted_keys(),
+                         ws.sorted_vals(),
                          data_addr,
                          out_addr,
-                         ext_lo(),
-                         ext_hi(),
+                         ws.ext_lo(),
+                         ws.ext_hi(),
                          n,
                          p.window,
                          p.max_len,

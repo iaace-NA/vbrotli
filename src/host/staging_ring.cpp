@@ -164,7 +164,7 @@ void staging_ring_upload(StagingRing& ring, const Buffer& dst, const void* src,
     }
     std::memcpy(slot.buffer.mapped, static_cast<const uint8_t*>(src) + offset,
                 static_cast<size_t>(chunk));
-    record_copy(slot, s, hooks, slot.buffer.buffer, 0, dst.buffer, dst_offset + offset, chunk);
+    record_copy(slot, s, hooks, slot.buffer.buffer, 0, dst.buffer, dst.offset + dst_offset + offset, chunk);
     slot.last_value = submit_signal(ring, slot.cmd);
     slot.pending = true;
   }
@@ -208,7 +208,7 @@ void staging_ring_download(StagingRing& ring, const Buffer& src, void* dst, VkDe
       // (its copy may already be done while more recent copies are in flight).
       drain(i - kSlotCount);
     }
-    record_copy(slot, s, hooks, src.buffer, src_offset + offset, slot.buffer.buffer, 0, chunk);
+    record_copy(slot, s, hooks, src.buffer, src.offset + src_offset + offset, slot.buffer.buffer, 0, chunk);
     slot.last_value = submit_signal(ring, slot.cmd);
     slot.pending = true;
   }

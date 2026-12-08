@@ -322,6 +322,27 @@ int main(int argc, char** argv) {
   double tot_ms = 0.0, tot_gpu_ms = 0.0;
   uint64_t iso_blocks = 0;
 
+  auto make_co = [&](int mode) {
+    vbr::Compressor::Options co;
+    co.lgwin = o.lgwin;
+    co.block_size = o.block;
+    co.quality = o.quality;
+    co.match_r = o.match_r;
+    co.long_matches = o.long_r != 1;
+    co.long_match_r = o.long_r;
+    co.zopfli_region_tiles = o.region_tiles;
+    co.short_mask = o.short_mask;
+    co.calibrate_costs = o.calibrate;
+    co.calibrate_mix = o.mix;
+    co.pass2_mix = o.mix2;
+    co.self_contained = mode == 1;
+    co.profile = o.profile;
+    co.block_split = o.block_split;
+    co.context_modeling = o.context_modeling;
+    co.distance_params = o.distance_params;
+    co.optimize_histograms = o.rle_opt;
+    return co;
+  };
   const std::string lq = "libbrotli" + std::to_string(o.quality);
   const std::string gq = "gpu-q" + std::to_string(o.quality);
   std::printf("\n%-28s %10s %10s %10s %8s %10s %8s %9s %6s\n", "file", "size", lq.c_str(),
@@ -337,24 +358,7 @@ int main(int argc, char** argv) {
     double mbps = 0.0;
     uint32_t unc = 0;
     for (int mode = 0; mode < (o.sc ? 2 : 1); ++mode) {
-      vbr::Compressor::Options co;
-      co.lgwin = o.lgwin;
-      co.block_size = o.block;
-      co.quality = o.quality;
-      co.match_r = o.match_r;
-      co.long_matches = o.long_r != 1;
-      co.long_match_r = o.long_r;
-      co.zopfli_region_tiles = o.region_tiles;
-      co.short_mask = o.short_mask;
-      co.calibrate_costs = o.calibrate;
-      co.calibrate_mix = o.mix;
-      co.pass2_mix = o.mix2;
-      co.self_contained = mode == 1;
-      co.profile = o.profile;
-      co.block_split = o.block_split;
-      co.context_modeling = o.context_modeling;
-      co.distance_params = o.distance_params;
-      co.optimize_histograms = o.rle_opt;
+      const vbr::Compressor::Options co = make_co(mode);
       vbr::Compressor::Stats st;
       std::vector<uint8_t> br;
       try {
@@ -489,6 +493,44 @@ int main(int argc, char** argv) {
               tot_ms > 0 ? double(tot_in) / 1e3 / tot_ms : 0.0,
               tot_gpu_ms > 0 ? double(tot_in) / 1e3 / tot_gpu_ms : 0.0,
               (unsigned long long)iso_blocks);
+
+  // ---- compress_batch: size-sorted multi-stream waves reproduce every compress() stream -------
+  for (int mode = 0; mode < (o.sc ? 2 : 1); ++mode) {
+    std::vector<std::span<const uint8_t>> ins;
+    std::vector<const Item*> ref;
+    for (const Item& it : items) {
+      if (it.sc != (mode == 1)) continue;
+      ins.push_back(*it.original);
+      ref.push_back(&it);
+    }
+    if (ins.empty()) continue;
+    vbr::Compressor::BatchStats bs;
+    std::vector<std::vector<uint8_t>> outs;
+    try {
+      // Own compressor: its wave slots (sized to fill the memory budget) are freed before the
+      // decoder below allocates.
+      vbr::Compressor bc(ctx);
+      outs = bc.compress_batch(ins, make_co(mode), &bs);
+    } catch (const std::exception& e) {
+      std::printf("FAIL compress_batch (%s): %s\n", mode ? "sc" : "normal", e.what());
+      ++failures;
+      continue;
+    }
+    size_t diff = 0;
+    for (size_t k = 0; k < ref.size(); ++k) {
+      if (outs[k] != ref[k]->br) {
+        if (++diff <= 5) {
+          std::printf("FAIL %s (%s): compress_batch output differs from compress() (%zu vs %zu bytes)\n",
+                      ref[k]->name.c_str(), mode ? "sc" : "normal", outs[k].size(), ref[k]->br.size());
+        }
+      }
+    }
+    failures += int(diff);
+    std::printf("compress_batch (%s): %u streams in %u waves (max W %u, %u multi-block), %u submissions, "
+                "%u round trips, max submission %.1f ms: %zu differ from compress()\n",
+                mode ? "sc" : "normal", bs.streams, bs.waves, bs.max_wave, bs.multi_block_streams,
+                bs.submissions, bs.round_trips, bs.max_submit_ms, diff);
+  }
 
   // ---- M1 GPU batch decoder --------------------------------------------------------------------
   if (o.gpu_decode) {

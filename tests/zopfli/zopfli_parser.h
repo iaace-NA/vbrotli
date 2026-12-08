@@ -61,9 +61,25 @@ struct ZopfliFinishArgs {
   VkDeviceAddress counts = 0;     // ZopfliCounts, 16-byte aligned
 };
 
+// Caller-owned device memory of one parse (ZopfliParser::workspace_parts): views (Buffer::view
+// or whole buffers) per part; one per independent stream, so several streams' DP / finish run in
+// the same command buffer with no barrier between them. main / fin are dead after record_finish
+// (callers may alias them with memory that is dead during the parse).
+struct ZopfliWorkspace {
+  uint32_t max_n = 0;
+  uint32_t max_regions = 0;  // hist / costs capacity (regions of VBR_ZP_TAB_SIZE uint32)
+  Buffer main, warm, join, fin, mark, litf, tokpos, hist, costs, scan_status;
+};
+
 class ZopfliParser {
  public:
   ZopfliParser(Context& ctx, uint32_t max_n);  // the Context must outlive the parser
+  // Pipelines only (no workspace of its own): use the record_* overloads with a workspace.
+  explicit ZopfliParser(Context& ctx);
+  // Part sizes of a workspace for inputs of up to max_n bytes with up to max_regions cost
+  // regions, in ZopfliWorkspace member order (main, warm, join, fin, mark, litf, tokpos, hist,
+  // costs, scan_status).
+  static std::vector<VkDeviceSize> workspace_parts(uint32_t max_n, uint32_t max_regions);
   ~ZopfliParser();
   ZopfliParser(const ZopfliParser&) = delete;
   ZopfliParser& operator=(const ZopfliParser&) = delete;
@@ -81,9 +97,17 @@ class ZopfliParser {
   }
   uint32_t max_n() const { return max_n_; }
 
-  void record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a) const;
-  void record_finish(VkCommandBuffer cmd, const ZopfliFinishArgs& a) const;
-  void record_costs(VkCommandBuffer cmd, uint32_t n, uint32_t region_tiles) const;
+  void record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a) const { record_dp(cmd, a, ws_); }
+  void record_finish(VkCommandBuffer cmd, const ZopfliFinishArgs& a) const {
+    record_finish(cmd, a, ws_);
+  }
+  void record_costs(VkCommandBuffer cmd, uint32_t n, uint32_t region_tiles) const {
+    record_costs(cmd, n, region_tiles, ws_);
+  }
+  void record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a, const ZopfliWorkspace& ws) const;
+  void record_finish(VkCommandBuffer cmd, const ZopfliFinishArgs& a, const ZopfliWorkspace& ws) const;
+  void record_costs(VkCommandBuffer cmd, uint32_t n, uint32_t region_tiles,
+                    const ZopfliWorkspace& ws) const;
 
   // Non-zero if a scan of the last executed finish hit its look-back spin limit.
   uint32_t scan_error() { return scan_.last_error(); }
@@ -104,6 +128,8 @@ class ZopfliParser {
   GpuScan scan_;
   Pipeline dp_, seam_, final_, tokpos_, emit_, litcopy_, costs_p_;
   Buffer main_, warm_, join_, fin_, mark_, litf_, tokpos_b_, hist_, costs_;
+  ZopfliWorkspace ws_;  // views of the own buffers (max_n_ == 0: none)
+  void create_pipelines(Context& ctx);
 };
 
 }  // namespace vbr

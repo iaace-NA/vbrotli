@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -47,6 +48,57 @@ struct Buffer {
   VkDeviceSize size = 0;
   VkDeviceAddress address = 0;  // bufferDeviceAddress, always valid for buffers from Context
   void* mapped = nullptr;       // non-null only for host-visible buffers
+  // Byte offset of this range inside `buffer`: 0 for buffers from Context; non-zero only for
+  // views (Buffer::view). A view has allocation == VK_NULL_HANDLE and is never destroyed
+  // (destroy_buffer only resets it); address / mapped / size already describe the range.
+  VkDeviceSize offset = 0;
+
+  // A sub-range [off, off + bytes) of this buffer (or view) as a view. Throws std::out_of_range.
+  Buffer view(VkDeviceSize off, VkDeviceSize bytes) const {
+    if (off > size || bytes > size - off) throw std::out_of_range("Buffer::view out of range");
+    Buffer v;
+    v.buffer = buffer;
+    v.size = bytes;
+    v.address = address + off;
+    v.mapped = mapped != nullptr ? static_cast<char*>(mapped) + off : nullptr;
+    v.offset = offset + off;
+    return v;
+  }
+};
+
+// Command capture (Milestone 7 stage-major waves). While a CmdTape is active on the calling thread
+// (Context::begin_capture), the Context::cmd_* recording helpers below append to the tape instead
+// of recording into the command buffer; a barrier (cmd_barrier / cmd_compute_barrier) closes a
+// step. Context::replay then records step k of every tape back to back, one barrier, step k + 1,
+// ... so the internal order of every tape is kept while independent tapes (e.g. different
+// streams) never wait for each other. Code recorded while capturing must use only the cmd_*
+// helpers (callers pass VK_NULL_HANDLE as the command buffer, so any direct vkCmd* call fails).
+struct CmdTape {
+  struct Op {
+    enum Kind : uint8_t { Dispatch, DispatchIndirect, Fill, Copy } kind = Dispatch;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    uint32_t pc_bytes = 0;
+    uint8_t pc[128] = {};
+    uint32_t g[3] = {};
+    VkBuffer buf = VK_NULL_HANDLE;   // fill dst / copy src / indirect buffer
+    VkBuffer buf2 = VK_NULL_HANDLE;  // copy dst
+    VkDeviceSize off = 0, size = 0;  // fill range / indirect offset
+    uint32_t data = 0;               // fill value
+    uint32_t region_first = 0, region_count = 0;  // copy regions (CmdTape::regions)
+  };
+  std::vector<std::vector<Op>> steps{1};
+  std::vector<VkBufferCopy> regions;
+  void clear() {
+    steps.assign(1, {});
+    regions.clear();
+  }
+  bool empty() const {
+    for (const auto& s : steps) {
+      if (!s.empty()) return false;
+    }
+    return true;
+  }
 };
 
 struct Pipeline {
@@ -169,6 +221,27 @@ class Context {
                            uint32_t gx, uint32_t gy = 1, uint32_t gz = 1);
   // Full compute->compute / compute->transfer memory barrier (synchronization2).
   static void cmd_barrier(VkCommandBuffer cmd);
+  // Compute -> compute / indirect-argument read barrier (narrower than cmd_barrier; a capture
+  // records it as a step boundary like cmd_barrier).
+  static void cmd_compute_barrier(VkCommandBuffer cmd);
+  // Capture-aware vkCmdFillBuffer / vkCmdCopyBuffer / bind + push + vkCmdDispatchIndirect.
+  static void cmd_fill(VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize off, VkDeviceSize size,
+                       uint32_t data);
+  static void cmd_fill(VkCommandBuffer cmd, const Buffer& b, uint32_t data = 0) {
+    cmd_fill(cmd, b.buffer, b.offset, b.size, data);
+  }
+  static void cmd_copy(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
+                       std::span<const VkBufferCopy> regions);
+  static void cmd_dispatch_indirect(VkCommandBuffer cmd, const Pipeline& p,
+                                    const void* push_constants, VkBuffer buf, VkDeviceSize off);
+  // Device writes (all commands) -> host reads of mapped memory after the submission's wait.
+  static void cmd_host_read_barrier(VkCommandBuffer cmd);
+  // Capture control (thread-local; see CmdTape). begin_capture(nullptr) ends the capture.
+  static void begin_capture(CmdTape* tape);
+  static CmdTape* capturing();
+  // Records the tapes step-major: step k of every tape (in order), then a full barrier, for
+  // k = 0, 1, ... (empty steps are skipped; ends with a barrier when anything was recorded).
+  static void replay(VkCommandBuffer cmd, std::span<CmdTape* const> tapes);
 
  private:
   Context();

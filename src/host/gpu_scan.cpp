@@ -1,6 +1,7 @@
 // Implementation of vbr::GpuScan. See gpu_scan.h.
 #include "gpu_scan.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -44,21 +45,32 @@ GpuScan::~GpuScan() {
   ctx_->destroy_buffer(status_);
 }
 
+VkDeviceSize GpuScan::status_bytes(uint64_t n) { return status_bytes_for(std::max<uint64_t>(n, 1)); }
+
 void GpuScan::record(VkCommandBuffer cmd, VkDeviceAddress in_addr, VkDeviceAddress out_addr,
                      uint64_t n) const {
-  if (n == 0) return;
   if (n > max_n_) {
     throw std::invalid_argument("GpuScan::record: n > max_n (" + std::to_string(n) + " > " +
                                 std::to_string(max_n_) + ")");
   }
+  record(cmd, in_addr, out_addr, n, status_);
+}
+
+void GpuScan::record(VkCommandBuffer cmd, VkDeviceAddress in_addr, VkDeviceAddress out_addr,
+                     uint64_t n, const Buffer& status) const {
+  if (n == 0) return;
+  if (n > kMaxN || status.size < status_bytes_for(n)) {
+    throw std::invalid_argument("GpuScan::record: n too large for the status buffer (" +
+                                std::to_string(n) + ")");
+  }
   if ((in_addr | out_addr) & 3u) throw std::invalid_argument("GpuScan::record: unaligned address");
-  vkCmdFillBuffer(cmd, status_.buffer, 0, status_bytes_for(n), 0);
+  Context::cmd_fill(cmd, status.buffer, status.offset, status_bytes_for(n), 0);
   Context::cmd_barrier(cmd);
 
   ScanPush pc{};
   pc.in_addr = in_addr;
   pc.out_addr = out_addr;
-  pc.status_addr = status_.address;
+  pc.status_addr = status.address;
   pc.n = uint32_t(n);
   uint32_t gx = 0, gy = 0;
   grid_for(tiles_for(n), gx, gy);

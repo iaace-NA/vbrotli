@@ -37,6 +37,13 @@ class GpuScan {
   // before this and the consumers of `out` after it. n == 0 records nothing.
   void record(VkCommandBuffer cmd, VkDeviceAddress in_addr, VkDeviceAddress out_addr,
               uint64_t n) const;
+  // Same with a caller-owned look-back status range (>= status_bytes(n) bytes, 4-byte aligned;
+  // e.g. one per stream of a multi-stream wave so their scans need no barrier between them).
+  // The error flag of the last scan through it is the uint32 at byte offset 4.
+  void record(VkCommandBuffer cmd, VkDeviceAddress in_addr, VkDeviceAddress out_addr,
+              uint64_t n, const Buffer& status) const;
+  static VkDeviceSize status_bytes(uint64_t n);
+  const Buffer& status_buffer() const { return status_; }
 
   // Convenience: submit_and_wait(record(...)).
   void run(VkDeviceAddress in_addr, VkDeviceAddress out_addr, uint64_t n);

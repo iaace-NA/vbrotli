@@ -118,6 +118,46 @@ int64_t default_switch_cost_q16(uint32_t alphabet_size);
 // The Q16 log2 table both the GPU and the CPU references use (VBR_BS_LOG_TABLE_SIZE entries).
 const std::vector<uint32_t>& block_split_log2_table();
 
+class BlockSplitter;
+
+// One block-split or histogram-clustering run as a resumable state machine (the batched driver
+// behind BlockSplitter::run / cluster). Several jobs (e.g. literals / commands / distances of W
+// streams) advance in lock step: per step, every unfinished job records its next commands
+// (record_step, capturable with Context::begin_capture so independent jobs need no barriers
+// between them) into ONE submission, the caller records Context::cmd_host_read_barrier, submits
+// and waits, then calls finish_step() on each of them (reads the job's mapped readback buffer;
+// no further transfers). The command sequence of a job is identical to the single-job run, so
+// results are identical. Each job owns its scratch (grow-only) and host buffers.
+class BlockSplitJob {
+ public:
+  explicit BlockSplitJob(BlockSplitter& splitter);
+  ~BlockSplitJob();
+  BlockSplitJob(const BlockSplitJob&) = delete;
+  BlockSplitJob& operator=(const BlockSplitJob&) = delete;
+
+  // Starts a split of n uint16 symbols at device address `symbols` (n == 0: done at once).
+  // want_type_hist = false skips the per-type histograms (BlockSplitResult::type_hist empty).
+  void start_split(VkDeviceAddress symbols, uint32_t n, const BlockSplitOptions& opts,
+                   bool want_type_hist = true);
+  // Starts BlockSplitter::cluster on hists[index[i] * alphabet_size ...] (hists must stay
+  // valid until done()).
+  void start_cluster(const Buffer& hists, std::span<const uint32_t> index, uint32_t alphabet_size,
+                     bool want_type_hist = true);
+  bool done() const;
+  // Records the next step (requires !done()); ends with copies into the job's host readback.
+  void record_step(VkCommandBuffer cmd);
+  // Consumes the readback of the executed step; throws std::runtime_error on non-convergence.
+  void finish_step();
+  const BlockSplitResult& result() const;     // split result (valid once done())
+  HistClusterResult cluster_result() const;   // cluster result (start_cluster, once done())
+  void memory_report(std::vector<std::pair<std::string, uint64_t>>& out, const std::string& prefix) const;
+
+ private:
+  friend class BlockSplitter;
+  struct Impl;
+  Impl* impl_;
+};
+
 class BlockSplitter {
  public:
   // required_subgroup_size != 0 pins the subgroup size of every kernel (must lie within the
@@ -144,6 +184,7 @@ class BlockSplitter {
   void memory_report(std::vector<std::pair<std::string, uint64_t>>& out, const std::string& prefix) const;
 
  private:
+  friend class BlockSplitJob;
   struct Impl;
   Impl* impl_;
 };

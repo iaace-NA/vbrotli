@@ -56,6 +56,22 @@
 //          headers, alignment, final ISLAST) -> m3_concat (bit-shifted copy of every block)
 // Self-contained blocks: the literals at block positions 0 and 1 (whose context bytes lie
 // before the block) get a literal block type of their own that maps every context to tree 0.
+//
+// Milestone 7 Phase A-lite: every call runs as size-sorted WAVES of W streams (compress() = a
+// wave of 1; compress_batch below). Per wave: one submission with the upload copy (inputs packed
+// into one DEVICE_LOCAL buffer) + zeroing, the match index, then per meta-block round (all
+// streams in lock step): candidates / long matches + dictionary (stream groups of <= 2 MiB per
+// submission), q9 score + parse or the q10 / q11 calibration (shared Q9Parser, stream after
+// stream), the DP (<= 512 tiles per submission over the wave), finish + tokfix + command
+// encoding + analysis -> one readback of every stream's M5AInfo; block splitting of literals /
+// commands / distances of all streams as lock-step BlockSplitJobs (one submission + host round
+// trip per step for the whole wave), the context-histogram submission + lock-step clustering;
+// phase C (histograms, rle-opt, Huffman, header + trees, emit, bitpack, blockfin) and, for the
+// streams that end, layout + concat + their final readbacks in ONE submission; finally one
+// download of all outputs. Every stage is recorded stage-major across the wave's streams
+// (Context::begin_capture / replay: no barriers between streams). Per-stream working sets live
+// in wave slots with lifetime aliasing (see compressor.cpp), ~110 B per input byte for a
+// single-meta-block stream. Output is bit-identical to the per-stream pipeline above.
 #pragma once
 
 #include "vbr_index_abi.h"
@@ -101,13 +117,17 @@ class Compressor {
     float calibrate_mix = 0.5f;  // weight of the static model in the calibrated command /
                                  // distance costs
     float pass2_mix = 0.0f;      // q11 pass 2: same mixture (0 = libbrotli SetCost)
+    // compress_batch: streams per wave (0 = default 8); always reduced to what fits the device
+    // memory budget at the wave's largest stream (down to 1).
+    uint32_t wave_size = 0;
   };
 
   // Stage ids of Stats::stage_ms (profile only).
   enum Stage : uint32_t {
     kStIndex, kStCands, kStDict, kStScore, kStParse, kStTokFix, kStCmdEnc, kStAnalysis,
     kStCtxHist, kStHist, kStHuffman, kStTrees, kStEmit, kStEmitLit, kStBitpack, kStBlockFin,
-    kStLayout, kStConcat, kStZopfliDp, kStZopfliFinish, kStZopfliCosts, kStLongMatch, kNumStages
+    kStLayout, kStConcat, kStZopfliDp, kStZopfliFinish, kStZopfliCosts, kStLongMatch,
+    kStBlockSplit, kStCluster, kNumStages
   };
   static const char* stage_name(uint32_t s);
 
@@ -124,7 +144,9 @@ class Compressor {
     uint64_t copies = 0;
     double stage_ms[kNumStages] = {};  // GPU time per stage (Options::profile)
     // Milestone 5 (sums over meta-blocks).
-    double split_ms = 0.0;             // host wall time in BlockSplitter::run
+    // Host wall time of the block-split / context-map steps (in batch mode: of the whole wave,
+    // shared by its streams). GPU time: stage_ms[kStBlockSplit / kStCtxHist / kStCluster].
+    double split_ms = 0.0;
     double cluster_ms = 0.0;           // ... context histograms + clustering
     uint32_t block_types[3] = {};      // NBLTYPES literal / command / distance
     uint32_t block_switches[3] = {};
@@ -135,7 +157,42 @@ class Compressor {
     uint32_t ctx_mode_blocks[4] = {};  // blocks per literal context mode
   };
 
+  // compress_batch statistics (sums over the batch unless noted).
+  struct BatchStats {
+    uint32_t streams = 0;
+    uint32_t waves = 0;
+    uint32_t max_wave = 0;             // largest W used
+    uint32_t multi_block_streams = 0;  // streams with more than one meta-block
+    uint64_t input_bytes = 0;
+    uint64_t output_bytes = 0;
+    double total_ms = 0.0;      // wall clock of the whole compress_batch call
+    double upload_ms = 0.0;     // host packing into the staging buffer (the copy itself runs in
+                                // each wave's first submission)
+    double download_ms = 0.0;   // per wave: the one output-download submission + unpacking
+    uint64_t upload_bytes = 0;  // packed wave inputs
+    uint64_t download_bytes = 0;
+    double gpu_ms = 0.0;        // wall clock of all compute submissions (incl. waits)
+    double max_submit_ms = 0.0; // longest single submission (wall clock incl. wait)
+    uint32_t submissions = 0;   // compute submissions (each one host round trip)
+    uint32_t round_trips = 0;   // host waits on the GPU = submissions + output downloads
+    uint32_t split_steps = 0;   // block-split lock-step submissions (all jobs of a wave together)
+    uint32_t cluster_steps = 0; // context-map clustering lock-step submissions
+    double stage_ms[kNumStages] = {};  // GPU timestamps per stage (Options::profile)
+    struct Wave {
+      uint32_t streams = 0;
+      uint32_t max_n = 0;
+      uint32_t blocks = 0;     // meta-block rounds (max blocks per stream)
+      uint64_t bytes = 0;
+      uint32_t submissions = 0;
+      double wall_ms = 0.0;
+      double max_submit_ms = 0.0;
+    };
+    std::vector<Wave> wave;
+    std::vector<Stats> stream;  // per input, input order (wave-level timings: see Stats)
+  };
+
   static constexpr uint32_t kMaxInput = (1u << 28) - (1u << 20);
+  static constexpr uint32_t kDefaultWave = 8;
 
   // Builds the static tables (dictionary hash ~0.5 s) and all pipelines. The Context must
   // outlive the compressor.
@@ -152,12 +209,30 @@ class Compressor {
     return compress(input, Options{});
   }
 
+  // Batch API (Milestone 7 Phase A-lite): compresses every input with the same options and
+  // returns the streams in INPUT order, each bit-identical to compress(input, opts). Internally
+  // the inputs are sorted by size and run in waves of W streams (Options::wave_size, default 8,
+  // reduced per wave so that W x the per-stream working set at the wave's largest input fits the
+  // device memory budget, VBR_MAX_VRAM_MB / device memory); single-meta-block streams and
+  // multi-meta-block streams (n > block_size) form separate waves. Per wave: one upload (all
+  // inputs packed into one DEVICE_LOCAL buffer), every stage recorded stage-major for all W
+  // streams (no barriers between streams), block splitting / clustering as lock-step jobs (one
+  // host round trip per step for the whole wave), one output download. compress() is
+  // compress_batch of one input.
+  std::vector<std::vector<uint8_t>> compress_batch(std::span<const std::span<const uint8_t>> inputs,
+                                                   const Options& opts, BatchStats* stats = nullptr);
+  // Sizes the working buffers for waves of up to `wave` streams of up to max_n bytes (0 = the
+  // default / budget-limited W), so a later batch does no allocation. Returns the W it sized.
+  uint32_t reserve(uint32_t max_n, const Options& opts, uint32_t wave = 0);
+
   // Diagnostics only (never change what compress() produces):
-  // (name, bytes) of every device buffer the compressor and its components hold right now
-  // (buffers are grow-only: after compress() they are sized for the largest input so far).
-  // The Context's staging ring is not included.
+  // (name, bytes) of every device / host buffer the compressor and its components hold right
+  // now (buffers are grow-only: after compress() they are sized for the largest input so far).
+  // Per wave slot i the names start with "Slot<i>."; views (aliases inside another buffer) are
+  // listed with 0 bytes and an "(alias)" suffix. The Context's staging ring is not included.
   std::vector<std::pair<std::string, uint64_t>> memory_report() const;
-  // Parser output of the LAST meta-block of the last compress() call, as the command encoder
+  // Parser output of the LAST meta-block of the last stream (largest of the last wave) of the
+  // last compress() / compress_batch() call, as the command encoder
   // consumed it: BrotliToken[num_tokens] (16 bytes each; out_offset already shifted by the
   // block start, m3_tokfix) and the literal bytes. Synchronous downloads.
   void last_parse_output(std::vector<uint8_t>& tokens, std::vector<uint8_t>& lits) const;

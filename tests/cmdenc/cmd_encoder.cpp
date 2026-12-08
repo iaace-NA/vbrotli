@@ -31,6 +31,10 @@ void CmdEncoder::dispatch(VkCommandBuffer cmd, uint32_t pass, const CmdEncPush& 
 
 void CmdEncoder::record(VkCommandBuffer cmd, const CmdEncBuffers& b) const {
   if (b.n > max_n_) throw std::invalid_argument("CmdEncoder: n exceeds max_n");
+  record(cmd, b, scan_.status_buffer());
+}
+
+void CmdEncoder::record(VkCommandBuffer cmd, const CmdEncBuffers& b, const Buffer& st) const {
   CmdEncPush pc{};
   pc.tokens_addr = b.tokens;
   pc.out_addr = b.out;
@@ -43,15 +47,15 @@ void CmdEncoder::record(VkCommandBuffer cmd, const CmdEncBuffers& b) const {
 
   dispatch(cmd, VBR_CE_PASS_FLAGS, pc, n1);
   Context::cmd_barrier(cmd);
-  scan_.record(cmd, arr(VBR_CE_SCR_CR), arr(VBR_CE_SCR_CR), n1);
+  scan_.record(cmd, arr(VBR_CE_SCR_CR), arr(VBR_CE_SCR_CR), n1, st);
   Context::cmd_barrier(cmd);  // one GpuScan status buffer: scans must be serialized
-  scan_.record(cmd, arr(VBR_CE_SCR_BR), arr(VBR_CE_SCR_BR), n1);
+  scan_.record(cmd, arr(VBR_CE_SCR_BR), arr(VBR_CE_SCR_BR), n1, st);
   Context::cmd_barrier(cmd);
   dispatch(cmd, VBR_CE_PASS_SCATTER, pc, b.n);
   Context::cmd_barrier(cmd);
   dispatch(cmd, VBR_CE_PASS_PUSHFLAGS, pc, n1);
   Context::cmd_barrier(cmd);
-  scan_.record(cmd, arr(VBR_CE_SCR_PR), arr(VBR_CE_SCR_PR), n1);
+  scan_.record(cmd, arr(VBR_CE_SCR_PR), arr(VBR_CE_SCR_PR), n1, st);
   Context::cmd_barrier(cmd);
   dispatch(cmd, VBR_CE_PASS_PUSHSCATTER, pc, b.n);
   Context::cmd_barrier(cmd);

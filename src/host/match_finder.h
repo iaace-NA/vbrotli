@@ -168,8 +168,36 @@ struct MatchFindParams {
 // input at once or for position ranges [begin, end) into separate output buffers (needed when
 // n * K * 8 bytes exceeds the device's maxBufferSize, e.g. 64 MiB with K = 8, and for meta-block
 // windows).
+// Caller-owned index workspace (MatchFinder::workspace_at): 4 uint32 arrays of capacity
+// entries (the radix-sort ping-pong pairs, then the sorted index + its 8-byte extension) and the
+// sort scratch. One per independent stream, so several indexes can be built / queried in the same
+// command buffer with no barrier between them. Dead after the last record_candidates of an index
+// (callers may reuse the memory for something else until the next record_index).
+struct MatchFinderWorkspace {
+  uint64_t keys_a = 0, vals_a = 0, keys_b = 0, vals_b = 0, scratch = 0;
+  uint32_t capacity = 0;
+  bool sorted_in_a = true;  // set by record_index
+  uint64_t sorted_keys() const { return sorted_in_a ? keys_a : keys_b; }
+  uint64_t sorted_vals() const { return sorted_in_a ? vals_a : vals_b; }
+  uint64_t ext_lo() const { return sorted_in_a ? keys_b : keys_a; }
+  uint64_t ext_hi() const { return sorted_in_a ? vals_b : vals_a; }
+};
+
 class MatchFinder {
  public:
+  // Bytes of a workspace for inputs of up to n bytes (each part 256-byte aligned).
+  static VkDeviceSize workspace_bytes(uint32_t n);
+  // The workspace laid out at device address base (>= workspace_bytes(n) bytes, 256-aligned).
+  static MatchFinderWorkspace workspace_at(uint64_t base, uint32_t n);
+  // record_index / record_candidates on a caller-owned workspace (the finder's own buffers are
+  // not touched; reserve() is not needed).
+  void record_index(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n,
+                    MatchFinderWorkspace& ws) const;
+  void record_candidates(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n,
+                         const MatchFindParams& params, uint32_t begin, uint32_t end,
+                         uint64_t out_addr, uint64_t counts_addr,
+                         const MatchFinderWorkspace& ws) const;
+
   static constexpr uint32_t kGridX = 32768;  // workgroups per dispatch row (2-D grids)
 
   explicit MatchFinder(Context& ctx);  // the Context must outlive the finder
@@ -218,10 +246,7 @@ class MatchFinder {
   Pipeline gather_;
   Pipeline find_;
   Pipeline count_;
-  uint64_t sorted_keys() const { return sorted_in_a_ ? keys_a_.address : keys_b_.address; }
-  uint64_t sorted_vals() const { return sorted_in_a_ ? vals_a_.address : vals_b_.address; }
-  uint64_t ext_lo() const { return sorted_in_a_ ? keys_b_.address : keys_a_.address; }
-  uint64_t ext_hi() const { return sorted_in_a_ ? vals_b_.address : vals_a_.address; }
+  MatchFinderWorkspace own_ws() const;
 
   uint32_t capacity_ = 0;
   bool sorted_in_a_ = true;

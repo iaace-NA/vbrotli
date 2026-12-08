@@ -57,6 +57,8 @@ class Q9Parser {
 
   // Non-zero if a scan of the last executed parse hit its look-back spin limit.
   uint32_t scan_error() { return scan_.last_error(); }
+  // Look-back status of the parser's scans (error flag: uint32 at byte offset 4).
+  const Buffer& scan_status() const { return scan_.status_buffer(); }
 
   // Diagnostics: (name, bytes) of every device buffer (sized by max_n).
   void memory_report(std::vector<std::pair<std::string, uint64_t>>& out, const std::string& prefix) const;

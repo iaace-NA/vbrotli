@@ -54,6 +54,11 @@
 //          --sync-stats (default) / --no-sync-stats: a second, timed compress() per stream with
 //            Context::set_submission_timing(true) -> GPU execution / sync overhead / host split and
 //            round trips (vbr::SyncStats); every MB/s figure comes from the first, untimed pass
+//          --batch W (default 8): GPU through vbr::Compressor::compress_batch in size-sorted waves of
+//            up to W streams per corpus chunk (every corpus; json-batch is re-run as one batch);
+//            buffers pre-sized + one untimed warm-up batch before timing; no --iters / --sync-stats
+//            per-stream passes; a "GPU batch waves" table (BatchStats). --batch 1 = per-stream
+//            compress() calls as before
 //          --golden-write FILE / --golden-check FILE: sha256 + size of every GPU stream (+ input
 //            sha256) per (corpus, file, quality); check fails (exit 1) on any difference
 //
@@ -551,13 +556,13 @@ const std::vector<std::string>& group_names() {
       "block-split + cluster", "Huffman / trees / rle-opt", "emit / bitpack"};
   return g;
 }
-constexpr int kGrpSplitCluster = 5;  // + Stats::split_ms + Stats::cluster_ms (host wall times)
-constexpr int kInCluster = -2;       // stage runs inside the cluster_ms window: not added again
+constexpr int kGrpSplitCluster = 5;  // GPU timestamps of block split, ctx hist and cluster
+constexpr int kInCluster = -2;       // (unused since M7: split / cluster are GPU-timed stages)
 constexpr int kUnknown = -1;
 int stage_group(const std::string& n) {
   auto has = [&](const char* k) { return n.find(k) != std::string::npos; };
   if (has("lmatch") || has("lkeys") || has("merge") || has("zp_l") || has("long match")) return 1;
-  if (n == "ctx hist") return kInCluster;
+  if (n == "ctx hist" || n == "block split" || n == "cluster") return kGrpSplitCluster;
   if (n == "index" || n == "candidates") return 0;
   if (has("dict")) return 2;
   if (n == "score" || has("parse") || n == "tokfix" || has("zopfli") || has("zp_") || has("cost")) return 3;
@@ -592,15 +597,14 @@ std::string stage_mapping() {
   }
   return m;
 }
-std::vector<double> stage_cols(const C::Stats& st, double total_ms) {
+std::vector<double> stage_cols(const double* stage_ms, double total_ms) {
   const size_t ng = group_names().size();
   std::vector<double> v(num_cols(), 0.0);
-  v[kGrpSplitCluster] = st.split_ms + st.cluster_ms;
   size_t u = 0;
   for (uint32_t s = 0; s < C::kNumStages; ++s) {
     const int g = stage_group(C::stage_name(s));
-    if (g >= 0) v[size_t(g)] += st.stage_ms[s];
-    else if (g == kUnknown) v[ng + u++] += st.stage_ms[s];
+    if (g >= 0) v[size_t(g)] += stage_ms[s];
+    else if (g == kUnknown) v[ng + u++] += stage_ms[s];
   }
   double sum = 0.0;
   for (size_t k = 0; k + 1 < v.size(); ++k) sum += v[k];
@@ -646,6 +650,9 @@ struct Total {
   // --threads runs, one per N of Opts::threads: wall (sum over chunks), sum of stream latencies.
   std::vector<double> mt_ms, mt_lat_ms;
   bool batch = false;
+  // --batch W > 1: GPU through Compressor::compress_batch (sums over the corpus chunks).
+  uint32_t wave = 0;
+  C::BatchStats bst{};
   std::vector<double> stages;
   bool profiled = false;
   uint64_t ctx_fixed_bytes = 0;   // in use after Context::create (staging rings)
@@ -683,6 +690,7 @@ struct Opts {
   bool profile = false, tier2 = true, validation = false;
   std::vector<int> threads = {8, 16};  // parallel libbrotli baselines (--threads 8,16)
   bool batch = true;                   // json-batch corpus
+  uint32_t wave = 8;                   // --batch W: compress_batch waves of W (1 = compress() per stream)
   uint64_t batch_lo = 150 * 1024, batch_hi = 800 * 1024;
   uint64_t chunk_bytes = 256ull << 20;
   std::string cpu_cache, csv;
@@ -806,8 +814,20 @@ class Bench {
         ents.push_back(&e);
       }
     }
-    std::fprintf(stderr, "[json-batch q%d] %zu streams from match-v4 / match-v5 (CPU %s only)\n", q,
-                 sub.size(), o_.threads.empty() ? "nothing" : "parallel baselines");
+    const bool waves = o_.wave > 1 && t.gpu_files > 0;
+    std::fprintf(stderr, "[json-batch q%d] %zu streams from match-v4 / match-v5 (%sCPU %s)\n", q,
+                 sub.size(), waves ? "GPU compress_batch re-run, " : "",
+                 o_.threads.empty() ? "nothing" : "parallel baselines");
+    if (waves) {
+      // The batch figure comes from a real compress_batch run over the subset (chunk by chunk).
+      t.gpu_ms = 0.0;
+      t.stages.assign(num_cols(), 0.0);
+      t.profiled = false;
+      comp_.reset();
+      comp_ = std::make_unique<C>(ctx_);
+      if (!warm_up(q)) throw std::runtime_error("json-batch: GPU quality unavailable");
+    }
+    const size_t sub_base = rows.size();
     // Parallel libbrotli over exactly the subset, chunk by chunk (match-v4 order, then match-v5).
     size_t i = 0;
     while (i < ents.size()) {
@@ -822,10 +842,54 @@ class Bench {
         data.push_back(load(*ents[k], true, owned));
         ce.push_back(*ents[k]);
       }
+      if (waves) {
+        // gpu_batch works on rows[]: stage the chunk's copies there temporarily.
+        std::vector<std::span<const uint8_t>> gd;
+        std::vector<size_t> gi;
+        const size_t base = rows.size();
+        for (size_t k = i; k < j; ++k) {
+          if (!sub[k].gpu) continue;
+          gd.push_back(data[k - i]);
+          gi.push_back(k);
+          rows.push_back(sub[k]);
+        }
+        Total tmp;
+        tmp.stages.assign(num_cols(), 0.0);
+        gpu_batch(gd, q, base, tmp, false);
+        for (size_t n = 0; n < gi.size(); ++n) sub[gi[n]].gpu_ms = rows[base + n].gpu_ms;
+        rows.resize(base);
+        t.gpu_ms += tmp.bst.total_ms;
+        t.wave = tmp.wave;
+        C::BatchStats& a = t.bst;
+        const C::BatchStats& b = tmp.bst;
+        a.streams += b.streams;
+        a.waves += b.waves;
+        a.max_wave = std::max(a.max_wave, b.max_wave);
+        a.multi_block_streams += b.multi_block_streams;
+        a.input_bytes += b.input_bytes;
+        a.output_bytes += b.output_bytes;
+        a.total_ms += b.total_ms;
+        a.upload_ms += b.upload_ms;
+        a.download_ms += b.download_ms;
+        a.upload_bytes += b.upload_bytes;
+        a.download_bytes += b.download_bytes;
+        a.gpu_ms += b.gpu_ms;
+        a.max_submit_ms = std::max(a.max_submit_ms, b.max_submit_ms);
+        a.submissions += b.submissions;
+        a.round_trips += b.round_trips;
+        a.split_steps += b.split_steps;
+        a.cluster_steps += b.cluster_steps;
+        for (uint32_t k = 0; k < C::kNumStages; ++k) a.stage_ms[k] += b.stage_ms[k];
+        if (tmp.profiled) {
+          t.profiled = true;
+          for (size_t c2 = 0; c2 < t.stages.size() && c2 < tmp.stages.size(); ++c2) t.stages[c2] += tmp.stages[c2];
+        }
+      }
       cpu_mt(data, ce, q, t.mode, t);
       cache_.save();
       i = j;
     }
+    (void)sub_base;
     rows.insert(rows.end(), std::make_move_iterator(sub.begin()), std::make_move_iterator(sub.end()));
     totals.push_back(std::move(t));
   }
@@ -1005,6 +1069,12 @@ class Bench {
       std::fprintf(stderr, "FAIL %s q%d: compress threw: %s\n", row.file.c_str(), q, e.what());
     }
     if (!row.gpu) return;
+    verify_row(in, q, row);
+    if (o_.profile) row.stages = stage_cols(row.st.stage_ms, row.gpu_ms);
+  }
+
+  // sha256 + libbrotli decode check of row.br.
+  void verify_row(std::span<const uint8_t> in, int q, Row& row) {
     row.gpu_sha = sha256_hex(row.br);
     const auto dec = vbr::oracle::decompress(row.br, in.size() + 1);
     if (dec && dec->size() == in.size() && std::equal(dec->begin(), dec->end(), in.begin())) {
@@ -1014,7 +1084,98 @@ class Bench {
       ++failures;
       std::fprintf(stderr, "FAIL %s q%d: libbrotli decode %s\n", row.file.c_str(), q, row.v_lib.c_str());
     }
-    if (o_.profile) row.stages = stage_cols(row.st, row.gpu_ms);
+  }
+
+  // --batch W > 1: the streams data[k] -> rows[begin + k] through Compressor::compress_batch.
+  // Buffers are pre-sized (Compressor::reserve for the largest stream) and one untimed warm-up
+  // batch with the largest stream runs first; the timed figure is the wall clock of the whole
+  // compress_batch call (upload + GPU + readback), shared by the streams in proportion to size.
+  // verify = false: only compare with the rows' existing sha256 (json-batch re-run).
+  bool gpu_batch(std::span<const std::span<const uint8_t>> data, int q, size_t begin, Total& t,
+                 bool verify) {
+    if (data.empty()) return true;
+    C::Options co;
+    co.quality = q;
+    co.lgwin = o_.lgwin;
+    co.profile = o_.profile;
+    co.wave_size = o_.wave;
+    size_t big = 0;
+    uint64_t bytes = 0;
+    for (size_t k = 0; k < data.size(); ++k) {
+      if (data[k].size() > data[big].size()) big = k;
+      bytes += data[k].size();
+    }
+    std::vector<std::vector<uint8_t>> out;
+    C::BatchStats bs;
+    double wall = 0.0;
+    try {
+      comp_->reserve(uint32_t(data[big].size()), co, o_.wave);
+      const std::span<const uint8_t> one[1] = {data[big]};
+      (void)comp_->compress_batch(one, co);  // untimed warm-up
+      const auto t0 = Clock::now();
+      out = comp_->compress_batch(data, co, &bs);
+      wall = ms_since(t0);
+    } catch (const std::invalid_argument& e) {
+      for (size_t k = 0; k < data.size(); ++k) {
+        Row& r = rows[begin + k];
+        if (q == 9) {
+          r.gpu_note = std::string("FAIL: ") + e.what();
+          ++failures;
+        } else {
+          r.gpu_note = "n/a";
+        }
+      }
+      return false;
+    } catch (const vbr::VulkanError& e) {
+      throw FatalGpu(std::string("Vulkan error in compress_batch: ") + e.what());
+    } catch (const std::exception& e) {
+      for (size_t k = 0; k < data.size(); ++k) rows[begin + k].gpu_note = std::string("FAIL: ") + e.what();
+      failures += int(data.size());
+      std::fprintf(stderr, "FAIL compress_batch q%d: %s\n", q, e.what());
+      return false;
+    }
+    t.wave = o_.wave;
+    C::BatchStats& a = t.bst;
+    a.streams += bs.streams;
+    a.waves += bs.waves;
+    a.max_wave = std::max(a.max_wave, bs.max_wave);
+    a.multi_block_streams += bs.multi_block_streams;
+    a.input_bytes += bs.input_bytes;
+    a.output_bytes += bs.output_bytes;
+    a.total_ms += wall;
+    a.upload_ms += bs.upload_ms;
+    a.download_ms += bs.download_ms;
+    a.upload_bytes += bs.upload_bytes;
+    a.download_bytes += bs.download_bytes;
+    a.gpu_ms += bs.gpu_ms;
+    a.max_submit_ms = std::max(a.max_submit_ms, bs.max_submit_ms);
+    a.submissions += bs.submissions;
+    a.round_trips += bs.round_trips;
+    a.split_steps += bs.split_steps;
+    a.cluster_steps += bs.cluster_steps;
+    for (uint32_t k = 0; k < C::kNumStages; ++k) a.stage_ms[k] += bs.stage_ms[k];
+    if (o_.profile) {
+      t.profiled = true;
+      const std::vector<double> v = stage_cols(bs.stage_ms, wall);
+      if (t.stages.size() < v.size()) t.stages.resize(v.size(), 0.0);
+      for (size_t c = 0; c < v.size(); ++c) t.stages[c] += v[c];
+    }
+    for (size_t k = 0; k < data.size(); ++k) {
+      Row& r = rows[begin + k];
+      r.gpu_ms = bytes ? wall * double(data[k].size()) / double(bytes) : 0.0;
+      r.st = bs.stream[k];
+      if (verify) {
+        r.gpu = true;
+        r.br = std::move(out[k]);
+        r.gpu_size = r.br.size();
+        verify_row(data[k], q, r);
+      } else if (sha256_hex(out[k]) != r.gpu_sha || out[k].size() != r.gpu_size) {
+        ++failures;
+        std::fprintf(stderr, "FAIL %s q%d: json-batch compress_batch output differs from the match run\n",
+                     r.file.c_str(), q);
+      }
+    }
+    return true;
   }
 
   // Tier-2 GPU decode of every GPU stream in rows[begin, begin + data.size()) (one chunk).
@@ -1096,6 +1257,7 @@ class Bench {
       for (size_t k = i; k < j; ++k) data.push_back(load(c.files[k], c.packed, owned));
       const size_t begin = rows.size();
       uint64_t chunk_bytes = 0;
+      const bool waves = o_.wave > 1;
       for (size_t k = i; k < j; ++k) {
         const std::span<const uint8_t> in = data[k - i];
         chunk_bytes += in.size();
@@ -1107,8 +1269,13 @@ class Bench {
         r.in_size = in.size();
         r.in_sha = c.files[k].sha;
         r.cpu = cpu_one(in, c.files[k].sha, q, c.mode);
-        if (gpu_q) gpu_one(in, q, r);
-        else r.gpu_note = "n/a";
+        if (!gpu_q) r.gpu_note = "n/a";
+        else if (!waves) gpu_one(in, q, r);
+        rows.push_back(std::move(r));
+      }
+      if (gpu_q && waves) gpu_batch(data, q, begin, t, true);
+      for (size_t k = begin; k < rows.size(); ++k) {
+        Row& r = rows[k];
         if (o_.tier2) r.v_t2 = r.gpu ? "pending" : "n/a";
         else if (r.gpu) r.v_t2 = "skipped";
         if (!c.distribution) {
@@ -1118,7 +1285,6 @@ class Bench {
                        r.gpu ? (fmt_u(r.gpu_size) + " " + fmt("%.1f ms", r.gpu_ms) + " " + r.v_lib).c_str()
                              : r.gpu_note.c_str());
         }
-        rows.push_back(std::move(r));
       }
       if (o_.tier2) tier2_verify(begin, data, c);
       size_t ok_lib = 0, ok_t2 = 0, ngpu = 0;
@@ -1283,8 +1449,10 @@ void print_distribution(const Opts& o, const std::vector<Row>& rows, const Total
               t.corpus.c_str(), t.quality, o.lgwin, mode_name(t.mode), t.files);
   if (t.batch) {
     std::printf("**Batch throughput** (%zu streams, %.1f MB, whole batch, wall clock): GPU %s MB/s "
-                "(sequential compress() calls)", t.files, double(t.in) / 1e6,
-                t.gpu_files ? fmt_mbps(mbps(t.gpu_in, t.gpu_ms)).c_str() : "n/a");
+                "(%s)", t.files, double(t.in) / 1e6,
+                t.gpu_files ? fmt_mbps(mbps(t.gpu_in, t.gpu_ms)).c_str() : "n/a",
+                t.wave > 1 ? fmt("Compressor::compress_batch, W <= %.0f, incl. upload + readback", double(t.wave)).c_str()
+                           : "sequential compress() calls");
     for (size_t k = 0; k < o.threads.size(); ++k) {
       std::printf(", CPU %dT %s MB/s", o.threads[k], fmt_mbps(t.mt_mbps(k)).c_str());
     }
@@ -1343,6 +1511,32 @@ void print_distribution(const Opts& o, const std::vector<Row>& rows, const Total
     std::printf("| %s | %llu | %llu | %llu | %s |\n", r.file.c_str(), (unsigned long long)r.in_size,
                 (unsigned long long)r.cpu.size, (unsigned long long)r.gpu_size,
                 pct(r.gpu_size, r.cpu.size).c_str());
+  }
+}
+
+// --batch W > 1: Compressor::BatchStats per (corpus, quality).
+void print_waves(const Opts& o, const std::vector<Total>& totals) {
+  bool any = false;
+  for (const Total& t : totals) any |= t.wave > 1 && t.bst.waves > 0;
+  if (!any) return;
+  std::printf("\n### GPU batch waves (Compressor::compress_batch, --batch %u; timed runs only)\n\n", o.wave);
+  std::printf("| quality | corpus | streams | waves | max W | multi-block streams | MB | wall ms | MB/s | "
+              "upload ms | upload MB | download ms | download MB | submissions / wave | round trips / wave | "
+              "split steps / wave | cluster steps / wave | max submission ms |\n");
+  std::printf("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+  for (int q : o.qualities) {
+    for (const Total& t : totals) {
+      if (t.quality != q || t.wave <= 1 || t.bst.waves == 0) continue;
+      const C::BatchStats& b = t.bst;
+      const double w = double(b.waves);
+      std::printf("| %d | %s | %u | %u | %u | %u | %.1f | %.1f | %s | %.1f | %.1f | %.1f | %.2f | %.1f | %.1f | "
+                  "%.1f | %.1f | %.1f |\n",
+                  q, t.corpus.c_str(), b.streams, b.waves, b.max_wave, b.multi_block_streams,
+                  double(b.input_bytes) / 1e6, b.total_ms, fmt_mbps(mbps(b.input_bytes, b.total_ms)).c_str(),
+                  b.upload_ms, double(b.upload_bytes) / 1e6, b.download_ms, double(b.download_bytes) / 1e6,
+                  b.submissions / w, b.round_trips / w, b.split_steps / w, b.cluster_steps / w,
+                  b.max_submit_ms);
+    }
   }
 }
 
@@ -1504,9 +1698,9 @@ void print_tables(const Opts& o, const std::vector<Row>& rows, const std::vector
       if (ts.empty()) continue;
       std::printf("\n### GPU stage breakdown: %s (ms summed over the corpus, %% of GPU time)\n\n", cn.c_str());
       std::printf("| stage group |");
-      for (const Total* t : ts) std::printf(" q%d ms | q%d %% |", t->quality, t->quality);
+      for (const Total* t : ts) std::printf(" q%d ms | q%d ms/MB | q%d %% |", t->quality, t->quality, t->quality);
       std::printf("\n|---|");
-      for (size_t k = 0; k < ts.size(); ++k) std::printf("---:|---:|");
+      for (size_t k = 0; k < ts.size(); ++k) std::printf("---:|---:|---:|");
       std::printf("\n");
       for (size_t c = 0; c < cols.size(); ++c) {
         // Stages outside the known groups (e.g. q10/q11-only stages) only when they took time.
@@ -1516,19 +1710,23 @@ void print_tables(const Opts& o, const std::vector<Row>& rows, const std::vector
         if (extra && !any) continue;
         std::printf("| %s |", cols[c].c_str());
         for (const Total* t : ts) {
-          std::printf(" %.1f | %.1f |", t->stages[c], t->gpu_ms > 0 ? 100.0 * t->stages[c] / t->gpu_ms : 0.0);
+          std::printf(" %.1f | %.2f | %.1f |", t->stages[c], t->gpu_in ? t->stages[c] / (double(t->gpu_in) / 1e6) : 0.0,
+                      t->gpu_ms > 0 ? 100.0 * t->stages[c] / t->gpu_ms : 0.0);
         }
         std::printf("\n");
       }
       std::printf("| **total** |");
-      for (const Total* t : ts) std::printf(" %.1f | 100.0 |", t->gpu_ms);
+      for (const Total* t : ts) {
+        std::printf(" %.1f | %.2f | 100.0 |", t->gpu_ms, t->gpu_in ? t->gpu_ms / (double(t->gpu_in) / 1e6) : 0.0);
+      }
       std::printf("\n");
     }
     std::printf("\nStage -> group: %s.\n", stage_mapping().c_str());
-    std::printf("\nblock-split + cluster = host wall times Stats::split_ms + cluster_ms (incl. their "
-                "GPU submissions and the ctx-hist stage); other/host = total - sum "
-                "(upload, download, host recording, waits).\n");
+    std::printf("\nblock-split + cluster = GPU timestamps of the block-split, ctx-hist and cluster "
+                "stages; other/host = total - sum (upload, download, host recording, waits, "
+                "host round trips).\n");
   }
+  print_waves(o, totals);
 
   if (o.sync_stats) print_time_breakdown(o, rows, totals);
   print_sizing(o, rows, totals);
@@ -1801,7 +1999,7 @@ int usage() {
                "[--no-silesia] [--no-web] [--no-match] [--synthetic] [--silesia-dir DIR] "
                "[--web-dir DIR] [--match-dir DIR] [--match-sample N] [--mode generic|text] "
                "[--lgwin N] [--iters N] [--profile] [--no-tier2] [--threads 8,16] [--chunk-mib N] "
-               "[--no-batch] [--batch-range LO-HI] [--match-sample-v4 N] [--match-sample-v5 N] "
+               "[--no-batch] [--batch W] [--batch-range LO-HI] [--match-sample-v4 N] [--match-sample-v5 N] "
                "[--cpu-cache FILE] [--csv FILE] [--validation] [--sync-stats|--no-sync-stats] "
                "[--golden-write FILE] [--golden-check FILE]\n");
   return 2;
@@ -1869,6 +2067,7 @@ int run(int argc, char** argv) {
         }
       }
       else if (a == "--no-batch") o.batch = false;
+      else if (a == "--batch" && has) o.wave = uint32_t(std::stoul(argv[++i]));
       else if (a == "--batch-range" && has) {
         const std::string r = argv[++i];
         const size_t dash = r.find('-');
@@ -1974,9 +2173,17 @@ int run(int argc, char** argv) {
   std::printf("# vbrotli compression benchmark\n\n");
   std::printf("- device: %s; validation %s\n", ctx.info().name.c_str(),
               ctx.validation_enabled() ? "ENABLED (timings not representative)" : "off");
-  std::printf("- lgwin %u; GPU time = vbr::Compressor::compress() wall clock (upload + GPU + "
-              "download), best of %d after an untimed warm-up%s\n",
-              o.lgwin, o.iters, o.profile ? ", with --profile timestamps" : "");
+  if (o.wave > 1) {
+    std::printf("- lgwin %u; GPU time = vbr::Compressor::compress_batch() wall clock (waves of W <= %u "
+                "size-sorted streams; upload + GPU + readback) per corpus chunk, buffers pre-sized "
+                "(Compressor::reserve) and one untimed warm-up batch first; per-stream GPU ms = the "
+                "chunk's wall clock shared in proportion to size%s\n",
+                o.lgwin, o.wave, o.profile ? ", with --profile timestamps" : "");
+  } else {
+    std::printf("- lgwin %u; GPU time = vbr::Compressor::compress() wall clock (upload + GPU + "
+                "download), best of %d after an untimed warm-up%s\n",
+                o.lgwin, o.iters, o.profile ? ", with --profile timestamps" : "");
+  }
   {
     std::string ts;
     for (int n : o.threads) ts += (ts.empty() ? "" : ", ") + std::to_string(n);
