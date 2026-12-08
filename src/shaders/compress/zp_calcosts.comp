@@ -8,6 +8,9 @@
 //             The mixture keeps symbols the q9 parse never produces (copies of 2 - 3 bytes,
 //             some short codes) at a finite price instead of the absent-symbol penalty.
 // Output in 1/256 bit units, VBR_ZP_TAB_SIZE per region.
+// Exact integer arithmetic only (p in 0.36 fixed point, log2 by repeated squaring), so the tables
+// are identical on every device: a float log2 / reciprocal differs in the last bits between
+// drivers (llvmpipe vs ACO) and moved entries across a rounding boundary, changing the parse.
 // Push constants (24 bytes): vbr::ZpCalCostsPush (compressor.cpp).
 #version 460
 #extension GL_EXT_buffer_reference : require
@@ -33,9 +36,26 @@ layout(push_constant, std430) uniform Push {
 layout(local_size_x = 256) in;
 
 shared uint s_sum[3];
-shared float s_z[2];
+shared uint64_t s_z[2];  // sum 1 / (11 + i) (commands), sum 1 / (20 + i) (distances), 2^24 scale
 
 uint seg_of(uint i) { return i < VBR_ZP_TAB_CMD ? 0u : (i < VBR_ZP_TAB_DIST ? 1u : 2u); }
+
+// log2(x) in 32.32 fixed point (x >= 1): the 31 bits below the top one as a Q31 mantissa, then
+// fractional bits by repeated squaring (truncating).
+uint64_t log2_q32(uint64_t x) {
+  const uint hi = uint(x >> 32u);
+  const int e = hi != 0u ? 32 + findMSB(hi) : findMSB(uint(x));
+  uint64_t y = e >= 31 ? x >> uint(e - 31) : x << uint(31 - e);  // [2^31, 2^32)
+  uint64_t r = uint64_t(e) << 32u;
+  for (int b = 31; b >= 0; --b) {
+    y = (y * y) >> 31u;
+    if (y >= (uint64_t(1) << 32u)) {
+      y >>= 1u;
+      r |= uint64_t(1) << uint(b);
+    }
+  }
+  return r;
+}
 
 void main() {
   const uint tid = gl_LocalInvocationID.x;
@@ -45,11 +65,11 @@ void main() {
   const uint base = r * VBR_ZP_TAB_SIZE;
   if (tid < 3u) s_sum[tid] = 0u;
   if (tid == 0u) {
-    float zc = 0.0, zd = 0.0;
-    for (uint i = 0u; i < VBR_ZP_NUM_CMD; ++i) zc += 1.0 / float(11u + i);
-    for (uint i = 0u; i < VBR_ZP_NUM_DIST; ++i) zd += 1.0 / float(20u + i);
-    s_z[0] = zc;
-    s_z[1] = zd;
+    uint64_t zc = 0ul, zd = 0ul;
+    for (uint i = 0u; i < VBR_ZP_NUM_CMD; ++i) zc += (uint64_t(1) << 44u) / uint64_t(11u + i);
+    for (uint i = 0u; i < VBR_ZP_NUM_DIST; ++i) zd += (uint64_t(1) << 44u) / uint64_t(20u + i);
+    s_z[0] = (zc + (uint64_t(1) << 19u)) >> 20u;
+    s_z[1] = (zd + (uint64_t(1) << 19u)) >> 20u;
   }
   barrier();
   for (uint i = tid; i < VBR_ZP_TAB_SIZE; i += 256u) {
@@ -58,6 +78,8 @@ void main() {
   }
   barrier();
   ZcU32WO c = ZcU32WO(pc.costs);
+  // Static-model weight m in 0.16 fixed point (exact for the default 0.5).
+  const uint mq_mix = uint(clamp(pc.mix, 0.0, 1.0) * 65536.0 + 0.5);
   for (uint i = tid; i < VBR_ZP_TAB_SIZE; i += 256u) {
     const uint s = seg_of(i);
     const uint sum = s_sum[s];
@@ -66,11 +88,15 @@ void main() {
       c.v[base + i] = vbr_zp_hist_cost(vbr_zp_log2_q16(sum), v, vbr_zp_q16_to_cost(vbr_zp_log2_q16(sum)) + 2u * VBR_ZP_ONE);
       continue;
     }
-    const float ps = (s == 1u) ? 1.0 / (float(11u + (i - VBR_ZP_TAB_CMD)) * s_z[0])
-                               : 1.0 / (float(20u + (i - VBR_ZP_TAB_DIST)) * s_z[1]);
-    const float m = (sum == 0u) ? 1.0 : pc.mix;
-    const float p = (sum == 0u ? 0.0 : (1.0 - m) * float(v) / float(sum)) + m * ps;
-    const float bits = max(-log2(p), 1.0);
-    c.v[base + i] = uint(bits * 256.0 + 0.5);
+    // p = (1 - m) * v / sum + m * ps, ps = 1 / (a * z), in 0.36 fixed point.
+    const uint a = s == 1u ? 11u + (i - VBR_ZP_TAB_CMD) : 20u + (i - VBR_ZP_TAB_DIST);
+    const uint mq = sum == 0u ? 65536u : mq_mix;
+    uint64_t p = (uint64_t(mq) << 44u) / (uint64_t(a) * s_z[s - 1u]);
+    if (sum != 0u) p += (uint64_t(65536u - mq) * uint64_t(v) << 20u) / uint64_t(sum);
+    p = max(p, uint64_t(1));
+    // bits = max(-log2(p), 1) = max(36 - log2(p_q36), 1), rounded to 1/256 bit.
+    const uint64_t lp = log2_q32(p), b36 = uint64_t(36u) << 32u;
+    const uint64_t bits = max(lp < b36 ? b36 - lp : uint64_t(0), uint64_t(1) << 32u);
+    c.v[base + i] = uint((bits * 256ul + (uint64_t(1) << 31u)) >> 32u);
   }
 }

@@ -34,8 +34,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer M5Meta {
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer M5U32 {
   uint v[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer M5F32 {
-  float v[];
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer M5U64 {
+  uint64_t v[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer M5U16 {
   uint16_t v[];
@@ -67,6 +67,28 @@ layout(push_constant, scalar) uniform M5PushBlock {
 
 // Commands of block pc.b (CmdEncState::num_commands, uint32 5 of the 32-byte state).
 uint m5_num_cmds() { return M5U32(BUFS.states).v[pc.b * 8u + 5u]; }
+
+// Device-independent cost estimates (m5_dparam / m5_achoose). Exact integer arithmetic only: a
+// float log2 differs in the last bits between drivers (llvmpipe vs ACO), which flipped near-tie
+// NPOSTFIX / NDIRECT choices and made the output device dependent.
+// log2(x) in 32.32 fixed point (x >= 1), fractional bits by repeated squaring of the Q31
+// mantissa (truncating); monotone in x.
+uint64_t m5_log2_q32(uint x) {
+  const int e = findMSB(x);
+  uint64_t y = uint64_t(x) << uint(31 - e);  // [2^31, 2^32)
+  uint64_t r = uint64_t(e) << 32u;
+  for (int b = 31; b >= 0; --b) {
+    y = (y * y) >> 31u;  // y < 2^32: no overflow
+    if (y >= (uint64_t(1) << 32u)) {
+      y >>= 1u;
+      r |= uint64_t(1) << uint(b);
+    }
+  }
+  return r;
+}
+// c * log2(c) in 32.32 fixed point; c <= 2^24 (meta-block symbols) keeps it below 2^61.
+uint64_t m5_clogc_q32(uint c) { return c <= 1u ? uint64_t(0) : uint64_t(c) * m5_log2_q32(c); }
+float m5_q32_to_float(uint64_t v) { return float(v >> 16u) * (1.0 / 65536.0); }
 
 // Bounds-checked stores (robustness against inconsistent inputs: never write past the arrays).
 void m5_put(M5Entries e, uint n, uint at, BitpackEntry v) {

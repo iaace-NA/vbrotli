@@ -1120,6 +1120,7 @@ class Bench {
     std::vector<uint8_t> tok, lit;
     comp_->last_parse_output(tok, lit);
     const std::string base = o_.dump_parse + "/" + row.corpus + "_" + row.file + "_q" + std::to_string(q);
+    fs::create_directories(fs::path(base).parent_path());
     auto put = [&](const std::string& ext, const uint8_t* p, size_t n) {
       std::ofstream f(base + ext, std::ios::binary | std::ios::trunc);
       f.write(reinterpret_cast<const char*>(p), std::streamsize(n));
