@@ -129,9 +129,23 @@ void relax(uint tgt, uint c, uint key, uint dist) {
   if (c < cur.x || (c == cur.x && key < cur.y)) g_A.v[i].xyz = uvec3(c, key, dist);
 }
 
+uint seg_cost(uint l, uint ic, uint iext, uint sc, uint dpart) {
+  const uint cc = vbr_ce_copy_code(l);
+  const uint cext = VBR_ZP_ONE * vbr_zp_copy_extra(cc);
+  if (sc == 0u) {
+    const uint cmd = vbr_ce_combine(ic, cc, true);
+    return tcd(cmd) + iext + cext + (cmd < 128u ? 0u : TDIST(0u));
+  }
+  return tcd(vbr_ce_combine(ic, cc, false)) + iext + cext + dpart;
+}
+
 // Copy edges of lengths l = lo..hi (owned targets) from node j with fixed distance part:
 // sc = short code of the distance (0: "last distance" command), dpart = distance cost
-// (sc != 0). cost = node cost; ic / iext = insert code / its extra-bit cost.
+// (sc != 0). cost = node cost; ic / iext = insert code / its extra-bit cost. The targets of a
+// segment are distinct, so TT_RB of them are loaded before any is stored (memory parallelism).
+#ifndef TT_RB
+#define TT_RB 4u
+#endif
 void relax_seg(uint j, uint lo, uint hi, uint cost, uint ic, uint iext, uint sc, uint dpart,
                uint cand, uint dist, uint lane) {
 #if TT_LPT > 1
@@ -139,17 +153,25 @@ void relax_seg(uint j, uint lo, uint hi, uint cost, uint ic, uint iext, uint sc,
 #else
   uint l = lo;
 #endif
-  for (; l <= hi; l += LPT) {
-    const uint cc = vbr_ce_copy_code(l);
-    const uint cext = VBR_ZP_ONE * vbr_zp_copy_extra(cc);
-    uint c;
-    if (sc == 0u) {
-      const uint cmd = vbr_ce_combine(ic, cc, true);
-      c = tcd(cmd) + iext + cext + (cmd < 128u ? 0u : TDIST(0u));
-    } else {
-      c = tcd(vbr_ce_combine(ic, cc, false)) + iext + cext + dpart;
+  for (; l <= hi; l += TT_RB * LPT) {
+    uint c[TT_RB];
+    uvec2 cur[TT_RB];
+    for (uint u = 0u; u < TT_RB; ++u) {
+      const uint ll = l + u * LPT;
+      c[u] = VBR_ZP_INF;
+      cur[u] = uvec2(0u);
+      if (ll <= hi) {
+        c[u] = cost + seg_cost(ll, ic, iext, sc, dpart);
+        cur[u] = g_A.v[(j + ll) * TPW + g_ti].xy;
+      }
     }
-    relax(j + l, cost + c, (l << 4u) | cand, dist);
+    for (uint u = 0u; u < TT_RB; ++u) {
+      const uint ll = l + u * LPT;
+      const uint key = (ll << 4u) | cand;
+      if (ll <= hi && (c[u] < cur[u].x || (c[u] == cur[u].x && key < cur[u].y))) {
+        g_A.v[(j + ll) * TPW + g_ti].xyz = uvec3(c[u], key, dist);
+      }
+    }
   }
 }
 
@@ -248,37 +270,45 @@ void main() {
   TtU2WO wo = TtU2WO(pc.warm_out);
 
   // ---- forward DP --------------------------------------------------------------------------
+  // Node j + 1 is final once node j - 1 has relaxed its edges (every edge has >= 2 bytes), so
+  // its record A[j + 1], the ring B[src] of its copy-in source, its candidates and input word
+  // are loaded while node j works (software pipelining of the serial chain).
 #if TT_LPT > 1
   const uint Dloop = subgroupMax(valid ? D : 0u);
 #else
   const uint Dloop = D;
 #endif
-  uint pcost = 0u, pins = 0u, plit = 0u;  // node j - 1: cost, ins; literal cost of edge j-1 -> j
+  uint pcost = 0u, pins = 0u;
   uvec4 pring = uvec4(0u);
+  uvec4 rJ = uvec4(VBR_ZP_INF, 0u, 0u, 0u);  // A[j] (j > 0), all lanes
+  uvec4 rsJ = uvec4(0u);                     // B[src of j] if node j is a copy-in
+  uint litJ = 0u;                            // literal cost of edge j - 1 -> j
+  uint cur4 = (valid && D >= 1u) ? load4(aA) : 0u;  // input bytes at node j
+  uvec2 cJ[8];                                 // candidates of node j
+  uvec2 dJ = uvec2(0u);
+  const bool hasc = pc.dcands != 0ul;
+  TtU2RO cv = TtU2RO(pc.cands);
+  for (uint s = 0u; s < 8u; ++s) cJ[s] = uvec2(0x10000u, 0u);
+  if (valid && D >= VBR_ZP_MIN_LEN) {
+    if (a >= pc.cand_base && a < pc.cand_end) {
+      for (uint s = 0u; s < 8u && s < pc.K; ++s) cJ[s] = cv.v[(a - pc.cand_base) * pc.K + s];
+    }
+    if (hasc) dJ = TtU2RO(pc.dcands).v[a];
+  }
   const bool run = LPT > 1u || valid;  // LPT > 1: subgroup-uniform loop (shuffles)
   for (uint j = 0u; run && j <= Dloop; ++j) {
     const bool act = valid && j <= D;
-    const uint own = j & (LPT - 1u);
     // -- resolve node j
-    uvec4 r = uvec4(VBR_ZP_INF, 0u, 0u, 0u);
-    if (act && j > 0u && OWNS(j)) r = g_A.v[j * TPW + ti];
-    r = BCAST(r, own);
     uint cost = 0u, ins = 0u, info = 0u;
-    const uint lit = pcost + plit;
-    const bool copy = act && j > 0u && r.x <= lit;
-    const uint len = (r.y >> 4u) & 0xFFFFu;
-    const uint src = copy ? j - len : 0u;
-    uvec4 rs = uvec4(0u);
-    if (copy && OWNS(src)) rs = g_B.v[src * TPW + ti];
-    rs = BCAST(rs, src & (LPT - 1u));
     uvec4 ring = pring;
+    const bool copy = act && j > 0u && rJ.x <= pcost + litJ;
+    const uint len = (rJ.y >> 4u) & 0xFFFFu;
     if (copy) {
-      cost = r.x;
-      ins = 0u;
-      ring = ((r.z & 0x80000000u) != 0u || r.z == rs.x) ? rs : uvec4(r.z, rs.xyz);
-      info = VBR_ZP_NODE | ((r.y & 0xFu) << 16u) | len;
+      cost = rJ.x;
+      ring = ((rJ.z & 0x80000000u) != 0u || rJ.z == rsJ.x) ? rsJ : uvec4(rJ.z, rsJ.xyz);
+      info = VBR_ZP_NODE | ((rJ.y & 0xFu) << 16u) | len;
     } else if (j > 0u) {
-      cost = lit;
+      cost = pcost + litJ;
       ins = min(pins + 1u, VBR_ZP_MAX_INS);
       info = VBR_ZP_LIT_INFO;
     }
@@ -296,19 +326,44 @@ void main() {
     pins = ins;
     pring = ring;
     const uint maxl = act ? D - j : 0u;
-    const uint cur4 = maxl >= 1u ? load4(posA) : 0u;
-    plit = maxl >= 1u ? litt.v[cur4 & 0xFFu] : 0u;
-    plit = min(plit, 0xFFFFu);
+    // -- prefetch node j + 1
+    const uint j1 = j + 1u;
+    const bool act1 = maxl >= 1u;  // node j + 1 exists
+    uvec4 rN = uvec4(VBR_ZP_INF, 0u, 0u, 0u);
+    if (act1 && OWNS(j1)) rN = g_A.v[j1 * TPW + ti];
+    const uint cur4N = act1 ? load4(posA + 1u) : 0u;
+    uvec2 cN[8];
+    uvec2 dN = uvec2(0u);
+    for (uint s = 0u; s < 8u; ++s) cN[s] = uvec2(0x10000u, 0u);
+    if (maxl >= VBR_ZP_MIN_LEN + 1u) {
+      const uint p1 = pos + 1u;
+      if (p1 >= pc.cand_base && p1 < pc.cand_end) {
+        for (uint s = 0u; s < 8u && s < pc.K; ++s) cN[s] = cv.v[(p1 - pc.cand_base) * pc.K + s];
+      }
+      if (hasc) dN = TtU2RO(pc.dcands).v[p1];
+    }
+    const uint litN = act1 ? min(litt.v[cur4 & 0xFFu], 0xFFFFu) : 0u;
 
     // -- short copies (2 / 3 bytes): the cheapest of the allowed short candidates per length
     if (pc.short_mask != 0u) {
       uint best2 = VBR_ZP_INF, best3 = VBR_ZP_INF;
       if (maxl >= 2u) {
-        for (uint idx = lane; idx < VBR_ZP_SHORT_CANDS; idx += LPT) {
-          if (((pc.short_mask >> idx) & 1u) == 0u) continue;
-          const uint d = vbr_zp_short_cand_dist(idx, ring.x, ring.y, ring.z, ring.w);
-          if (d == 0u || d > pos + pc.back_base || d > pc.window) continue;
-          const uint z = cur4 ^ load4(posA - d);
+        uint sd[(VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT], sz[(VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT];
+        for (uint i = 0u; i < (VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT; ++i) {
+          const uint idx = lane + LPT * i;
+          uint d = vbr_zp_short_cand_dist(idx, ring.x, ring.y, ring.z, ring.w);
+          if (((pc.short_mask >> idx) & 1u) == 0u || d == 0u || d > pos + pc.back_base ||
+              d > pc.window) {
+            d = 0u;
+          }
+          sd[i] = d;
+          sz[i] = d != 0u ? load4(posA - d) : ~cur4;
+        }
+        for (uint i = 0u; i < (VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT; ++i) {
+          const uint idx = lane + LPT * i;
+          const uint d = sd[i];
+          const uint z = cur4 ^ sz[i];
+          if ((z & 0xFFFFu) != 0u) continue;  // (d == 0: z has all bits set)
           for (uint l = 2u; l <= 3u; ++l) {
             if (l > maxl || (z & (l == 2u ? 0xFFFFu : 0xFFFFFFu)) != 0u) continue;
             const ZpCopySyms sy = vbr_zp_copy_syms(ins, l, d, ring.x, ring.y, ring.z, ring.w, false);
@@ -331,27 +386,31 @@ void main() {
       }
     }
 
-    // -- ring probes (short codes 0..15): match length at each ring distance
+    // -- ring probes (short codes 0..15): match length at each ring distance (first words of
+    // all probes loaded before any extension loop)
     const uint cap = min(maxl, pc.max_zopfli_len);
     const bool probes = cap >= VBR_ZP_MIN_LEN && ring.x != 0u;
-    uint plen[(VBR_ZP_RING_PROBES + LPT - 1u) / LPT];
+    uint plen[(VBR_ZP_RING_PROBES + LPT - 1u) / LPT], pw[(VBR_ZP_RING_PROBES + LPT - 1u) / LPT];
     for (uint i = 0u; i < (VBR_ZP_RING_PROBES + LPT - 1u) / LPT; ++i) {
-      const uint rp = lane + LPT * i;
+      uint d = probes ? ring_dist(ring, lane + LPT * i) : 0u;
+      if (d > pos + pc.back_base || d > pc.window) d = 0u;
+      plen[i] = d;
+      pw[i] = d != 0u ? load4(posA - d) : ~cur4;
+    }
+    for (uint i = 0u; i < (VBR_ZP_RING_PROBES + LPT - 1u) / LPT; ++i) {
+      const uint d = plen[i];
       uint L = 0u;
-      if (probes) {
-        const uint d = ring_dist(ring, rp);
-        if (d != 0u && d <= pos + pc.back_base && d <= pc.window && load4(posA - d) == cur4) {
-          L = 4u;
-          while (L < cap) {
-            const uint z = load4(posA + L) ^ load4(posA - d + L);
-            if (z != 0u) {
-              L += uint(findLSB(z)) >> 3u;
-              break;
-            }
-            L += 4u;
+      if (d != 0u && pw[i] == cur4) {
+        L = 4u;
+        while (L < cap) {
+          const uint z = load4(posA + L) ^ load4(posA - d + L);
+          if (z != 0u) {
+            L += uint(findLSB(z)) >> 3u;
+            break;
           }
-          L = min(L, cap);
+          L += 4u;
         }
+        L = min(L, cap);
       }
       plen[i] = L;
     }
@@ -359,17 +418,20 @@ void main() {
     for (uint rp = 0u; rp < VBR_ZP_RING_PROBES; ++rp) {
       pl[rp] = BCAST(plen[rp / LPT], rp & (LPT - 1u));
     }
+    // node j + 1's copy-in source is final now: fetch its ring
+    rN = BCAST(rN, j1 & (LPT - 1u));
+    const bool copyN = act1 && rN.x <= cost + litN;
+    const uint srcN = copyN ? j1 - ((rN.y >> 4u) & 0xFFFFu) : 0u;
+    uvec4 rsN = uvec4(0u);
+    if (copyN && OWNS(srcN)) rsN = g_B.v[srcN * TPW + ti];
 
-    if (maxl < VBR_ZP_MIN_LEN) continue;  // no subgroup operations below this point
-    const uint ic = vbr_ce_insert_code(ins);
-    const uint iext = VBR_ZP_ONE * vbr_zp_ins_extra(ic);
-    // -- backward candidates
-    uint prev = 3u;
-    if (pos >= pc.cand_base && pos < pc.cand_end) {
-      TtU2RO cv = TtU2RO(pc.cands);
-      const uint cb = (pos - pc.cand_base) * pc.K;
-      for (uint s = 0u; s < 8u && s < pc.K; ++s) {
-        const uvec2 mc = cv.v[cb + s];
+    if (maxl >= VBR_ZP_MIN_LEN) {
+      const uint ic = vbr_ce_insert_code(ins);
+      const uint iext = VBR_ZP_ONE * vbr_zp_ins_extra(ic);
+      // -- backward candidates
+      uint prev = 3u;
+      for (uint s = 0u; s < 8u; ++s) {
+        const uvec2 mc = cJ[s];
         if ((mc.x & 0x10000u) != 0u) continue;
         const uint L = min(mc.x & 0xFFFFu, maxl);
         if (L <= prev) continue;
@@ -379,40 +441,46 @@ void main() {
         const uint dpart = sc == 0u ? 0u
                          : (sc < 16u ? TDIST(sc) : TDIST(dcode & 0xFFu) + VBR_ZP_ONE * (dcode >> 8u));
         if (L > pc.max_zopfli_len) {
-          if (OWNS(j + L)) relax_seg(j, L, L, cost, ic, iext, sc, dpart, s, d, lane);
+          if (OWNS(j + L)) relax(j + L, cost + seg_cost(L, ic, iext, sc, dpart), (L << 4u) | s, d);
         } else {
           relax_seg(j, prev + 1u, L, cost, ic, iext, sc, dpart, s, d, lane);
         }
         prev = L;
       }
-    }
-    // -- dictionary
-    if (pc.dcands != 0ul) {
-      const uvec2 mc = TtU2RO(pc.dcands).v[pos];
-      const uint dl = mc.x & 0xFFFFu;
-      if ((mc.x & 0x10000u) != 0u && dl >= VBR_ZP_MIN_LEN && dl <= maxl && OWNS(j + dl)) {
-        const uint tok = vbr_zp_dict_token(mc.x, mc.y);
-        const uint d = vbr_zp_dict_distance(tok, posA, pc.window);
-        const uint dcode = vbr_zp_dist_code(d);
-        const uint lcode = (tok >> 16u) & 0x1Fu;
-        const uint c = tcd(vbr_ce_combine(ic, vbr_ce_copy_code(lcode), false)) +
-                       vbr_zp_cmd_extra_cost(ins, lcode) + TDIST(dcode & 0xFFu) +
-                       VBR_ZP_ONE * (dcode >> 8u);
-        relax(j + dl, cost + c, (dl << 4u) | VBR_ZP_CAND_DICT, tok);
+      // -- dictionary
+      {
+        const uint dl = dJ.x & 0xFFFFu;
+        if ((dJ.x & 0x10000u) != 0u && dl >= VBR_ZP_MIN_LEN && dl <= maxl && OWNS(j + dl)) {
+          const uint tok = vbr_zp_dict_token(dJ.x, dJ.y);
+          const uint d = vbr_zp_dict_distance(tok, posA, pc.window);
+          const uint dcode = vbr_zp_dist_code(d);
+          const uint lcode = (tok >> 16u) & 0x1Fu;
+          const uint c = tcd(vbr_ce_combine(ic, vbr_ce_copy_code(lcode), false)) +
+                         vbr_zp_cmd_extra_cost(ins, lcode) + TDIST(dcode & 0xFFu) +
+                         VBR_ZP_ONE * (dcode >> 8u);
+          relax(j + dl, cost + c, (dl << 4u) | VBR_ZP_CAND_DICT, tok);
+        }
+      }
+      // -- ring edges (lengths prev + 1 .. L_r, prev = max earlier L)
+      prev = 3u;
+      for (uint rp = 0u; rp < VBR_ZP_RING_PROBES; ++rp) {
+        const uint Lr = pl[rp];
+        if (Lr > prev) {
+          const uint d = ring_dist(ring, rp);
+          const uint sc = vbr_zp_short_code(d, ring.x, ring.y, ring.z, ring.w);
+          const uint dpart = sc == 0u ? 0u : (sc < 16u ? TDIST(sc) : TDIST(0u));
+          relax_seg(j, prev + 1u, Lr, cost, ic, iext, sc, dpart, VBR_ZP_CAND_RING, d, lane);
+          prev = Lr;
+        }
       }
     }
-    // -- ring edges (lengths prev + 1 .. L_r, prev = max earlier L)
-    prev = 3u;
-    for (uint rp = 0u; rp < VBR_ZP_RING_PROBES; ++rp) {
-      const uint Lr = pl[rp];
-      if (Lr > prev) {
-        const uint d = ring_dist(ring, rp);
-        const uint sc = vbr_zp_short_code(d, ring.x, ring.y, ring.z, ring.w);
-        const uint dpart = sc == 0u ? 0u : (sc < 16u ? TDIST(sc) : TDIST(0u));
-        relax_seg(j, prev + 1u, Lr, cost, ic, iext, sc, dpart, VBR_ZP_CAND_RING, d, lane);
-        prev = Lr;
-      }
-    }
+    // -- rotate the pipeline (node j + 1's record and source ring)
+    rJ = rN;
+    rsJ = BCAST(rsN, srcN & (LPT - 1u));
+    litJ = litN;
+    cur4 = cur4N;
+    for (uint s = 0u; s < 8u; ++s) cJ[s] = cN[s];
+    dJ = dN;
   }
 
   // ---- backtrack: path node src gets (edge info, edge distance) of its out-edge ------------
