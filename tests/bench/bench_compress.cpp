@@ -85,6 +85,8 @@
 //            golden lines (golden-check compares only the streams that ran). Apply the same corpus
 //            flags, --only and --match-sample* to every shard; json-batch needs all match streams
 //            (use --no-batch)
+//          --prod-dir DIR (or VBR_PROD_DIR): corpus match-v5-new = every DIR/*.json.br decompressed
+//            with libbrotli (already-packed production streams, text mode, one stream per pair)
 //          --match-filter: the match corpora keep only the streams inside --batch-range (so match-v4 +
 //            match-v5 = json-batch; use with --no-batch to skip the json-batch re-run)
 //          GPU tuning (vbr::Compressor::Options overrides for every GPU run; default = the
@@ -243,6 +245,27 @@ std::vector<Entry> load_flat(const std::string& dir) {
   std::sort(files.begin(), files.end());
   std::vector<Entry> v;
   for (const auto& f : files) v.push_back({f.filename().string(), read_file(f), {}});
+  return v;
+}
+
+// Production streams (Milestone 7 Phase C): every DIR/*.json.br, already packed ({"s","t"}) and
+// Brotli-compressed; each is decompressed with libbrotli (read-only) and compressed as one stream.
+std::vector<Entry> load_br_dir(const std::string& dir) {
+  std::vector<fs::path> files;
+  for (const auto& e : fs::directory_iterator(dir)) {
+    const std::string n = e.path().filename().string();
+    if (e.is_regular_file() && n.size() > 3 && n.compare(n.size() - 3, 3, ".br") == 0) files.push_back(e.path());
+  }
+  std::sort(files.begin(), files.end());
+  std::vector<Entry> v;
+  for (const auto& f : files) {
+    const std::vector<uint8_t> br = read_file(f);
+    auto d = vbr::oracle::decompress(br, size_t(256) << 20);
+    if (!d) throw std::runtime_error("cannot decompress " + f.string());
+    std::string name = f.filename().string();
+    name.resize(name.size() - 3);
+    v.push_back({name, std::move(*d), {}});
+  }
   return v;
 }
 
@@ -720,6 +743,7 @@ struct Opts {
   size_t max_bytes = 0;
   bool silesia = true, web = true, match = true, synthetic = false;
   std::string silesia_dir, web_dir, match_dir;
+  std::string prod_dir;  // --prod-dir DIR: *.json.br production streams (corpus match-v5-new)
   size_t match_sample = 0;
   size_t match_sample_v4 = SIZE_MAX, match_sample_v5 = SIZE_MAX;  // per-version overrides
   int mode = BROTLI_MODE_GENERIC;  // silesia / web / synthetic (match corpora: always text)
@@ -2367,6 +2391,7 @@ int run(int argc, char** argv) {
   else o.web_dir = VBR_WEB_DIR;
   if (const char* e = std::getenv("VBR_MATCH_DIR"); e && *e) o.match_dir = e;
   else o.match_dir = VBR_MATCH_DIR;
+  if (const char* e = std::getenv("VBR_PROD_DIR"); e && *e) o.prod_dir = e;
   try {
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
@@ -2376,6 +2401,7 @@ int run(int argc, char** argv) {
       else if (a == "--max-bytes" && has) o.max_bytes = std::stoull(argv[++i]);
       else if (a == "--no-silesia") o.silesia = false;
       else if (a == "--no-web") o.web = false;
+      else if (a == "--prod-dir" && has) o.prod_dir = argv[++i];
       else if (a == "--no-match") o.match = false;
       else if (a == "--synthetic") o.synthetic = true;
       else if (a == "--silesia-dir" && has) o.silesia_dir = argv[++i];
@@ -2514,6 +2540,16 @@ int run(int argc, char** argv) {
     else notes.push_back("web corpus not found at " + o.web_dir + " (skipped)");
   }
   for (Corpus& c : corpora) c.mode = o.mode;
+  if (!o.prod_dir.empty()) {
+    if (fs::is_directory(o.prod_dir, ec)) {
+      Corpus c{"match-v5-new", load_br_dir(o.prod_dir)};
+      c.distribution = true;  // one stream per match: KiB per pair + distribution tables
+      c.mode = BROTLI_MODE_TEXT;
+      corpora.push_back(std::move(c));
+    } else {
+      notes.push_back("production corpus not found at " + o.prod_dir + " (skipped)");
+    }
+  }
   // --only selecting json-batch alone keeps its source corpora (match-v4 / match-v5) whole.
   const bool only_batch = !o.only.empty() && std::string("json-batch").find(o.only) != std::string::npos &&
                           std::string("match-v4").find(o.only) == std::string::npos &&
