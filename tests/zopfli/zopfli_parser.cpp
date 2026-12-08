@@ -11,7 +11,84 @@ namespace {
 
 void grid(uint64_t groups, uint32_t& gx, uint32_t& gy) { GpuScan::grid_for(groups, gx, gy); }
 
+// zopfli_dp push of the "counters" variant (ZopfliDpPush + the counter buffer).
+struct ZopfliDpDbgPush {
+  ZopfliDpPush base;
+  uint64_t dbg;
+};
+static_assert(sizeof(ZopfliDpDbgPush) == 104);
+// ... of the "litpos" variant.
+struct ZopfliDpLitPush {
+  ZopfliDpPush base;
+  uint64_t litpos;
+};
+static_assert(sizeof(ZopfliDpLitPush) == 104);
+
 }  // namespace
+
+std::string ZopfliVariant::geo_suffix() const {
+  if (same_geometry_as_default()) return "";
+  return "_t" + std::to_string(tile) + "_w" + std::to_string(warm);
+}
+
+std::string ZopfliVariant::dp_suffix() const {
+  std::string s = geo_suffix();
+  if (ncache != 0) s += "_nc" + std::to_string(ncache);
+  if (counters) s += "_dbg";
+  if (litpos) s += "_lit";
+  return s;
+}
+
+uint32_t ZopfliVariant::region_tiles(uint32_t default_tiles) const {
+  const uint64_t r = (uint64_t(default_tiles) * VBR_ZP_TILE + tile / 2) / tile;
+  return uint32_t(std::max<uint64_t>(r, 1));
+}
+
+const ZopfliParser::VariantPipes* ZopfliParser::find_variant(const ZopfliVariant& v) const {
+  for (const VariantPipes& p : variants_) {
+    if (p.v == v) return &p;
+  }
+  return nullptr;
+}
+
+void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
+  if (v.is_default() || find_variant(v) != nullptr) return;
+  if (v.warm > v.tile || v.tile + v.warm > VBR_ZP_DOMAIN || v.tile % 4 != 0 || v.warm % 4 != 0 ||
+      (v.counters && v.litpos)) {
+    throw std::invalid_argument("ZopfliParser: unsupported variant geometry");
+  }
+  VariantPipes p;
+  p.v = v;
+  Context& ctx = *ctx_;
+  const std::string g = v.geo_suffix();
+  // create_compute_pipeline throws when the SPIR-V of a variant was not compiled.
+  // the DP variant of the same flavour as the production DP (zopfli_dp_i64* / zopfli_dp*)
+  const std::string dp = dp_int64_ ? "zopfli_dp_i64" : "zopfli_dp";
+  p.dp = ctx.create_compute_pipeline(shader_path(dp + v.dp_suffix() + ".spv"),
+                                     (v.counters || v.litpos) ? sizeof(ZopfliDpDbgPush) : sizeof(ZopfliDpPush));
+  p.seam = ctx.create_compute_pipeline(shader_path("zopfli_seam" + g + ".spv"), sizeof(ZopfliSeamPush));
+  p.final = ctx.create_compute_pipeline(shader_path("zopfli_final" + g + ".spv"), sizeof(ZopfliFinalPush));
+  p.emit = ctx.create_compute_pipeline(shader_path("zopfli_emit" + g + ".spv"), sizeof(ZopfliEmitPush));
+  p.litcopy =
+      ctx.create_compute_pipeline(shader_path("zopfli_litcopy" + g + ".spv"), sizeof(ZopfliLitcopyPush));
+  variants_.push_back(p);
+  if (v.counters && counters_.buffer == VK_NULL_HANDLE) {
+    counters_ = ctx.create_device_buffer(kZcNum * 8);
+    ctx.fill_zero(counters_);
+  }
+}
+
+void ZopfliParser::reset_counters() {
+  if (counters_.buffer != VK_NULL_HANDLE) ctx_->fill_zero(counters_);
+}
+
+void ZopfliParser::read_counters(uint64_t* out) {
+  if (counters_.buffer == VK_NULL_HANDLE) return;
+  uint32_t v[2 * kZcNum] = {};
+  ctx_->download(counters_, v, sizeof(v));
+  for (uint32_t i = 0; i < kZcNum; ++i) out[i] += uint64_t(v[2 * i]) | (uint64_t(v[2 * i + 1]) << 32);
+  ctx_->fill_zero(counters_);
+}
 
 void ZopfliParser::create_pipelines(Context& ctx) {
   // 64-bit shared atomics variant where the device has them (identical results);
@@ -31,13 +108,14 @@ void ZopfliParser::create_pipelines(Context& ctx) {
       ctx.create_compute_pipeline(shader_path("zopfli_costs.spv"), sizeof(ZopfliCostsPush));
 }
 
-std::vector<VkDeviceSize> ZopfliParser::workspace_parts(uint32_t max_n, uint32_t max_regions) {
+std::vector<VkDeviceSize> ZopfliParser::workspace_parts(uint32_t max_n, uint32_t max_regions,
+                                                        const ZopfliVariant& v) {
   max_n = std::max(max_n, 1u);
   const VkDeviceSize n1 = VkDeviceSize(max_n) + 1;
-  const VkDeviceSize nt = tiles(max_n);
+  const VkDeviceSize nt = tiles(max_n, v.tile);
   const VkDeviceSize nr = std::max(max_regions, 1u);
   return {VkDeviceSize(max_n) * 8,
-          nt * VBR_ZP_WARM * 8,
+          nt * v.warm * 8,
           nt * 16,
           n1 * 8,
           n1 * 4,
@@ -86,6 +164,10 @@ ZopfliParser::~ZopfliParser() {
   for (Pipeline* p : {&dp_, &seam_, &final_, &tokpos_, &emit_, &litcopy_, &costs_p_}) {
     ctx_->destroy_pipeline(*p);
   }
+  for (VariantPipes& v : variants_) {
+    for (Pipeline* p : {&v.dp, &v.seam, &v.final, &v.emit, &v.litcopy}) ctx_->destroy_pipeline(*p);
+  }
+  ctx_->destroy_buffer(counters_);
   for (Buffer* b : {&main_, &warm_, &join_, &fin_, &mark_, &litf_, &tokpos_b_, &hist_, &costs_}) {
     ctx_->destroy_buffer(*b);
   }
@@ -103,18 +185,23 @@ void ZopfliParser::memory_report(std::vector<std::pair<std::string, uint64_t>>& 
 
 void ZopfliParser::record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a,
                              const ZopfliWorkspace& ws) const {
-  if (a.n > ws.max_n || (a.use_costs && regions(a.n, std::max(a.region_tiles, 1u)) > ws.max_regions)) throw std::invalid_argument("ZopfliParser::record_dp: n > max_n");
+  const uint32_t T = a.variant.tile;
+  const VariantPipes* vp = a.variant.is_default() ? nullptr : find_variant(a.variant);
+  if (!a.variant.is_default() && vp == nullptr) {
+    throw std::invalid_argument("ZopfliParser::record_dp: variant not prepared");
+  }
+  if (a.n > ws.max_n || (a.use_costs && regions(a.n, std::max(a.region_tiles, 1u), T) > ws.max_regions)) throw std::invalid_argument("ZopfliParser::record_dp: n > max_n");
   if (a.K < 1 || a.K > VBR_ZP_MAX_K || a.region_tiles == 0 || a.max_zopfli_len < 4 ||
       a.max_zopfli_len > 511) {  // ring probe lengths are packed in 9 bits
     throw std::invalid_argument("ZopfliParser::record_dp: bad K / region_tiles / max_zopfli_len");
   }
-  const uint32_t tend = std::min(a.tile_end, tiles(a.n));
+  const uint32_t tend = std::min(a.tile_end, tiles(a.n, T));
   if (a.tile_begin >= tend) return;
   if ((a.abs_base & 3u) != 0 || a.back_base > a.abs_base) {
     throw std::invalid_argument("ZopfliParser::record_dp: bad abs_base / back_base");
   }
-  if (domain_begin(a.tile_begin) < a.cand_base ||
-      std::min(a.n, tend * VBR_ZP_TILE) > a.cand_end) {
+  if (domain_begin(a.tile_begin, T, a.variant.warm) < a.cand_base ||
+      std::min(a.n, tend * T) > a.cand_end) {
     throw std::invalid_argument("ZopfliParser::record_dp: candidates do not cover the tiles");
   }
   ZopfliDpPush pc{};
@@ -138,31 +225,44 @@ void ZopfliParser::record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a,
   pc.short_mask = a.short_mask;
   uint32_t gx = 0, gy = 0;
   grid(tend - a.tile_begin, gx, gy);
-  Context::cmd_dispatch(cmd, dp_, &pc, gx, gy);
+  if (vp != nullptr && a.variant.counters) {
+    const ZopfliDpDbgPush dp{pc, counters_.address};
+    Context::cmd_dispatch(cmd, vp->dp, &dp, gx, gy);
+  } else if (vp != nullptr && a.variant.litpos) {
+    if (a.litpos == 0) throw std::invalid_argument("ZopfliParser::record_dp: litpos variant without costs");
+    const ZopfliDpLitPush lp{pc, a.litpos};
+    Context::cmd_dispatch(cmd, vp->dp, &lp, gx, gy);
+  } else {
+    Context::cmd_dispatch(cmd, vp != nullptr ? vp->dp : dp_, &pc, gx, gy);
+  }
   Context::cmd_barrier(cmd);
 }
 
 void ZopfliParser::record_finish(VkCommandBuffer cmd, const ZopfliFinishArgs& a,
                                  const ZopfliWorkspace& ws) const {
   if (a.n > ws.max_n) throw std::invalid_argument("ZopfliParser::record_finish: n > max_n");
-  if (a.collect_hist && regions(a.n, std::max(a.region_tiles, 1u)) > ws.max_regions) {
+  if (a.collect_hist && regions(a.n, std::max(a.region_tiles, 1u), a.variant.tile) > ws.max_regions) {
     throw std::invalid_argument("ZopfliParser::record_finish: too many cost regions");
   }
   const uint32_t n = a.n;
-  const uint32_t nt = tiles(n);
+  const VariantPipes* vp = a.variant.same_geometry_as_default() ? nullptr : find_variant(a.variant);
+  if (!a.variant.same_geometry_as_default() && vp == nullptr) {
+    throw std::invalid_argument("ZopfliParser::record_finish: variant not prepared");
+  }
+  const uint32_t nt = tiles(n, a.variant.tile);
   uint32_t gx = 0, gy = 0;
   if (a.collect_hist) {
     Context::cmd_fill(cmd, ws.hist, 0);
   }
   if (nt > 0) {
     ZopfliSeamPush sp{ws.main.address, ws.warm.address, ws.join.address, n, nt};
-    Context::cmd_dispatch(cmd, seam_, &sp, (nt + VBR_ZP_WG - 1) / VBR_ZP_WG);
+    Context::cmd_dispatch(cmd, vp != nullptr ? vp->seam : seam_, &sp, (nt + VBR_ZP_WG - 1) / VBR_ZP_WG);
     Context::cmd_barrier(cmd);
   }
   ZopfliFinalPush fp{ws.main.address, ws.warm.address, ws.join.address, ws.fin.address,
                      ws.mark.address, ws.litf.address, n, nt};
   grid((uint64_t(n) + VBR_ZP_WG) / VBR_ZP_WG, gx, gy);  // n + 1 threads
-  Context::cmd_dispatch(cmd, final_, &fp, gx, gy);
+  Context::cmd_dispatch(cmd, vp != nullptr ? vp->final : final_, &fp, gx, gy);
   Context::cmd_barrier(cmd);
   scan_.record(cmd, ws.mark.address, ws.mark.address, uint64_t(n) + 1, ws.scan_status);
   Context::cmd_barrier(cmd);
@@ -187,20 +287,20 @@ void ZopfliParser::record_finish(VkCommandBuffer cmd, const ZopfliFinishArgs& a,
   ep.abs_base = a.abs_base;
   uint32_t ex = 0, ey = 0;
   grid((uint64_t(cap) + VBR_ZP_WG - 1) / VBR_ZP_WG, ex, ey);
-  Context::cmd_dispatch(cmd, emit_, &ep, ex, ey);
+  Context::cmd_dispatch(cmd, vp != nullptr ? vp->emit : emit_, &ep, ex, ey);
   if (n > 0) {
     ZopfliLitcopyPush lp{a.data, ws.fin.address, ws.litf.address, a.lits,
                          a.collect_hist ? ws.hist.address : 0, n, a.region_tiles};
     uint32_t lx = 0, ly = 0;
     grid((uint64_t(n) + VBR_ZP_WG - 1) / VBR_ZP_WG, lx, ly);
-    Context::cmd_dispatch(cmd, litcopy_, &lp, lx, ly);
+    Context::cmd_dispatch(cmd, vp != nullptr ? vp->litcopy : litcopy_, &lp, lx, ly);
   }
   Context::cmd_barrier(cmd);
 }
 
 void ZopfliParser::record_costs(VkCommandBuffer cmd, uint32_t n, uint32_t region_tiles,
-                                const ZopfliWorkspace& ws) const {
-  const uint32_t r = regions(n, region_tiles);
+                                const ZopfliWorkspace& ws, uint32_t tile) const {
+  const uint32_t r = regions(n, region_tiles, tile);
   if (r == 0) return;
   if (r > ws.max_regions) throw std::invalid_argument("ZopfliParser::record_costs: too many regions");
   ZopfliCostsPush cp{ws.hist.address, ws.costs.address, r, 0};

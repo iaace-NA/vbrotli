@@ -7,10 +7,18 @@
 // not be decoded in one dispatch):
 //   - Every dispatch gives each worker a work budget (DecodePush.budget, in units of roughly one
 //     literal: 1 per literal, 2 per command, 256 per meta-block header + 64 + alphabet size per
-//     prefix code + size / 2 per context map, 8 + length / 64 per back-reference, uncompressed
-//     length / 64, and in token mode 4 + 8 per step per chase). The decoder checks it only at points where its whole state is in `s` + the g_* below
-//     (a meta-block header start, a command start, a literal-loop iteration start) and sets
-//     g_suspend instead of continuing.
+//     prefix code + size / 2 per context map + 64 + size per inverse move-to-front transform
+//     + 16 per literal block type (trivial-map detection), 8 + length / 64 per back-reference,
+//     uncompressed length / 64, and in token mode 4 + 8 per step per chase). The decoder checks
+//     it only at points where its whole state is in `s` + the g_* below (a meta-block header
+//     start, the start of each context map and of each tree of the compressed header, a command
+//     start, a literal-loop iteration start, a chase yield) and sets g_suspend instead of
+//     continuing.
+//   - Work that cannot be interrupted between two such points is bounded independently of the
+//     budget (security audit): the inverse move-to-front transform of a context map runs on the
+//     whole subgroup in shared memory (dec_imtf_coop, O(256 / lanes) per entry), a Tier-2 chase
+//     runs at most VBR_T2_CHASE_STEPS steps per yield (parse_tokens.comp), one prefix code is
+//     read and built per budget check.
 //   - The worker then saves DecState + the driver / command-loop / token-sink globals into its
 //     scratch slice (DecSaved at VBR_DEC_SAVE_OFF, past the refdec layout), records the job's
 //     queue position in its control resume slot (vbr_decode_abi.h), writes the result
@@ -36,7 +44,7 @@ struct DecSaved {
   uint phase;
   uint cmd_stage;
   uint lit_rem;
-  uint x[13];  // token-mode sink state
+  uint x[32];  // token-mode sink state, statistics, header step, chase in progress
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer DecSaveBuf {
   DecSaved v;
@@ -111,6 +119,8 @@ void dec_init(uint in_size, uint out_capacity) {
   s.st_max_npostfix = 0u;
   s.st_max_ndirect = 0u;
   g_phase = DEC_PH_START;
+  g_hdr = 0u;
+  g_hdr_next = 0u;
   g_pend_kind = 0u;
   g_pend_len = 0u;
   g_cmd_stage = DEC_CMD_READ;
@@ -126,6 +136,15 @@ void dec_init(uint in_size, uint out_capacity) {
   g_pok = 3u;
   g_chase = 0u;
   g_last_tok = uvec4(0xFFFFFFFFu);
+  g_ch_on = 0u;
+  g_ch_qa = 0u;
+  g_ch_qb = 0u;
+  g_ch_pend = 0u;
+  g_ch_va = 0u;
+  g_ch_vb = 0u;
+  g_ch_na = 0u;
+  g_ch_nb = 0u;
+  g_ch_steps = 0u;
 #endif
   g_st_chases = 0u;
   g_st_hops = 0u;
@@ -157,10 +176,21 @@ void dec_save(uint64_t slice_addr) {
   sv.v.x[4] = g_p1;
   sv.v.x[5] = g_p2;
   sv.v.x[6] = g_pok;
+  sv.v.x[12] = g_ch_on;
+  sv.v.x[13] = g_ch_qa;
+  sv.v.x[14] = g_ch_qb;
+  sv.v.x[15] = g_ch_pend;
+  sv.v.x[16] = g_ch_va;
+  sv.v.x[17] = g_ch_vb;
+  sv.v.x[18] = g_ch_na;
+  sv.v.x[19] = g_ch_nb;
+  sv.v.x[20] = g_ch_steps;
 #endif
   sv.v.x[7] = g_st_chases;
   sv.v.x[8] = g_st_hops;
   sv.v.x[9] = g_st_max_hops;
+  sv.v.x[10] = g_hdr;
+  sv.v.x[11] = g_hdr_next;
 }
 
 void dec_restore(uint64_t slice_addr) {
@@ -182,10 +212,21 @@ void dec_restore(uint64_t slice_addr) {
   g_pok = sv.v.x[6];
   g_chase = 0u;
   g_last_tok = uvec4(0xFFFFFFFFu);
+  g_ch_on = sv.v.x[12];
+  g_ch_qa = sv.v.x[13];
+  g_ch_qb = sv.v.x[14];
+  g_ch_pend = sv.v.x[15];
+  g_ch_va = sv.v.x[16];
+  g_ch_vb = sv.v.x[17];
+  g_ch_na = sv.v.x[18];
+  g_ch_nb = sv.v.x[19];
+  g_ch_steps = sv.v.x[20];
 #endif
   g_st_chases = sv.v.x[7];
   g_st_hops = sv.v.x[8];
   g_st_max_hops = sv.v.x[9];
+  g_hdr = sv.v.x[10];
+  g_hdr_next = sv.v.x[11];
 }
 
 // The leader must hand control to the whole subgroup (pending copy, chase) or stop (suspend).
@@ -202,6 +243,8 @@ bool dec_yielding() {
 // the subgroup performs a pending copy / chase and calls again, or the job is suspended). Phases:
 //   HEADER   = top of the refdec's meta-block loop,
 //   COMMANDS = inside process_commands() (resumed after each yield),
+//   CHEADER  = inside the compressed meta-block header (decode_compressed_header, resumed after
+//              each IMTF yield / suspension),
 //   TAIL     = the refdec's loop tail ("if (is_last) { jump to byte boundary; break; }").
 // A failed status always ends the loop at the next iteration, exactly where the refdec breaks.
 bool dec_run() {
@@ -213,6 +256,15 @@ bool dec_run() {
   // Each iteration either finishes a phase or yields; HEADER consumes >= 2 bits per meta-block.
   for (;;) {
     if (s.status != VBR_DEC_OK) break;
+    if (g_phase == DEC_PH_CHEADER) {
+      if (!decode_compressed_header()) {
+        if (s.status != VBR_DEC_OK) break;
+        return false;  // IMTF yield or suspension (dec_yielding())
+      }
+      g_phase = DEC_PH_COMMANDS;
+      g_cmd_stage = DEC_CMD_READ;
+      continue;
+    }
     if (g_phase == DEC_PH_COMMANDS) {
       process_commands();
       if (dec_yielding()) return false;
@@ -257,10 +309,8 @@ bool dec_run() {
         copy_uncompressed_block();
         if (g_pend_len != 0u) return false;
       } else {
-        decode_compressed_header();
-        if (s.status != VBR_DEC_OK) break;
-        g_phase = DEC_PH_COMMANDS;
-        g_cmd_stage = DEC_CMD_READ;
+        g_phase = DEC_PH_CHEADER;
+        g_hdr = DEC_HS_BLOCKS;
       }
     }
   }

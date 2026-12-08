@@ -18,12 +18,15 @@
 // phase X1 of chunk c, by node 2's threads (idle until X2), off the barrier-bound phase C.
 // Every thread also keeps ins / L / P of the chunk nodes. Then thread 0 backtracks from D and
 // all threads write the path. Diagnostics: -DVBR_ZP_PROF adds per-phase realtime clocks
-// (written over main[T0 + k] when region_tiles bit 31 is set; test_zopfli --prof).
+// (written over main[T0 + k] when region_tiles bit 31 is set; test_zopfli --prof). Ablation
+// variants (vbr::ZopfliVariant, tests/zopfli/CMakeLists.txt, built from both .comp files):
+// -DVBR_ZP_TILE / _WARM / _DOMAIN geometry, -DNCACHE edges per lane, -DVBR_ZP_DBG edge counters
+// (push + dbg), -DVBR_ZP_LITPOS per-position literal costs (push + litpos).
 // Frames: positions are frame positions [0, n) (candidates, dictionary candidates, output);
 // input bytes are read at absolute position abs_base + p from pc.data (the whole input), so
 // ring probes may reach back_base bytes before the frame (a meta-block parsed on its own with
 // references into earlier blocks); dictionary distances use the absolute position.
-// Push constants (96 bytes): vbr::ZopfliDpPush.
+// Push constants (96 bytes): vbr::ZopfliDpPush (variants VBR_ZP_DBG / VBR_ZP_LITPOS: 104).
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #ifdef ZP_I64
@@ -48,6 +51,11 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ZpU
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer ZpU2WO {
   uvec2 v[];
 };
+#ifdef VBR_ZP_DBG
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ZpU32RW {
+  uint v[];
+};
+#endif
 
 layout(push_constant, std430) uniform Push {
   uint64_t data;
@@ -68,6 +76,12 @@ layout(push_constant, std430) uniform Push {
   uint abs_base;   // absolute input position of frame position 0 (data = whole input)
   uint back_base;  // references may reach this many bytes before the frame (<= abs_base)
   uint short_mask; // allowed short-copy candidates (bit idx)
+#ifdef VBR_ZP_DBG
+  uint64_t dbg;    // diagnostic variant only: uint32[2 * VBR_ZP_DBG_N] (lo, hi) edge counters
+#endif
+#ifdef VBR_ZP_LITPOS
+  uint64_t litpos; // diagnostic variant only: uint32[n] literal cost per frame position
+#endif
 } pc;
 
 // ZP_WG threads per workgroup (>= 256): LPN lanes per chunk node, PL lanes per ring probe.
@@ -80,10 +94,11 @@ layout(local_size_x = ZP_WG) in;
 
 #define NODES (VBR_ZP_DOMAIN + 4u)
 #define PF0 (2u * LPN)  // candidate prefetch threads PF0 .. PF0 + 35 (node 2's, idle during X1)
-#ifndef ZP_CACHE_EDGES
-#define ZP_CACHE_EDGES 192u
+// Edges per lane cached in registers across phases A..C (a node's first LPN * NCACHE edges;
+// further edges are recomputed by edge_at). Variants: -DNCACHE=... (vbr::ZopfliVariant::ncache).
+#ifndef NCACHE
+#define NCACHE 2u
 #endif
-#define NCACHE ((ZP_CACHE_EDGES + LPN - 1u) / LPN)  // edges per lane cached across phases A..C
 #define SHORT_EDGE 30u  // edge_at candidate of a short copy (key / info: VBR_ZP_CAND_SHORT)
 #ifdef ZP_I64
 // (copy-in cost << 32 | key) per node, relaxed with one 64-bit atomicMin (= the lexicographic
@@ -103,6 +118,14 @@ shared uint s_plen[2][4][VBR_ZP_RING_PROBES];
 shared uint s_hit[2][4];  // ring probes whose first word matched (bit r)
 shared uint s_sb[2][4][2];  // best short copy of chunk node q, length 2 + l: cost << 8 | cand
 shared uvec4 s_rg[4];       // distance ring of chunk node q
+
+#ifdef VBR_ZP_DBG
+// Diagnostic counters (ZopfliParser variant "counters"; never in the production SPIR-V), see
+// vbr::ZopfliDpCounter for the meaning of each index.
+#define VBR_ZP_DBG_N 16u
+shared uint s_dbg[VBR_ZP_DBG_N];
+shared uint s_ec[4];
+#endif
 
 // (key, cost) of an unresolved node, (final edge info | P, L) of a resolved one.
 uvec2 ck_get(uint i) {
@@ -124,6 +147,13 @@ void ck_set(uint i, uint cost, uint key) {
 uint tabv(uint i) { return (s_tab[i >> 1u] >> (16u * (i & 1u))) & 0xFFFFu; }
 
 uint dom_byte(uint j) { return (s_data[j >> 2u] >> (8u * (j & 3u))) & 0xFFu; }
+
+// Cost of the literal edge into domain node j (frame domain start a).
+#ifdef VBR_ZP_LITPOS
+#define LIT_COST(a, j) ZpU32RO(pc.litpos).v[(a) + (j) - 1u]
+#else
+#define LIT_COST(a, j) tabv(VBR_ZP_TAB_LIT + dom_byte((j) - 1u))
+#endif
 
 // Candidate prefetch, software pipelined: threads PF0 + (0..35) (argument tid = thread - PF0)
 // load (len, dist) of slot tid of chunk c into registers (pf_load) one chunk before storing them
@@ -252,6 +282,51 @@ uint edge_scan(uint b, uint q, uint maxl, uint hit, uint cap, uint want[NCACHE],
   return e0;
 }
 
+#ifdef VBR_ZP_DBG
+// Lane 0 of chunk node q: split of its ecount edges (candidates / ring / short), edges longer
+// than VBR_ZP_MAXZ_Q10 that exist only because max_zopfli_len is larger, single long edges;
+// "rounds" are LPN-edge rounds of the node's lanes (LPN = 128 at ZP_WG 512).
+void dbg_node(uint b, uint q, uint maxl, uint hit, uint cap, uint ecount) {
+  uint prev = 3u, ce = 0u, re = 0u, se = 0u, gt = 0u, lg = 0u;
+  for (uint k = 0u; k < 8u; ++k) {
+    const uint L = min(s_clen[b][q][k], maxl);
+    if (L <= prev) continue;
+    if (L > pc.max_zopfli_len) {
+      ce += 1u;
+      lg += 1u;
+    } else {
+      ce += L - prev;
+      if (L > VBR_ZP_MAXZ_Q10) gt += L - max(prev, VBR_ZP_MAXZ_Q10);
+    }
+    prev = L;
+  }
+  const uint dl = s_clen[b][q][8];
+  if (dl >= VBR_ZP_MIN_LEN && dl <= maxl) ce += 1u;
+  prev = 3u;
+  for (uint r = 0u; r < VBR_ZP_RING_PROBES; ++r) {
+    const uint L = ring_len(b, q, hit, cap, r);
+    if (L <= prev) continue;
+    re += L - prev;
+    if (L > VBR_ZP_MAXZ_Q10) gt += L - max(prev, VBR_ZP_MAXZ_Q10);
+    prev = L;
+  }
+  se = ecount - ce - re;
+  const uint rounds = (ecount + LPN - 1u) / LPN;
+  atomicAdd(s_dbg[0], 1u);
+  atomicAdd(s_dbg[1], ecount);
+  if (ecount > LPN * NCACHE) {
+    atomicAdd(s_dbg[2], 1u);
+    atomicAdd(s_dbg[3], ecount - LPN * NCACHE);
+  }
+  atomicAdd(s_dbg[6], ce);
+  atomicAdd(s_dbg[7], re);
+  atomicAdd(s_dbg[8], se);
+  atomicAdd(s_dbg[9], gt);
+  atomicAdd(s_dbg[11], lg);
+  atomicAdd(s_dbg[12u + min(rounds, 4u) - (rounds == 0u ? 0u : 1u)], rounds == 0u ? 0u : 1u);
+}
+#endif
+
 // Key candidate field of an edge_at candidate.
 uint key_cand(uint cand) {
   return cand == SHORT_EDGE ? VBR_ZP_CAND_SHORT : min(cand, VBR_ZP_CAND_RING);
@@ -362,19 +437,19 @@ void main() {
       s_dist[VBR_ZP_TAB_CMD + i] = vbr_zp_static_cmd_cost(i);
     }
     if (tid < VBR_ZP_NUM_DIST) s_dist[VBR_ZP_TAB_DIST + tid] = vbr_zp_static_dist_cost(tid);
-    if (tid < 256u) s_dist[VBR_ZP_TAB_SIZE + tid] = 0u;  // literal window histogram
+    if (tid < 256u) s_dist[VBR_ZP_TAB_LIT + tid] = 0u;  // literal window histogram (in place)
     barrier();
     const uint ws = (T0 >= VBR_ZP_LIT_MARGIN) ? T0 - VBR_ZP_LIT_MARGIN : 0u;
     const uint we = min(pc.n, T0 + VBR_ZP_TILE + VBR_ZP_LIT_MARGIN);
     for (uint w = (ws >> 2u) + tid; w < (we + 3u) >> 2u; w += ZP_WG) {
       const uint v = data32.v[(A >> 2u) + w];
       for (uint k = 0u; k < 4u; ++k) {
-        if (4u * w + k < we) atomicAdd(s_dist[VBR_ZP_TAB_SIZE + ((v >> (8u * k)) & 0xFFu)], 1u);
+        if (4u * w + k < we) atomicAdd(s_dist[VBR_ZP_TAB_LIT + ((v >> (8u * k)) & 0xFFu)], 1u);
       }
     }
     barrier();
     if (tid < 256u) {
-      s_dist[VBR_ZP_TAB_LIT + tid] = vbr_zp_static_lit_cost(we - ws, s_dist[VBR_ZP_TAB_SIZE + tid]);
+      s_dist[VBR_ZP_TAB_LIT + tid] = vbr_zp_static_lit_cost(we - ws, s_dist[VBR_ZP_TAB_LIT + tid]);
     }
   }
   barrier();
@@ -391,6 +466,9 @@ void main() {
   if (tid < 4u * VBR_ZP_RING_PROBES) s_plen[0][tid / VBR_ZP_RING_PROBES][tid % VBR_ZP_RING_PROBES] = VBR_ZP_INF;
   if (tid < 4u) s_hit[0][tid] = 0u;
   if (tid < 8u) s_sb[0][tid >> 1u][tid & 1u] = VBR_ZP_INF;
+#ifdef VBR_ZP_DBG
+  if (tid < VBR_ZP_DBG_N) s_dbg[tid] = 0u;
+#endif
   uvec2 pf = pf_load(1u, a, D, tid - PF0);
   barrier();
   PROF_T(0)
@@ -423,7 +501,7 @@ void main() {
       if (j == 0u) {
         nc[r] = 0u;
       } else {
-        const uint lit = pcost + tabv(VBR_ZP_TAB_LIT + dom_byte(j - 1u));
+        const uint lit = pcost + LIT_COST(a, j);
         const uvec2 kc = ck_get(j);
         const uint ci = kc.y;
         if (ci <= lit) {
@@ -486,7 +564,7 @@ void main() {
     for (uint r = 2u; r < 4u; ++r) {
       const uint j = c4 + r;
       if (j > D) break;
-      const uint lit = pcost + tabv(VBR_ZP_TAB_LIT + dom_byte(j - 1u));
+      const uint lit = pcost + LIT_COST(a, j);
       const uvec2 kc = ck_get(j);
       uint ci = kc.y;
       uint key = kc.x;
@@ -604,6 +682,12 @@ void main() {
       want[k] = lane + LPN * k;
     }
     ecount = edge_scan(buf, q, maxl >= 2u ? maxl : 0u, hit, cap, want, lcs);
+#ifdef VBR_ZP_DBG
+    if (lane == 0u) {
+      s_ec[q] = ecount;
+      if (maxl >= 2u) dbg_node(buf, q, maxl, hit, cap, ecount);
+    }
+#endif
     // phase A (the lane's first NCACHE edges keep (target, cost, key, dist) in registers for
     // phase C (and B); further edges are recomputed). ZP_I64: one 64-bit atomicMin on
     // (cost << 32 | key) = the lexicographic min, so phase B is not needed.
@@ -643,6 +727,15 @@ void main() {
     PROF_T(6)
     barrier();
     PROF_T(7)
+#ifdef VBR_ZP_DBG
+    if (tid == 0u) {
+      const uint mx = max(max(s_ec[0], s_ec[1]), max(s_ec[2], s_ec[3]));
+      const uint rounds = (mx + LPN - 1u) / LPN;
+      s_dbg[4] += rounds;
+      s_dbg[5] += rounds > NCACHE ? rounds - NCACHE : 0u;
+      s_dbg[10] += 1u;
+    }
+#endif
 #ifndef ZP_I64
     // phase B
     for (uint k = 0u; k < NCACHE; ++k) {
@@ -743,6 +836,14 @@ void main() {
   PROF_T(10)
   if (tid == 0u && (pc.region_tiles >> 31u) != 0u) {
     for (uint k = 0u; k < 12u && T0 + k < pc.n; ++k) mo.v[T0 + k] = unpack32(prof[k]);
+  }
+#endif
+#ifdef VBR_ZP_DBG
+  if (tid < VBR_ZP_DBG_N && s_dbg[tid] != 0u) {  // 64-bit add as (lo, hi) with carry
+    ZpU32RW g = ZpU32RW(pc.dbg);
+    const uint v = s_dbg[tid];
+    const uint old = atomicAdd(g.v[2u * tid], v);
+    if (old + v < old) atomicAdd(g.v[2u * tid + 1u], 1u);
   }
 #endif
 }

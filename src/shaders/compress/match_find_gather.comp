@@ -1,14 +1,22 @@
 // Match finder stage 1a': after the sort, gather for every sorted entry s the 8 bytes following
-// its 4-byte key: ext = LE64(data + vals[s] + 4) (bytes past the n + 8 readable ones read as 0),
-// split into ext_lo[s] / ext_hi[s]. match_find compares these in sorted order (coalesced) and only reads
-// `data` at random for matches of 12 bytes or more. 2-D grid of 256-thread workgroups.
+// its 4-byte key: ext[s] = LE64(data + vals[s] + 4) (bytes past the n + 8 readable ones read as
+// 0), stored as uvec2 (one 8-byte load per entry in match_find). match_find compares these in
+// sorted order (coalesced) and only reads `data` at random for matches of 12 bytes or more.
+// 2-D grid of 256-thread workgroups.
 //
-// Push constants (40 bytes), mirrored by vbr::MatchGatherPush:
+// Work density (scheduling hint only, never affects candidates): heavy[w] = number of entries s
+// of workgroup w (sorted entries [256 w, 256 w + 256)) that probably repeat >= 256 bytes of their
+// nearest older occurrence (the preceding entry j = vals[s - 1] has the same key and the 8 bytes
+// at offset 248 of both are equal; needs n - i >= 256). Their walks may compare long matches
+// (vbr::Compressor sizes candidate submissions by these counts).
+//
+// Push constants (48 bytes), mirrored by vbr::MatchGatherPush:
 //   0: vals    uint64  sorted uint32 positions[n]
 //   8: data    uint64  n + 8 bytes (8-byte aligned, zero padded)
-//  16: ext_lo  uint64  uint32[n]  bytes i+4 .. i+7
-//  24: ext_hi  uint64  uint32[n]  bytes i+8 .. i+11
-//  32: n  36: pad
+//  16: ext     uint64  uvec2[n] (8-byte aligned): bytes i+4 .. i+7, i+8 .. i+11
+//  24: keys    uint64  sorted uint32 keys[n]
+//  32: heavy   uint64  uint32[ceil(n / 256)]
+//  40: n  44: pad
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
@@ -18,20 +26,37 @@
 layout(push_constant, std430) uniform Push {
   uint64_t vals;
   uint64_t data;
-  uint64_t ext_lo;
-  uint64_t ext_hi;
+  uint64_t ext;
+  uint64_t keys;
+  uint64_t heavy;
   uint n;
   uint pad;
 } pc;
 
 layout(local_size_x = 256) in;
 
+shared uint l_heavy;
+
 void main() {
   const uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
   const uint s = wg * 256u + gl_LocalInvocationID.x;
-  if (s >= pc.n) return;
-  const uint i = VbrMatchU32(pc.vals).v[s];
-  const uvec2 e = unpackUint2x32(vbr_match_ld64u(VbrMatchU64(pc.data), vbr_match_nwords(pc.n), i + 4u));
-  VbrMatchU32(pc.ext_lo).v[s] = e.x;
-  VbrMatchU32(pc.ext_hi).v[s] = e.y;
+  if (wg * 256u >= pc.n) return;  // whole workgroup
+  if (gl_LocalInvocationID.x == 0u) l_heavy = 0u;
+  barrier();
+  if (s < pc.n) {
+    VbrMatchU32 vals = VbrMatchU32(pc.vals);
+    VbrMatchU64 data = VbrMatchU64(pc.data);
+    const uint nq = vbr_match_nwords(pc.n);
+    const uint i = vals.v[s];
+    VbrMatchExt(pc.ext).v[s] = unpackUint2x32(vbr_match_ld64u(data, nq, i + 4u));
+    VbrMatchU32 keys = VbrMatchU32(pc.keys);
+    if (s > 0u && pc.n - i >= 256u && keys.v[s - 1u] == keys.v[s]) {
+      const uint j = vals.v[s - 1u];  // j < i: both probes end below n
+      if (vbr_match_ld64u(data, nq, i + 248u) == vbr_match_ld64u(data, nq, j + 248u)) {
+        atomicAdd(l_heavy, 1u);
+      }
+    }
+  }
+  barrier();
+  if (gl_LocalInvocationID.x == 0u) VbrMatchU32(pc.heavy).v[wg] = l_heavy;
 }

@@ -21,10 +21,48 @@ vbr_add_shaders(TARGET zopfli_shaders SOURCES
   ${_cmp}/zopfli_litcopy.comp
   ${_cmp}/zopfli_costs.comp)
 
+# Diagnostic / ablation variants (vbr::ZopfliVariant; Milestone 7 Phase B). The production SPIR-V
+# above is untouched: the variants only add -D definitions the sources guard with #ifndef / #ifdef.
+#   geometry _t<T>_w<W> (W <= T, T + W <= 2176): zopfli_dp / seam / final / emit / litcopy + zp_tokhist
+#   zopfli_dp_nc<N>: NCACHE = N edges per lane cached across phases A..C (default 2; 128 lanes
+#     per node, so a node's first 128 * N edges)
+#   zopfli_dp_dbg / _nc<N>_dbg: edge counters (vbr::ZopfliDpCounter)
+#   zopfli_dp_lit + zp_ctxlit / zp_ctxcost: per-position (context-aware) literal cost oracle
+# Every zopfli_dp<suffix> variant also exists as zopfli_dp_i64<suffix> (64-bit shared atomics;
+# ZopfliParser picks it like the production zopfli_dp_i64.spv).
+set(_zp_variant_spvs)
+foreach(_geo "1024;128" "2048;64" "2048;32" "1920;256" "1792;384" "1536;640" "1024;1024")
+  list(GET _geo 0 _t)
+  list(GET _geo 1 _w)
+  math(EXPR _d "${_t} + ${_w}")
+  set(_defs -DVBR_ZP_TILE=${_t}u -DVBR_ZP_WARM=${_w}u -DVBR_ZP_DOMAIN=${_d}u)
+  foreach(_s zopfli_dp zopfli_dp_i64 zopfli_seam zopfli_final zopfli_emit zopfli_litcopy zp_tokhist)
+    vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_s}.comp
+                           NAME ${_s}_t${_t}_w${_w} DEFINES ${_defs})
+  endforeach()
+endforeach()
+foreach(_dp zopfli_dp zopfli_dp_i64)
+  foreach(_nc 1 3 4 6 8)
+    vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
+                           NAME ${_dp}_nc${_nc} DEFINES -DNCACHE=${_nc}u)
+  endforeach()
+  vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
+                         NAME ${_dp}_dbg DEFINES -DVBR_ZP_DBG)
+  vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
+                         NAME ${_dp}_nc6_dbg DEFINES -DNCACHE=6u -DVBR_ZP_DBG)
+  # literal-cost oracle (Compressor::Options::zopfli_litctx): per-position literal costs in the DP
+  vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
+                         NAME ${_dp}_lit DEFINES -DVBR_ZP_LITPOS)
+endforeach()
+foreach(_s zp_ctxlit zp_ctxcost)
+  vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_s}.comp NAME ${_s} DEFINES)
+endforeach()
+add_custom_target(zopfli_variant_shaders ALL DEPENDS ${_zp_variant_spvs})
+
 add_library(vbr_zopfli STATIC zopfli_parser.cpp)
 target_include_directories(vbr_zopfli PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(vbr_zopfli PUBLIC vbr_materialize vbr_host vbr_common)
-add_dependencies(vbr_zopfli zopfli_shaders)
+add_dependencies(vbr_zopfli zopfli_shaders zopfli_variant_shaders)
 target_compile_options(vbr_zopfli PRIVATE -Wall -Wextra)
 
 add_library(zopfli_ref STATIC zopfli_ref.cpp)

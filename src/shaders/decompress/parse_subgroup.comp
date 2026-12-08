@@ -25,6 +25,9 @@
 //     reported as VBR_DEC_IN_PROGRESS and resumed bit-identically by the same worker index in the
 //     next dispatch (the host re-dispatches until every job is finished), so a long stream never
 //     runs into the amdgpu compute-ring timeout.
+//   - The inverse move-to-front transform of a context map is also cooperative (DEC_PEND_IMTF,
+//     dec_metablock.glsl dec_imtf_coop), and the compressed meta-block header is resumable
+//     (security audit: bounded work per dispatch for crafted headers).
 //   - The leader keeps the context LUT and a tree-root cache in shared memory (dec_globals.glsl).
 //   - The decoder core (dec_*.glsl) is shared with parse_tokens.comp (M2 Pass 1, compiled with
 //     VBR_DEC_TOKENS); without that define it is exactly this M1 decoder.
@@ -163,8 +166,9 @@ void main() {
       }
     }
 
-    // Leader decodes until it finishes, yields a copy or suspends; the whole subgroup copies.
-    // Bounded: every copy yield produces >= 1 output byte (<= out_capacity yields).
+    // Leader decodes until it finishes, yields a copy / IMTF or suspends; the whole subgroup
+    // copies. Bounded: every copy yield produces >= 1 output byte (<= out_capacity yields), and
+    // there are <= 2 IMTF yields per meta-block header.
     uint susp = 0u;
     for (;;) {
       uint fin = 0u;
@@ -191,11 +195,14 @@ void main() {
         pdst = subgroupBroadcastFirst(pdst);
         psrc = subgroupBroadcastFirst(psrc);
         pdist = subgroupBroadcastFirst(pdist);
-        // The leader's earlier output writes become visible to the other lanes ...
+        // The leader's earlier output / scratch writes become visible to the other lanes ...
         subgroupMemoryBarrierBuffer();
         subgroupBarrier();
         const uint lim = pdst < cap ? min(plen, cap - pdst) : 0u;
-        if (pkind == DEC_PEND_BACKREF) {
+        if (pkind == DEC_PEND_IMTF) {
+          // Context map inverse move-to-front (dec_metablock.glsl), scratch[pdst, pdst + plen).
+          dec_imtf_coop(pdst, plen, rank, lanes);
+        } else if (pkind == DEC_PEND_BACKREF) {
           if (pdist >= lim) {
             for (uint k = rank; k < lim; k += lanes) g_out.b[pdst + k] = g_out.b[psrc + k];
           } else {

@@ -96,34 +96,21 @@ MatchFinder::~MatchFinder() {
 }
 
 void MatchFinder::release() {
-  ctx_->destroy_buffer(keys_a_);
-  ctx_->destroy_buffer(vals_a_);
-  ctx_->destroy_buffer(keys_b_);
-  ctx_->destroy_buffer(vals_b_);
-  ctx_->destroy_buffer(scratch_);
+  ctx_->destroy_buffer(arena_);
   capacity_ = 0;
 }
 
 void MatchFinder::memory_report(std::vector<std::pair<std::string, uint64_t>>& out,
                                 const std::string& prefix) const {
-  out.emplace_back(prefix + "keys_a", keys_a_.size);
-  out.emplace_back(prefix + "vals_a", vals_a_.size);
-  out.emplace_back(prefix + "keys_b", keys_b_.size);
-  out.emplace_back(prefix + "vals_b", vals_b_.size);
-  out.emplace_back(prefix + "sort_scratch", scratch_.size);
+  out.emplace_back(prefix + "workspace", arena_.size);
 }
 
 void MatchFinder::reserve(uint32_t n) {
   if (n > RadixSortGpu::kMaxN) throw std::invalid_argument("MatchFinder: n > 2^28");
-  if (n <= capacity_ && keys_a_.buffer != VK_NULL_HANDLE) return;
+  if (n <= capacity_ && arena_.buffer != VK_NULL_HANDLE) return;
   release();
   const uint32_t cap = std::max(n, 1u);
-  const VkDeviceSize bytes = VkDeviceSize(cap) * sizeof(uint32_t);
-  keys_a_ = ctx_->create_device_buffer(bytes);
-  vals_a_ = ctx_->create_device_buffer(bytes);
-  keys_b_ = ctx_->create_device_buffer(bytes);
-  vals_b_ = ctx_->create_device_buffer(bytes);
-  scratch_ = ctx_->create_device_buffer(RadixSortGpu::scratch_bytes(cap));
+  arena_ = ctx_->create_device_buffer(workspace_bytes(cap));
   capacity_ = cap;
 }
 
@@ -150,19 +137,13 @@ MatchFinderWorkspace MatchFinder::workspace_at(uint64_t base, uint32_t n) {
 }
 
 MatchFinderWorkspace MatchFinder::own_ws() const {
-  MatchFinderWorkspace ws;
-  ws.keys_a = keys_a_.address;
-  ws.vals_a = vals_a_.address;
-  ws.keys_b = keys_b_.address;
-  ws.vals_b = vals_b_.address;
-  ws.scratch = scratch_.address;
-  ws.capacity = capacity_;
+  MatchFinderWorkspace ws = workspace_at(arena_.address, capacity_);
   ws.sorted_in_a = sorted_in_a_;
   return ws;
 }
 
 void MatchFinder::record_index(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n) {
-  if (n > capacity_ || keys_a_.buffer == VK_NULL_HANDLE) {
+  if (n > capacity_ || arena_.buffer == VK_NULL_HANDLE) {
     throw std::invalid_argument("MatchFinder: reserve(" + std::to_string(n) + ") was not called");
   }
   MatchFinderWorkspace ws = own_ws();
@@ -193,7 +174,8 @@ void MatchFinder::record_index(VkCommandBuffer cmd, uint64_t data_addr, uint32_t
   ws.sorted_in_a = sorter_.record(cmd, sa);  // ends with a barrier
 
   // Bytes 4..11 of every sorted entry into the ping-pong buffers the sort no longer needs.
-  const MatchGatherPush gp{ws.sorted_vals(), data_addr, ws.ext_lo(), ws.ext_hi(), n, 0};
+  // RadixSortGpu::scratch_bytes(n) >= 4 * heavy_tiles(n) bytes.
+  const MatchGatherPush gp{ws.sorted_vals(), data_addr, ws.ext(), ws.sorted_keys(), ws.heavy(), n, 0};
   Context::cmd_dispatch(cmd, gather_, &gp, gx, gy);
   Context::cmd_barrier(cmd);
 }
@@ -201,16 +183,15 @@ void MatchFinder::record_index(VkCommandBuffer cmd, uint64_t data_addr, uint32_t
 void MatchFinder::record_candidates(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n,
                                     const MatchFindParams& p, uint32_t begin, uint32_t end,
                                     uint64_t out_addr, uint64_t counts_addr) {
-  if (n > capacity_ || keys_a_.buffer == VK_NULL_HANDLE) {
+  if (n > capacity_ || arena_.buffer == VK_NULL_HANDLE) {
     throw std::invalid_argument("MatchFinder: reserve(" + std::to_string(n) + ") was not called");
   }
   record_candidates(cmd, data_addr, n, p, begin, end, out_addr, counts_addr, own_ws());
 }
 
-void MatchFinder::record_candidates(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n,
-                                    const MatchFindParams& p, uint32_t begin, uint32_t end,
-                                    uint64_t out_addr, uint64_t counts_addr,
-                                    const MatchFinderWorkspace& ws) const {
+namespace {
+void check_cand_args(uint32_t n, const MatchFindParams& p, uint32_t begin, uint32_t end,
+                     uint64_t data_addr, uint64_t out_addr, const MatchFinderWorkspace& ws) {
   if (n > ws.capacity) throw std::invalid_argument("MatchFinder: workspace too small");
   if (p.K < 1 || p.K > 8) throw std::invalid_argument("MatchFinder: K must be 1..8");
   if (p.max_len > 65535) throw std::invalid_argument("MatchFinder: max_len > 65535");
@@ -218,16 +199,36 @@ void MatchFinder::record_candidates(VkCommandBuffer cmd, uint64_t data_addr, uin
   if (data_addr % 8 != 0) throw std::invalid_argument("MatchFinder: data not 8-byte aligned");
   if (begin > end || end > n) throw std::invalid_argument("MatchFinder: bad position range");
   if (out_addr % 8 != 0) throw std::invalid_argument("MatchFinder: out not 8-byte aligned");
+}
+}  // namespace
+
+void MatchFinder::record_candidates(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n,
+                                    const MatchFindParams& p, uint32_t begin, uint32_t end,
+                                    uint64_t out_addr, uint64_t counts_addr,
+                                    const MatchFinderWorkspace& ws, uint64_t cover_addr) const {
+  check_cand_args(n, p, begin, end, data_addr, out_addr, ws);
   if (begin == end) return;
+  record_candidates_sorted(cmd, data_addr, n, p, begin, end, 0, n, out_addr, ws, cover_addr);
+  record_counts(cmd, out_addr, counts_addr, end - begin, p.K);
+}
+
+void MatchFinder::record_candidates_sorted(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n,
+                                           const MatchFindParams& p, uint32_t begin, uint32_t end,
+                                           uint32_t s_begin, uint32_t s_end, uint64_t out_addr,
+                                           const MatchFinderWorkspace& ws, uint64_t cover_addr) const {
+  check_cand_args(n, p, begin, end, data_addr, out_addr, ws);
+  if (cover_addr % 4 != 0) throw std::invalid_argument("MatchFinder: cover not 4-byte aligned");
+  if (s_begin > s_end || s_end > n) throw std::invalid_argument("MatchFinder: bad sorted range");
+  if (begin == end || s_begin == s_end) return;
 
   uint32_t gx = 0, gy = 0;
-  grid_2d((n + 255) / 256, kGridX, gx, gy);
+  grid_2d((s_end - s_begin + 255) / 256, kGridX, gx, gy);
   const MatchFindPush fp{ws.sorted_keys(),
                          ws.sorted_vals(),
                          data_addr,
                          out_addr,
-                         ws.ext_lo(),
-                         ws.ext_hi(),
+                         ws.ext(),
+                         cover_addr,
                          n,
                          p.window,
                          p.max_len,
@@ -235,12 +236,19 @@ void MatchFinder::record_candidates(VkCommandBuffer cmd, uint64_t data_addr, uin
                          p.K,
                          p.min_len,
                          begin,
-                         end};
+                         end,
+                         s_begin,
+                         s_end};
   Context::cmd_dispatch(cmd, find_, &fp, gx, gy);
   Context::cmd_barrier(cmd);
+}
 
-  const MatchCountPush cp{out_addr, counts_addr, end - begin, p.K};
-  grid_2d((end - begin + 255) / 256, kGridX, gx, gy);
+void MatchFinder::record_counts(VkCommandBuffer cmd, uint64_t cands_addr, uint64_t counts_addr,
+                                uint32_t m, uint32_t K) const {
+  if (m == 0) return;
+  uint32_t gx = 0, gy = 0;
+  const MatchCountPush cp{cands_addr, counts_addr, m, K};
+  grid_2d((m + 255) / 256, kGridX, gx, gy);
   Context::cmd_dispatch(cmd, count_, &cp, gx, gy);
   Context::cmd_barrier(cmd);
 }

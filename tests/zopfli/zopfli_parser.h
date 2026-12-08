@@ -25,6 +25,64 @@
 
 namespace vbr {
 
+// Diagnostic / ablation shader variant of the parser (Milestone 7 Phase B). The default
+// (ZopfliVariant{}) is the production SPIR-V; every other combination must be one of the variants
+// tests/zopfli/CMakeLists.txt compiles (create_pipelines throws otherwise):
+//   geometry (tile, warm) != (VBR_ZP_TILE, VBR_ZP_WARM): zopfli_dp / seam / final / emit / litcopy
+//     (and the compressor's zp_tokhist) compiled with that T / W (W <= T, T + W <= 2176 for the
+//     32 KiB shared-memory limit); the host sizes warm / join / regions with it;
+//   ncache != 0: zopfli_dp with NCACHE = ncache edges per lane cached across phases A..C (else 2;
+//     a node has 128 lanes, so its first 128 * ncache edges are cached; compiled: 1, 3, 4, 6, 8);
+//   counters: zopfli_dp counting its edges into ZopfliDpCounter (64-bit) counters
+//     (ZopfliParser::read_counters);
+//   litpos: zopfli_dp_lit, literal edge cost = ZopfliDpArgs::litpos[frame position] (uint32, 1/256
+//     bit) instead of the region table (per-position / context-aware literal cost interface; the
+//     compressor's zopfli_litctx oracle fills it). Not combinable with counters.
+// Every DP variant exists in both flavours (zopfli_dp<suffix> / zopfli_dp_i64<suffix>); the parser
+// uses the flavour of its production DP (dp_int64(), VBR_ZP_NO_INT64).
+struct ZopfliVariant {
+  uint32_t tile = VBR_ZP_TILE;
+  uint32_t warm = VBR_ZP_WARM;
+  uint32_t ncache = 0;  // 0 = shader default (2)
+  bool counters = false;
+  bool litpos = false;
+  bool is_default() const {
+    return tile == VBR_ZP_TILE && warm == VBR_ZP_WARM && ncache == 0 && !counters && !litpos;
+  }
+  bool same_geometry_as_default() const { return tile == VBR_ZP_TILE && warm == VBR_ZP_WARM; }
+  bool operator==(const ZopfliVariant& o) const {
+    return tile == o.tile && warm == o.warm && ncache == o.ncache && counters == o.counters &&
+           litpos == o.litpos;
+  }
+  // SPIR-V name suffixes: geometry ("" or "_t<T>_w<W>"), zopfli_dp (+ "_nc<N>", "_dbg").
+  std::string geo_suffix() const;
+  std::string dp_suffix() const;
+  // Cost-region size in tiles of this geometry for a region of region_tiles default tiles.
+  uint32_t region_tiles(uint32_t default_tiles) const;
+};
+
+// zopfli_dp edge counters of the "counters" variant (sums over every DP node / chunk evaluated).
+// A "round" is one pass of a node's LPN = 128 lanes over its edges (64 before the 512-thread DP).
+enum ZopfliDpCounter : uint32_t {
+  kZcNodes,          // chunk nodes that relax edges (j < D)
+  kZcEdges,          // copy edges relaxed (ecount)
+  kZcOverNodes,      // nodes with ecount > 128 * NCACHE (phases B / C recompute the rest)
+  kZcOverEdges,      // edges beyond 128 * NCACHE (recomputed by edge_at in phases A, (B,) C)
+  kZcRounds,         // sum over chunks of ceil(max over the 4 nodes of ecount / 128)
+  kZcOverRounds,     // ... rounds beyond NCACHE
+  kZcCandEdges,      // backward-candidate + dictionary edges
+  kZcRingEdges,      // ring-probe edges
+  kZcShortEdges,     // short copies into the next chunk
+  kZcEdgesGt150,     // candidate / ring edges of length > 150 (exist only when max_zopfli_len > 150)
+  kZcChunks,         // chunks
+  kZcLongEdges,      // single edges of candidates longer than max_zopfli_len
+  kZcNodes1Round,    // nodes with 1..128 edges
+  kZcNodes2Rounds,   // 129..256
+  kZcNodes3Rounds,   // 257..384
+  kZcNodes4Rounds,   // > 384
+  kZcNum
+};
+
 struct ZopfliDpArgs {
   uint32_t n = 0;
   uint32_t K = 8;                 // candidate slots per position (1..8)
@@ -44,6 +102,8 @@ struct ZopfliDpArgs {
   uint32_t abs_base = 0;          // multiple of 4
   uint32_t back_base = 0;
   uint32_t short_mask = 0xFFFFFFFFu;  // allowed short-copy candidates (bit idx; 0 = none)
+  ZopfliVariant variant{};        // tile / tile_begin / tile_end are in variant.tile units
+  VkDeviceAddress litpos = 0;     // variant.litpos: uint32[n] literal cost per frame position
   VkDeviceAddress data = 0;
   VkDeviceAddress cands = 0;      // MatchCandidate[(cand_end - cand_base) * K]
   VkDeviceAddress dcands = 0;     // MatchCandidate[n] (dictionary), 0 = none
@@ -55,6 +115,7 @@ struct ZopfliFinishArgs {
   uint32_t window = (1u << 22) - 16;
   bool collect_hist = false;      // clear + accumulate the region histograms (pass 1 of q11)
   uint32_t abs_base = 0;          // absolute position of the frame (dictionary distances)
+  ZopfliVariant variant{};        // geometry of the DP that produced main / warm
   VkDeviceAddress data = 0;       // the FRAME's bytes (n + >= 8 readable), 4-byte aligned
   VkDeviceAddress tokens = 0;     // BrotliToken[token_cap(n)], 16-byte aligned
   VkDeviceAddress lits = 0;       // uint8[max(n, 1)]
@@ -79,21 +140,22 @@ class ZopfliParser {
   // Part sizes of a workspace for inputs of up to max_n bytes with up to max_regions cost
   // regions, in ZopfliWorkspace member order (main, warm, join, fin, mark, litf, tokpos, hist,
   // costs, scan_status).
-  static std::vector<VkDeviceSize> workspace_parts(uint32_t max_n, uint32_t max_regions);
+  static std::vector<VkDeviceSize> workspace_parts(uint32_t max_n, uint32_t max_regions,
+                                                  const ZopfliVariant& v = {});
   ~ZopfliParser();
   ZopfliParser(const ZopfliParser&) = delete;
   ZopfliParser& operator=(const ZopfliParser&) = delete;
 
-  static uint32_t tiles(uint32_t n) { return (n + VBR_ZP_TILE - 1) / VBR_ZP_TILE; }
-  static uint32_t regions(uint32_t n, uint32_t region_tiles) {
-    return (tiles(n) + region_tiles - 1) / region_tiles;
+  static uint32_t tiles(uint32_t n, uint32_t tile = VBR_ZP_TILE) { return (n + tile - 1) / tile; }
+  static uint32_t regions(uint32_t n, uint32_t region_tiles, uint32_t tile = VBR_ZP_TILE) {
+    return (tiles(n, tile) + region_tiles - 1) / region_tiles;
   }
   // copies (<= n / 2: short copies have 2 bytes) + split markers (<= n / 32768) + the marker
   // at n.
   static uint32_t token_cap(uint32_t n) { return n / 2 + n / VBR_ZP_SPLIT + 2; }
   // Domain of tile t: [first, second).
-  static uint32_t domain_begin(uint32_t t) {
-    return t * VBR_ZP_TILE >= VBR_ZP_WARM ? t * VBR_ZP_TILE - VBR_ZP_WARM : 0;
+  static uint32_t domain_begin(uint32_t t, uint32_t tile = VBR_ZP_TILE, uint32_t warm = VBR_ZP_WARM) {
+    return t * tile >= warm ? t * tile - warm : 0;
   }
   uint32_t max_n() const { return max_n_; }
   // True if the DP uses the 64-bit shared-atomics shader (zopfli_dp_i64.comp).
@@ -106,10 +168,18 @@ class ZopfliParser {
   void record_costs(VkCommandBuffer cmd, uint32_t n, uint32_t region_tiles) const {
     record_costs(cmd, n, region_tiles, ws_);
   }
+  // Region count for record_costs with a variant geometry: pass tile = variant.tile.
   void record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a, const ZopfliWorkspace& ws) const;
   void record_finish(VkCommandBuffer cmd, const ZopfliFinishArgs& a, const ZopfliWorkspace& ws) const;
   void record_costs(VkCommandBuffer cmd, uint32_t n, uint32_t region_tiles,
-                    const ZopfliWorkspace& ws) const;
+                    const ZopfliWorkspace& ws, uint32_t tile = VBR_ZP_TILE) const;
+
+  // Diagnostics: creates the variant's pipelines (no-op for the default / an existing one).
+  // Must be called before recording with ZopfliDpArgs / ZopfliFinishArgs::variant = v.
+  void prepare_variant(const ZopfliVariant& v);
+  // "counters" variant: zeroes the counters (synchronous) / adds them to out[kZcNum] and zeroes.
+  void reset_counters();
+  void read_counters(uint64_t* out);
 
   // Non-zero if a scan of the last executed finish hit its look-back spin limit.
   uint32_t scan_error() { return scan_.last_error(); }
@@ -125,10 +195,17 @@ class ZopfliParser {
   void memory_report(std::vector<std::pair<std::string, uint64_t>>& out, const std::string& prefix) const;
 
  private:
+  struct VariantPipes {
+    ZopfliVariant v;
+    Pipeline dp, seam, final, emit, litcopy;
+  };
   Context* ctx_;
   uint32_t max_n_;
   GpuScan scan_;
   Pipeline dp_, seam_, final_, tokpos_, emit_, litcopy_, costs_p_;
+  std::vector<VariantPipes> variants_;
+  Buffer counters_;
+  const VariantPipes* find_variant(const ZopfliVariant& v) const;
   Buffer main_, warm_, join_, fin_, mark_, litf_, tokpos_b_, hist_, costs_;
   ZopfliWorkspace ws_;  // views of the own buffers (max_n_ == 0: none)
   bool dp_int64_ = false;

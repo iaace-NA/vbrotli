@@ -69,8 +69,9 @@ static_assert(sizeof(ZpLKeysPush) == 40);
 struct ZpLMatchPush {
   uint64_t data, keys, vals, cands;
   uint32_t m, n, begin, end, window, max_len, R, K;
+  uint64_t cover;  // MatchFinder coverage distances of the block (dcands until the dictionary pass)
 };
-static_assert(sizeof(ZpLMatchPush) == 64);
+static_assert(sizeof(ZpLMatchPush) == 72);
 
 struct ZpTokHistPush {  // zp_tokhist.comp
   uint64_t tokens, lits, counts, hist;
@@ -84,6 +85,21 @@ struct ZpCalCostsPush {  // zp_calcosts.comp
   float mix;
 };
 static_assert(sizeof(ZpCalCostsPush) == 24);
+
+struct ZpCtxLitPush {  // zp_ctxlit.comp (diagnostic literal-cost oracle)
+  uint64_t tokens, lits, counts, data, lut, ch;
+  uint32_t abs_base, region_tiles, mode, pad;
+};
+static_assert(sizeof(ZpCtxLitPush) == 64);
+
+struct ZpCtxCostPush {  // zp_ctxcost.comp (diagnostic literal-cost oracle)
+  uint64_t data, lut, ch, litc;
+  uint32_t n, abs_base, region_tiles, mode;
+  float alpha;
+  uint32_t pad;
+};
+static_assert(sizeof(ZpCtxCostPush) == 56);
+constexpr uint32_t kCtxHistStride = 16708;  // uint32 per region (zp_ctxlit.comp)
 
 struct ZpMergePush {  // zp_merge.comp
   uint64_t tokens, counts;
@@ -377,10 +393,21 @@ VkDeviceSize al(VkDeviceSize x) { return (x + kAlign - 1) & ~(kAlign - 1); }
 // least one stream). Candidates run at ~12 (q10) / ~22 (q11) ms/MB on the RX 9060 XT.
 constexpr uint64_t kGroupBytes = 2u << 20;
 constexpr uint64_t kIndexGroupBytes = 16u << 20;  // match index (~0.4 ms/MB)
-// Candidates: positions are split into ranges of kCandChunk (each position's candidates depend
-// only on the index and the data, so any split is exact) and packed into submissions of
-// <= kCandSubmitBytes positions: highly repetitive data costs up to ~210 ms per MiB.
-constexpr uint32_t kCandChunk = 128u << 10;
+// Candidates: the index entries (or, for multi-block streams, the positions) are split into
+// ranges (each position's candidates depend only on the index and the data, so any split is
+// exact) and packed into submissions. Sorted-index ranges (single-block / self-contained
+// streams) are sized by ESTIMATED GPU time from the index's work density (MatchFinder heavy
+// counts per 256 sorted entries): ~(4 + R / 64) ns per ordinary entry (RX 9060 XT json-batch:
+// ~10 ns at R = 512, ~18 ns at R = 2048) and kCandHeavyNs per entry that repeats >= 256 bytes of
+// its nearest occurrence (zeros / short periods measured ~30-45 ns), <= kCandSubmitMs per
+// submission, and never more than kCandMaxEntries entries: work the density probe cannot see
+// (long matches behind short nearest ones; Phase A-lite saw up to ~210 ms per MiB on
+// repetitive web data) then still stays near 100 ms. Whole-input-index position ranges
+// (multi-block streams): <= kCandSubmitBytes positions per submission.
+constexpr double kCandSubmitMs = 25.0;
+constexpr double kCandHeavyNs = 100.0;
+constexpr uint32_t kCandMaxEntries = 512u << 10;
+double cand_entry_ns(uint32_t R) { return 4.0 + double(R) / 64.0; }
 constexpr uint64_t kCandSubmitBytes = 256u << 10;
 constexpr uint32_t kCandChunkMulti = 512u << 10;
 // DP: <= this many tiles per submission over all streams of the wave (~1 MiB of DP at q11 is
@@ -396,6 +423,8 @@ constexpr VkDeviceSize kRbTsres = kRbCtot + 256 * 64 * 4;
 constexpr VkDeviceSize kRbBlocks = kRbTsres + VkDeviceSize(kMaxJobs) * sizeof(TreeSerResult);
 constexpr VkDeviceSize kRbPerBlock = sizeof(CmdEncState) + 16 + sizeof(Q9Counts);
 static_assert(sizeof(M5AInfo) <= 64);
+// MatchFinder heavy counts of the slot's index (uint32 per 256 sorted entries) behind the blocks.
+VkDeviceSize rb_heavy_off(uint32_t nb1) { return (kRbBlocks + VkDeviceSize(nb1) * kRbPerBlock + 15) & ~VkDeviceSize(15); }
 
 // Upper bound of the compressed stream (m3_layout output) of n bytes in nb meta-blocks
 // (+ the self-contained index terms, always reserved).
@@ -411,11 +440,16 @@ struct SlotSize {
   uint32_t n_mf = 0;     // match-finder index length (whole input, or a block if self-contained)
   uint32_t lm = 0;       // long-match index length when it has its own buffer (sep)
   uint32_t regions = 0;  // zopfli cost regions (0 = no zopfli workspace)
+  uint32_t zp_tiles = 0;  // zopfli DP tiles of a block (Options::zopfli_tile geometry)
+  uint32_t zp_warm = 0;   // ... warm-up entries (tiles x warm)
+  bool litctx = false;   // Options::zopfli_litctx oracle buffers
   bool sep = false;      // index must survive across blocks: no mf-arena aliasing
   bool two_pass = false; // q11: the candidates live until the second DP pass
   bool covers(const SlotSize& o) const {
     return n >= o.n && blk >= o.blk && nb >= o.nb && n_mf >= o.n_mf && lm >= o.lm &&
-           regions >= o.regions && (sep || !o.sep) && (two_pass || !o.two_pass);
+           regions >= o.regions && zp_tiles >= o.zp_tiles && zp_warm >= o.zp_warm &&
+           (litctx || !o.litctx) &&
+           (sep || !o.sep) && (two_pass || !o.two_pass);
   }
   void merge(const SlotSize& o) {
     n = std::max(n, o.n);
@@ -424,6 +458,9 @@ struct SlotSize {
     n_mf = std::max(n_mf, o.n_mf);
     lm = std::max(lm, o.lm);
     regions = std::max(regions, o.regions);
+    zp_tiles = std::max(zp_tiles, o.zp_tiles);
+    zp_warm = std::max(zp_warm, o.zp_warm);
+    litctx = litctx || o.litctx;
     sep = sep || o.sep;
     two_pass = two_pass || o.two_pass;
   }
@@ -431,6 +468,25 @@ struct SlotSize {
 
 uint32_t blocks_of(uint32_t n, const Compressor::Options& o) {
   return (n + o.block_size - 1) / o.block_size;
+}
+
+// Ablation knobs (Options, 0 = quality default).
+ZopfliVariant zp_variant(const Compressor::Options& o) {
+  ZopfliVariant v;
+  if (o.zopfli_tile != 0) v.tile = o.zopfli_tile;
+  if (o.zopfli_warm != 0) v.warm = o.zopfli_warm;
+  v.ncache = o.zopfli_ncache;
+  v.counters = o.zopfli_counters;
+  return v;
+}
+// Cost-region size in DP tiles of the variant geometry.
+uint32_t region_tiles_of(const Compressor::Options& o) {
+  if (o.zopfli_region_tiles != 0) return o.zopfli_region_tiles;
+  return zp_variant(o).region_tiles(VBR_ZP_DEFAULT_REGION_TILES);
+}
+uint32_t dp_passes(const Compressor::Options& o) {
+  if (o.zopfli_passes != 0) return o.zopfli_passes;
+  return o.quality >= 11 ? 2u : 1u;
 }
 
 SlotSize size_for(uint32_t n, const Compressor::Options& o) {
@@ -442,14 +498,17 @@ SlotSize size_for(uint32_t n, const Compressor::Options& o) {
   z.nb = blocks_of(n, o);
   z.n_mf = sc ? std::min(z.blk, n) : n;
   z.sep = !sc && z.nb > 1;
-  z.two_pass = o.quality >= 11;
+  z.two_pass = zq && dp_passes(o) >= 2;
   const uint32_t window = (1u << o.lgwin) - 16u;
   if (zq && o.long_matches && z.sep) {
     z.lm = uint32_t(std::min<uint64_t>(n, uint64_t(window) + z.blk));
   }
   if (zq) {
-    const uint32_t rt = o.zopfli_region_tiles != 0 ? o.zopfli_region_tiles : VBR_ZP_DEFAULT_REGION_TILES;
-    z.regions = ZopfliParser::regions(z.blk, rt);
+    const ZopfliVariant v = zp_variant(o);
+    z.regions = ZopfliParser::regions(z.blk, region_tiles_of(o), v.tile);
+    z.zp_tiles = ZopfliParser::tiles(z.blk, v.tile);
+    z.zp_warm = z.zp_tiles * v.warm;
+    z.litctx = o.zopfli_litctx != 0;
   }
   return z;
 }
@@ -490,6 +549,7 @@ struct Compressor::Impl {
     Buffer mf_arena, c_arena, lk_arena, zp_mf;
     Buffer ccounts, dcands, tokens, lits;
     Buffer zp_warm, zp_join, zp_mark, zp_litf, zp_tokpos, zp_hist, zp_costs, zp_status;
+    Buffer zp_ctxh, zp_litc;  // Options::zopfli_litctx oracle only
     Buffer enc_status, m5_status;
     Buffer mode_hist, dcost, ainfo, ctot, counts, depths, codes, hres, hjobs, tsjobs, tsres, bufs;
     Buffer qcounts, metas, states, status, info, runs, result, bits;
@@ -546,6 +606,8 @@ struct Compressor::Impl {
   Pipeline p_score, p_tokfix, p_blockfin, p_layout, p_concat;
   Pipeline p_prep, p_lit, p_dparam, p_achoose, p_drewrite, p_ctxhist, p_hist, p_cmap, p_header,
       p_emit, p_emitlit, p_rleopt, p_lkeys, p_lmatch, p_zmerge, p_tokhist, p_calcosts;
+  std::vector<std::pair<std::string, Pipeline>> p_tokhist_v;  // ZopfliVariant geometries
+  Pipeline p_ctxlit, p_ctxcost;  // Options::zopfli_litctx oracle (created on first use)
   Buffer ctx_lut, blen_tab;  // shared constant tables
 
   std::vector<std::unique_ptr<Slot>> slots;
@@ -640,6 +702,42 @@ struct Compressor::Impl {
                         &p_tokhist, &p_calcosts}) {
       ctx.destroy_pipeline(*p);
     }
+    for (auto& [name, p] : p_tokhist_v) ctx.destroy_pipeline(p);
+    ctx.destroy_pipeline(p_ctxlit);
+    ctx.destroy_pipeline(p_ctxcost);
+  }
+
+  // Diagnostic ZopfliParser variant of the options: pipelines (zp + zp_tokhist geometry).
+  void prepare_variant(const Options& o) {
+    if (o.quality < 10) return;
+    const ZopfliVariant v = zp_variant(o);
+    zp.prepare_variant(v);
+    if (o.zopfli_litctx != 0) {
+      if (o.zopfli_litctx > 5 || !v.same_geometry_as_default() || v.counters) {
+        throw std::invalid_argument("Compressor: zopfli_litctx needs 1..5, the default geometry, no counters");
+      }
+      ZopfliVariant vl = v;
+      vl.litpos = true;
+      zp.prepare_variant(vl);
+      if (p_ctxlit.pipeline == VK_NULL_HANDLE) {
+        p_ctxlit = ctx.create_compute_pipeline(shader_path("zp_ctxlit.spv"), sizeof(ZpCtxLitPush));
+        p_ctxcost = ctx.create_compute_pipeline(shader_path("zp_ctxcost.spv"), sizeof(ZpCtxCostPush));
+      }
+    }
+    const std::string g = v.geo_suffix();
+    if (g.empty()) return;
+    for (const auto& [name, p] : p_tokhist_v) {
+      if (name == g) return;
+    }
+    p_tokhist_v.emplace_back(g, ctx.create_compute_pipeline(shader_path("zp_tokhist" + g + ".spv"),
+                                                            sizeof(ZpTokHistPush)));
+  }
+  const Pipeline& tokhist_for(const Options& o) const {
+    const std::string g = zp_variant(o).geo_suffix();
+    for (const auto& [name, p] : p_tokhist_v) {
+      if (name == g) return p;
+    }
+    return p_tokhist;
   }
 
   static void dispatch(VkCommandBuffer cmd, const Pipeline& p, const void* pc, uint64_t items) {
@@ -696,7 +794,11 @@ struct Compressor::Impl {
     // the post-parse arrays (the candidates are dead once the DP is done; the bit-packer entries
     // that later use that space come after the finish).
     std::vector<VkDeviceSize> zpp;
-    if (z.regions > 0) zpp = ZopfliParser::workspace_parts(blk, z.regions);
+    if (z.regions > 0) {
+      zpp = ZopfliParser::workspace_parts(blk, z.regions);
+      zpp[1] = std::max<VkDeviceSize>(zpp[1], VkDeviceSize(z.zp_warm) * 8);  // variant geometry
+      zpp[2] = std::max<VkDeviceSize>(zpp[2], VkDeviceSize(z.zp_tiles) * 16);
+    }
     const bool zp_tail = z.regions > 0 && !z.two_pass &&
                          ce_total(blk) + al(zpp[4]) + al(zpp[5]) + al(zpp[6]) <= c_bytes;
     mk("ccounts", s ? s->ccounts : dummy, VkDeviceSize(blk) + 16);
@@ -714,6 +816,10 @@ struct Compressor::Impl {
       mk("zp_hist", s ? s->zp_hist : dummy, zpp[7]);
       mk("zp_costs", s ? s->zp_costs : dummy, zpp[8]);
       mk("zp_scan_status", s ? s->zp_status : dummy, zpp[9]);
+      if (z.litctx) {
+        mk("zp_ctxh", s ? s->zp_ctxh : dummy, VkDeviceSize(z.regions) * kCtxHistStride * 4);
+        mk("zp_litc", s ? s->zp_litc : dummy, VkDeviceSize(blk) * 4 + 16);
+      }
     }
     mk("enc_scan_status", s ? s->enc_status : dummy, GpuScan::status_bytes(uint64_t(cap) + 1));
     mk("m5_scan_status", s ? s->m5_status : dummy, GpuScan::status_bytes(uint64_t(cap) + 1));
@@ -740,7 +846,8 @@ struct Compressor::Impl {
     mk("chist", s ? s->chist : dummy, 64 * 256 * 4);
     mk("desc", s ? s->desc : dummy, VBR_M5_DESC_BYTES + 4096);
     // Host readback.
-    const VkDeviceSize rb_bytes = kRbBlocks + VkDeviceSize(nb1) * kRbPerBlock;
+    const VkDeviceSize rb_bytes =
+        rb_heavy_off(nb1) + VkDeviceSize(MatchFinderWorkspace::heavy_tiles(std::max(z.n_mf, 1u))) * 4;
     total += al(rb_bytes);
     if (s != nullptr) {
       s->rb = ctx.create_host_buffer(al(rb_bytes), true);
@@ -1071,7 +1178,8 @@ struct Compressor::Impl {
   }
   struct CandItem {
     Slot* s;
-    uint32_t a, b;
+    uint32_t a, b;      // sorted: index entries [a, b); else block-relative positions [a, b)
+    bool sorted, last;  // last: the stream's final sorted range (records its count pass)
   };
   template <class F>
   void run_stage(VkCommandBuffer cmd, const std::vector<CandItem>& xs, uint32_t st, F&& rec) {
@@ -1083,6 +1191,12 @@ struct Compressor::Impl {
     if (bytes == 0) return;
     const VkBufferCopy r{src.offset + src_off, s.rb.offset + rb_off, bytes};
     Context::cmd_copy(cmd, src.buffer, s.rb.buffer, {&r, 1});
+  }
+
+  // Copies the heavy counts of s's index over n entries (after record_index) to the readback.
+  static void rb_heavy(VkCommandBuffer cmd, const Slot& s, uint32_t n) {
+    rb_copy(cmd, s.mf_arena, s.mfws.heavy() - s.mf_arena.address, s, rb_heavy_off(std::max(s.nb, 1u)),
+            VkDeviceSize(MatchFinderWorkspace::heavy_tiles(n)) * 4);
   }
 
   // Consecutive groups of ss with <= cap bytes (by key) each (>= 1 slot).
@@ -1167,7 +1281,8 @@ struct Compressor::Impl {
                           window,
                           kMaxMatchLen,
                           o.long_match_r != 0 ? o.long_match_r : kLongR,
-                          K};
+                          K,
+                          s.dcands.address};  // coverage written by the candidate pass
     Context::cmd_dispatch(cmd, p_lmatch, &lp, gx, gy);
     Context::cmd_barrier(cmd);
   }
@@ -1186,8 +1301,10 @@ struct Compressor::Impl {
     da.cand_base = 0;
     da.cand_end = s.len;
     da.window = s.window;
-    da.max_zopfli_len = o.quality >= 11 ? VBR_ZP_MAXZ_Q11 : VBR_ZP_MAXZ_Q10;
-    da.region_tiles = o.zopfli_region_tiles != 0 ? o.zopfli_region_tiles : VBR_ZP_DEFAULT_REGION_TILES;
+    da.max_zopfli_len = o.max_zopfli_len != 0 ? o.max_zopfli_len
+                                              : (o.quality >= 11 ? VBR_ZP_MAXZ_Q11 : VBR_ZP_MAXZ_Q10);
+    da.region_tiles = region_tiles_of(o);
+    da.variant = zp_variant(o);
     da.abs_base = s.bs;
     da.back_base = sc ? 0u : s.bs;
     da.short_mask = o.short_mask;
@@ -1200,7 +1317,8 @@ struct Compressor::Impl {
   ZopfliFinishArgs finish_args(const Slot& s, const Options& o) const {
     ZopfliFinishArgs fa;
     fa.n = s.len;
-    fa.region_tiles = o.zopfli_region_tiles != 0 ? o.zopfli_region_tiles : VBR_ZP_DEFAULT_REGION_TILES;
+    fa.region_tiles = region_tiles_of(o);
+    fa.variant = zp_variant(o);
     fa.window = s.window;
     fa.abs_base = s.bs;
     fa.data = s.input.address + s.bs;
@@ -1408,6 +1526,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
       submit([&](VkCommandBuffer cmd) {
         run_stage(cmd, g, kStIndex, [&](VkCommandBuffer c, Slot& s) {
           mf.record_index(c, s.input.address, s.n, s.mfws);
+          rb_heavy(c, s, s.n);
         });
       });
     }
@@ -1425,7 +1544,9 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
       s->len = s->info_h[4 * b + 1];
       s->cap = token_cap(s->len, zq);
     }
-    auto kK = [&](const Slot& s) { return k_for(s.blk); };
+    auto kK = [&](const Slot& s) {
+      return o.match_k != 0 ? std::min(o.match_k, k_for(s.blk)) : k_for(s.blk);
+    };
     auto mparams = [&](const Slot& s) {
       MatchFindParams mp;
       mp.window = s.window;
@@ -1444,25 +1565,53 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
         submit([&](VkCommandBuffer cmd) {
           run_stage(cmd, g, kStIndex, [&](VkCommandBuffer c, Slot& s) {
             mf.record_index(c, s.input.address + s.bs, s.len, s.mfws);
+            rb_heavy(c, s, s.len);
           });
         });
       }
     }
     {
-      // Block-relative position ranges [a, b) of every stream, packed into submissions.
+      // Work items packed into submissions (see kCandSubmitMs). A stream whose index covers
+      // exactly its block (self-contained, or a single-block stream) is split into ranges of its
+      // SORTED index (every thread does useful work; its count pass follows its last range), cut
+      // at 256-entry tiles by the estimated time of the index's work density; a multi-block
+      // stream's whole-input index into block-relative position ranges [a, b) (every dispatch
+      // passes over all n index entries), <= kCandSubmitBytes positions per submission.
       std::vector<std::vector<CandItem>> subs(1);
-      uint64_t acc = 0;
+      const double budget_ns = kCandSubmitMs * 1e6;
+      double acc_ns = 0;
+      uint64_t acc = 0, acc_entries = 0;
       for (Slot* s : A) {
-        // A whole-input index (multi-block stream, not self-contained) costs a pass over all n
-        // index entries per dispatch: larger ranges there (two per 1 MiB block).
-        const uint32_t chunk = (!sc && s->nb > 1) ? kCandChunkMulti : kCandChunk;
+        const bool sorted = sc || s->nb == 1;
+        if (sorted) {
+          const double entry_ns = cand_entry_ns(mparams(*s).R);
+          const auto* hv = reinterpret_cast<const uint32_t*>(s->rbp(rb_heavy_off(std::max(s->nb, 1u))));
+          const uint32_t T = MatchFinderWorkspace::kHeavyTile;
+          uint32_t a = 0;
+          for (uint32_t t = 0; t * T < s->len; ++t) {
+            const uint32_t e = std::min(s->len, (t + 1) * T), h = std::min(hv[t], e - t * T);
+            const double cost = double(e - t * T - h) * entry_ns + double(h) * kCandHeavyNs;
+            if (acc_entries > 0 && (acc_ns + cost > budget_ns || acc_entries + (e - t * T) > kCandMaxEntries)) {
+              if (t * T > a) subs.back().push_back(CandItem{s, a, t * T, true, false});
+              a = t * T;
+              subs.emplace_back();
+              acc_ns = 0;
+              acc_entries = 0;
+            }
+            acc_ns += cost;
+            acc_entries += e - t * T;
+          }
+          subs.back().push_back(CandItem{s, a, s->len, true, true});
+          continue;
+        }
+        const uint32_t chunk = kCandChunkMulti;
         for (uint32_t a = 0; a < s->len; a += chunk) {
           const uint32_t e = std::min(s->len, a + chunk);
           if (!subs.back().empty() && acc + (e - a) > kCandSubmitBytes) {
             subs.emplace_back();
             acc = 0;
           }
-          subs.back().push_back(CandItem{s, a, e});
+          subs.back().push_back(CandItem{s, a, e, false, false});
           acc += e - a;
         }
       }
@@ -1472,14 +1621,22 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
           run_stage(cmd, items, kStCands, [&](VkCommandBuffer c, const CandItem& it) {
             Slot& s = *it.s;
             const uint32_t K = kK(s);
+            // q10 / q11 long matches: the coverage distances go to dcands (free until the
+            // dictionary pass, which runs after the long-match pass).
+            const uint64_t cover = (zq && o.long_matches) ? s.dcands.address : 0;
+            if (it.sorted) {
+              // Index entries [a, b) of the block's (sc) or the whole single-block input's index.
+              const uint32_t pb = sc ? 0u : s.bs;
+              mf.record_candidates_sorted(c, s.input.address + (sc ? s.bs : 0u), sc ? s.len : s.n,
+                                          mparams(s), pb, pb + s.len, it.a, it.b, s.cands.address,
+                                          s.mfws, cover);
+              if (it.last) mf.record_counts(c, s.cands.address, s.ccounts.address, s.len, K);
+              return;
+            }
             const uint64_t out = s.cands.address + uint64_t(it.a) * K * sizeof(MatchCandidate);
             const uint64_t cnt = s.ccounts.address + it.a;
-            if (sc) {
-              mf.record_candidates(c, s.input.address + s.bs, s.len, mparams(s), it.a, it.b, out, cnt, s.mfws);
-            } else {
-              mf.record_candidates(c, s.input.address, s.n, mparams(s), s.bs + it.a, s.bs + it.b, out, cnt,
-                                   s.mfws);
-            }
+            mf.record_candidates(c, s.input.address, s.n, mparams(s), s.bs + it.a, s.bs + it.b, out, cnt,
+                                 s.mfws, cover != 0 ? cover + uint64_t(it.a) * 4 : 0);
           });
         });
       }
@@ -1547,9 +1704,9 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
                                    s.zws.hist.address, s.window, s.bs, da.region_tiles, 0};
             uint32_t gx = 0, gy = 0;
             GpuScan::grid_for((uint64_t(q9_token_cap(s.len)) + 255) / 256, gx, gy);
-            Context::cmd_dispatch(c, p_tokhist, &hp, gx, gy);
+            Context::cmd_dispatch(c, tokhist_for(o), &hp, gx, gy);
             Context::cmd_barrier(c);
-            const uint32_t nreg = ZopfliParser::regions(s.len, da.region_tiles);
+            const uint32_t nreg = ZopfliParser::regions(s.len, da.region_tiles, da.variant.tile);
             const ZpCalCostsPush cp{s.zws.hist.address, s.zws.costs.address, nreg, o.calibrate_mix};
             GpuScan::grid_for(nreg, gx, gy);
             Context::cmd_dispatch(c, p_calcosts, &cp, gx, gy);
@@ -1557,23 +1714,28 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
           });
         });
       }
-      const int passes = o.quality >= 11 ? 2 : 1;
+      const int passes = int(dp_passes(o));
+      const uint32_t T = zp_variant(o).tile;
       const uint32_t chunk = std::max<uint32_t>(
           1, std::min<uint32_t>(kDpTilesPerSubmit, kDpTilesPerWave / uint32_t(A.size())));
       uint32_t max_nt = 0;
-      for (Slot* s : A) max_nt = std::max(max_nt, ZopfliParser::tiles(s->len));
+      for (Slot* s : A) max_nt = std::max(max_nt, ZopfliParser::tiles(s->len, T));
       for (int pass = 1; pass <= passes; ++pass) {
         for (uint32_t t0 = 0; t0 < max_nt; t0 += chunk) {
           std::vector<Slot*> D;
           for (Slot* s : A) {
-            if (t0 < ZopfliParser::tiles(s->len)) D.push_back(s);
+            if (t0 < ZopfliParser::tiles(s->len, T)) D.push_back(s);
           }
           submit([&](VkCommandBuffer cmd) {
             run_stage(cmd, D, kStZopfliDp, [&](VkCommandBuffer c, Slot& s) {
               ZopfliDpArgs da = dp_args(s, kK(s), sc, o);
-              da.use_costs = pass == 2 || o.calibrate_costs;
+              da.use_costs = pass >= 2 || o.calibrate_costs;
+              if (pass >= 2 && o.zopfli_litctx != 0) {
+                da.variant.litpos = true;
+                da.litpos = s.zp_litc.address;
+              }
               da.tile_begin = t0;
-              da.tile_end = std::min(ZopfliParser::tiles(s.len), t0 + chunk);
+              da.tile_end = std::min(ZopfliParser::tiles(s.len, T), t0 + chunk);
               zp.record_dp(c, da, s.zws);
             });
           });
@@ -1588,14 +1750,32 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
             run_stage(cmd, A, kStZopfliCosts, [&](VkCommandBuffer c, Slot& s) {
               const uint32_t rt = finish_args(s, o).region_tiles;
               if (o.pass2_mix > 0.0f) {
-                const uint32_t nreg = ZopfliParser::regions(s.len, rt);
+                const uint32_t nreg = ZopfliParser::regions(s.len, rt, T);
                 const ZpCalCostsPush cp{s.zws.hist.address, s.zws.costs.address, nreg, o.pass2_mix};
                 uint32_t gx = 0, gy = 0;
                 GpuScan::grid_for(nreg, gx, gy);
                 Context::cmd_dispatch(c, p_calcosts, &cp, gx, gy);
                 Context::cmd_barrier(c);
               } else {
-                zp.record_costs(c, s.len, rt, s.zws);
+                zp.record_costs(c, s.len, rt, s.zws, T);
+              }
+              if (o.zopfli_litctx != 0) {  // diagnostic literal-cost oracle for the next pass
+                const uint32_t mode = o.zopfli_litctx - 1;
+                Context::cmd_fill(c, s.zp_ctxh, 0);
+                Context::cmd_barrier(c);
+                const ZpCtxLitPush lp{s.tokens.address, s.lits.address, finish_args(s, o).counts,
+                                      s.input.address, ctx_lut.address, s.zp_ctxh.address, s.bs, rt,
+                                      mode, 0};
+                uint32_t gx = 0, gy = 0;
+                GpuScan::grid_for((uint64_t(s.cap) + 255) / 256, gx, gy);
+                Context::cmd_dispatch(c, p_ctxlit, &lp, gx, gy);
+                Context::cmd_barrier(c);
+                const ZpCtxCostPush cp{s.input.address, ctx_lut.address, s.zp_ctxh.address,
+                                       s.zp_litc.address, s.len, s.bs, rt, mode,
+                                       o.zopfli_litctx_alpha, 0};
+                GpuScan::grid_for((uint64_t(s.len) + 255) / 256, gx, gy);
+                Context::cmd_dispatch(c, p_ctxcost, &cp, gx, gy);
+                Context::cmd_barrier(c);
               }
             });
           });
@@ -2041,6 +2221,8 @@ std::vector<std::vector<uint8_t>> Compressor::compress_batch(
     *stats = BatchStats{};
     stats->stream.assign(inputs.size(), Stats{});
   }
+  m.prepare_variant(o);
+  if (o.zopfli_counters && o.quality >= 10) m.zp.reset_counters();
   std::vector<std::vector<uint8_t>> out(inputs.size());
   // Size-sorted order; single-meta-block streams first, then multi-block ones (their own waves).
   std::vector<uint32_t> order(inputs.size());
@@ -2063,6 +2245,14 @@ std::vector<std::vector<uint8_t>> Compressor::compress_batch(
     for (size_t k = i; k < i + W; ++k) items.push_back(Impl::Item{order[k], inputs[order[k]]});
     m.run_wave(items, o, out, stats ? &stats->stream : nullptr, stats);
     i += W;
+  }
+  if (o.zopfli_counters && o.quality >= 10) {
+    static_assert(kZcNum == 16);
+    uint64_t c[kZcNum] = {};
+    m.zp.read_counters(c);
+    if (stats) {
+      for (uint32_t k = 0; k < kZcNum; ++k) stats->zp_counters[k] = c[k];
+    }
   }
   if (stats) stats->total_ms = ms_since(t0);
   return out;

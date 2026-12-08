@@ -70,7 +70,8 @@
 // length. Also holds the 1..4 symbols of a simple prefix code at words 0..3.
 #define VBR_SCR_OFF_SYMBOL_LISTS (VBR_SCR_OFF_NEXT_SYMBOL + VBR_SCR_WORDS_NEXT_SYMBOL)
 #define VBR_SCR_WORDS_SYMBOL_LISTS (16u + 704u)
-// Inverse move-to-front list (256 entries, re-initialised per context map).
+// Inverse move-to-front list (256 entries, re-initialised per context map). CPU refdec only: the
+// GPU decoder keeps it in shared memory (dec_metablock.glsl dec_imtf_coop); the region stays.
 #define VBR_SCR_OFF_MTF (VBR_SCR_OFF_SYMBOL_LISTS + VBR_SCR_WORDS_SYMBOL_LISTS)
 #define VBR_SCR_WORDS_MTF 256u
 

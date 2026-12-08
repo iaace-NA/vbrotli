@@ -148,17 +148,55 @@ void copy_uncompressed_block() {
 // Compressed meta-block header
 // ================================================================================================
 
-// libbrotli InverseMoveToFrontTransform over scratch[map, map + size).
-void inverse_move_to_front(uint map, uint size) {
-  for (uint k = 0u; k < 256u; ++k) scr_set(VBR_SCR_OFF_MTF + k, k);
-  for (uint i = 0u; i < size; ++i) {
-    uint index = scr(map + i);  // < 256
-    uint value = scr(VBR_SCR_OFF_MTF + index);
-    scr_set(map + i, value);
-    for (uint k = index; k > 0u; --k) {
-      scr_set(VBR_SCR_OFF_MTF + k, scr(VBR_SCR_OFF_MTF + k - 1u));
+// libbrotli InverseMoveToFrontTransform over scratch[map, map + size), done by the WHOLE subgroup
+// (security audit: the refdec's serial version does up to 255 shift steps per entry, i.e. ~4.2 M
+// dependent scratch accesses on one lane for a crafted 16,384-entry map, far past the dispatch time
+// bound; the leader cannot be interrupted inside it). The leader requests it with DEC_PEND_IMTF
+// (decode_context_map) and yields; every lane of the subgroup calls this with the same arguments.
+// The 256-entry MTF list lives in shared memory; lane `rank` of `lanes` owns the K = ceil(256 /
+// lanes) consecutive positions [rank * K, rank * K + K). Per entry with MTF index `index` (read
+// from a staged chunk of the map in shared memory, so the loop is uniform):
+//   value = mtf[index]; every lane reads the element just below its range (its new first
+//   element); barrier; every lane whose range starts <= index shifts its part of [1, index] up by
+//   one in place (top-down) and stores the carried element (lane 0: value) at its first position;
+//   barrier. index 0 changes nothing.
+// Cost per entry: <= K + 2 shared-memory reads / writes per lane and two subgroup barriers, i.e.
+// O(256 / lanes) instead of O(index) global-memory steps (K = 32 / 8 / 4 for 8 / 32 / 64 lanes).
+// Same values as the refdec for every map (bit-exact). The map words written by the leader are
+// read by other lanes after the caller's subgroup memory barrier; the results are written by the
+// rank-0 lane, which is the leader (subgroupElect = lowest active lane).
+shared uint s_mtf[256];
+shared uint s_mtf_idx[256];
+
+void dec_imtf_coop(uint map, uint size, uint rank, uint lanes) {
+  for (uint p = rank; p < 256u; p += lanes) s_mtf[p] = p;
+  const uint K = (256u + lanes - 1u) / lanes;
+  const uint lo = rank * K;
+  const uint hi = min(lo + K, 256u);
+  for (uint base = 0u; base < size; base += 256u) {
+    const uint n = min(256u, size - base);
+    for (uint j = rank; j < n; j += lanes) s_mtf_idx[j] = scr(map + base + j) & 0xFFu;
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint j = 0u; j < n; ++j) {
+      const uint index = s_mtf_idx[j];  // < 256, the same on every lane
+      const uint value = s_mtf[index];
+      if (index != 0u) {
+        const bool mine = lo <= index;  // my range intersects [0, index]
+        const uint carry = lo == 0u ? value : (mine ? s_mtf[lo - 1u] : 0u);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        if (mine) {
+          for (uint p = min(hi - 1u, index); p > lo; --p) s_mtf[p] = s_mtf[p - 1u];
+          s_mtf[lo] = carry;
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+      }
+      if (rank == 0u) scr_set(map + base + j, value);
     }
-    scr_set(VBR_SCR_OFF_MTF, value);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();  // every lane is done with s_mtf_idx before the next chunk is staged
   }
 }
 
@@ -211,23 +249,15 @@ uint decode_context_map(uint map, uint size) {
       i += reps;
     }
   }
-  if (br_read(1u) != 0u) {  // IMTF
-    inverse_move_to_front(map, size);
+  if (br_read(1u) != 0u) {  // IMTF: yield; the whole subgroup transforms the map (dec_imtf_coop)
+    g_pend_kind = DEC_PEND_IMTF;
+    g_pend_dst = map;
+    g_pend_src = 0u;
+    g_pend_len = size;
+    g_pend_dist = 0u;
+    g_budget -= min(g_budget, VBR_DEC_IMTF_UNITS(size));  // dispatch work budget
   }
   return num_trees;
-}
-
-// libbrotli HuffmanTreeGroupDecode: num_trees codes packed into scratch [codes, codes_end);
-// the root offset of tree i goes to scratch[roots + i].
-void decode_tree_group(uint alphabet_size, uint num_trees, uint roots, uint codes,
-                       uint codes_end) {
-  uint next = codes;
-  for (uint i = 0u; i < num_trees; ++i) {
-    uint size = read_huffman_code(alphabet_size, alphabet_size, next, codes_end);
-    if (s.status != VBR_DEC_OK) return;
-    scr_set(roots + i, next);
-    next += size;
-  }
 }
 
 // libbrotli DetectTrivialLiteralBlockTypes.
@@ -270,74 +300,136 @@ uint lit_tree_of_context(uint context) {
   return tree;
 }
 
-// Everything between MLEN / ISUNCOMPRESSED and the first command (RFC 7932 section 9.2).
-// Same reads in the same order as the refdec; the repeated calls of the big prefix-code readers
-// are folded into [[dont_unroll]] loops so the GPU compiler (which inlines every function)
-// instantiates read_huffman_code three times instead of eleven.
-void decode_compressed_header() {
-  [[dont_unroll]] for (uint t = 0u; t < 3u; ++t) {
-    uint n = decode_var_len_uint8() + 1u;  // NBLTYPES
-    if (s.status != VBR_DEC_OK) return;
-    s.num_block_types[t] = n;
-    if (n < 2u) continue;
-    uint type_tree = VBR_SCR_OFF_BTYPE_TREES + t * VBR_REFDEC_BTYPE_TREE_WORDS;
-    uint len_tree = VBR_SCR_OFF_BLEN_TREES + t * VBR_REFDEC_BLEN_TREE_WORDS;
-    // j = 0: block type code (n + 2 symbols), j = 1: block length code (26 symbols).
-    [[dont_unroll]] for (uint j = 0u; j < 2u; ++j) {
-      uint alphabet = j == 0u ? n + 2u : 26u;
-      uint root = j == 0u ? type_tree : len_tree;
-      uint words = j == 0u ? VBR_REFDEC_BTYPE_TREE_WORDS : VBR_REFDEC_BLEN_TREE_WORDS;
-      read_huffman_code(alphabet, alphabet, root, root + words);
-      if (s.status != VBR_DEC_OK) return;
+// Resumable steps of decode_compressed_header (g_hdr bits 0..3).
+#define DEC_HS_BLOCKS 0u     // NBLTYPES / block codes / first block lengths, NPOSTFIX / NDIRECT,
+                             // context modes
+#define DEC_HS_LIT_CMAP 1u   // literal context map
+#define DEC_HS_DIST_CMAP 2u  // distance context map
+#define DEC_HS_TREES 3u      // tree groups: group (bits 4..5) and tree index (bits 8..16)
+
+// Tree group g (0 = literal, 1 = insert&copy, 2 = distance): alphabet, tree count, root table,
+// code region.
+uint tree_group_alphabet(uint g) {
+  return g == 0u ? 256u : (g == 1u ? 704u : s.dist_alphabet_size);
+}
+uint tree_group_count(uint g) {
+  return g == 0u ? s.num_lit_trees : (g == 1u ? s.num_block_types[1] : s.num_dist_trees);
+}
+uint tree_group_roots(uint g) {
+  return g == 0u ? VBR_SCR_OFF_HTREE_LIT : (g == 1u ? VBR_SCR_OFF_HTREE_CMD : VBR_SCR_OFF_HTREE_DIST);
+}
+uint tree_group_codes(uint g) {
+  return g == 0u ? VBR_SCR_OFF_LIT_CODES : (g == 1u ? VBR_SCR_OFF_CMD_CODES : VBR_SCR_OFF_DIST_CODES);
+}
+uint tree_group_codes_end(uint g) {
+  return g == 0u ? VBR_SCR_OFF_LIT_CODES + VBR_SCR_WORDS_LIT_CODES
+                 : (g == 1u ? VBR_SCR_OFF_CMD_CODES + VBR_SCR_WORDS_CMD_CODES
+                            : VBR_SCR_OFF_DIST_CODES + VBR_SCR_WORDS_DIST_CODES);
+}
+
+// Everything between MLEN / ISUNCOMPRESSED and the first command (RFC 7932 section 9.2). Same
+// reads in the same order as the refdec, but resumable (security audit: a crafted header with 256
+// block types and 3 x 256 complex prefix codes is far more work than one dispatch should do):
+//   - the two context maps' inverse move-to-front transforms are yields (DEC_PEND_IMTF) to the
+//     whole subgroup;
+//   - the dispatch work budget is checked before each context map and before every tree of the
+//     tree groups (all state is then in `s`, g_hdr / g_hdr_next and the scratch tables), so the
+//     header can be suspended there and resumed in the next dispatch.
+// Called with g_hdr = DEC_HS_BLOCKS at the start of the header, and again after every yield.
+// Returns true when the header is complete; false when it failed, yielded or suspended.
+// The repeated calls of the big prefix-code readers stay folded into [[dont_unroll]] loops / one
+// call site each so the GPU compiler (which inlines every function) instantiates
+// read_huffman_code three times instead of eleven.
+bool decode_compressed_header() {
+  [[dont_unroll]] for (;;) {
+    if (s.status != VBR_DEC_OK) return false;
+    const uint step = g_hdr & 0xFu;
+    if (step == DEC_HS_BLOCKS) {
+      [[dont_unroll]] for (uint t = 0u; t < 3u; ++t) {
+        uint n = decode_var_len_uint8() + 1u;  // NBLTYPES
+        if (s.status != VBR_DEC_OK) return false;
+        s.num_block_types[t] = n;
+        if (n < 2u) continue;
+        uint type_tree = VBR_SCR_OFF_BTYPE_TREES + t * VBR_REFDEC_BTYPE_TREE_WORDS;
+        uint len_tree = VBR_SCR_OFF_BLEN_TREES + t * VBR_REFDEC_BLEN_TREE_WORDS;
+        // j = 0: block type code (n + 2 symbols), j = 1: block length code (26 symbols).
+        [[dont_unroll]] for (uint j = 0u; j < 2u; ++j) {
+          uint alphabet = j == 0u ? n + 2u : 26u;
+          uint root = j == 0u ? type_tree : len_tree;
+          uint words = j == 0u ? VBR_REFDEC_BTYPE_TREE_WORDS : VBR_REFDEC_BLEN_TREE_WORDS;
+          read_huffman_code(alphabet, alphabet, root, root + words);
+          if (s.status != VBR_DEC_OK) return false;
+        }
+        s.block_length[t] = read_block_length(len_tree);
+        if (s.status != VBR_DEC_OK) return false;
+      }
+
+      uint bits = br_read(6u);
+      s.npostfix = bits & 3u;
+      s.ndirect = (bits >> 2) << s.npostfix;
+      for (uint bt = 0u; bt < s.num_block_types[0]; ++bt) {
+        scr_set(VBR_SCR_OFF_CONTEXT_MODES + bt, br_read(2u));
+      }
+      if (s.status != VBR_DEC_OK) return false;
+      g_hdr = DEC_HS_LIT_CMAP;
+      continue;
     }
-    s.block_length[t] = read_block_length(len_tree);
-    if (s.status != VBR_DEC_OK) return;
-  }
-
-  uint bits = br_read(6u);
-  s.npostfix = bits & 3u;
-  s.ndirect = (bits >> 2) << s.npostfix;
-  for (uint bt = 0u; bt < s.num_block_types[0]; ++bt) {
-    scr_set(VBR_SCR_OFF_CONTEXT_MODES + bt, br_read(2u));
-  }
-  if (s.status != VBR_DEC_OK) return;
-
-  // m = 0: literal context map, m = 1: distance context map. (The refdec runs
-  // detect_trivial_literal_block_types and sets dist_alphabet_size between the two maps; both
-  // read no bits and only feed later steps, so they follow the loop here.)
-  [[dont_unroll]] for (uint m = 0u; m < 2u; ++m) {
-    uint map = m == 0u ? VBR_SCR_OFF_LIT_CMAP : VBR_SCR_OFF_DIST_CMAP;
-    uint size = m == 0u ? s.num_block_types[0] << 6 : s.num_block_types[2] << 2;
-    uint num_trees = decode_context_map(map, size);
-    if (s.status != VBR_DEC_OK) return;
-    if (m == 0u) {
-      s.num_lit_trees = num_trees;
-    } else {
-      s.num_dist_trees = num_trees;
+    if (step == DEC_HS_LIT_CMAP || step == DEC_HS_DIST_CMAP) {
+      if (g_budget == 0u) {
+        g_suspend = 1u;
+        return false;
+      }
+      // The refdec runs detect_trivial_literal_block_types and sets dist_alphabet_size between
+      // the two maps; both read no bits and only feed later steps, so they follow the distance
+      // map's decode here (the literal map's IMTF yield has completed by then).
+      const bool lit = step == DEC_HS_LIT_CMAP;
+      uint map = lit ? VBR_SCR_OFF_LIT_CMAP : VBR_SCR_OFF_DIST_CMAP;
+      uint size = lit ? s.num_block_types[0] << 6 : s.num_block_types[2] << 2;
+      uint num_trees = decode_context_map(map, size);
+      if (s.status != VBR_DEC_OK) return false;
+      if (lit) {
+        s.num_lit_trees = num_trees;
+        g_hdr = DEC_HS_DIST_CMAP;
+      } else {
+        s.num_dist_trees = num_trees;
+        detect_trivial_literal_block_types();
+        g_budget -= min(g_budget, s.num_block_types[0] << 4);
+        s.dist_alphabet_size = 16u + s.ndirect + (24u << (s.npostfix + 1u));
+        g_hdr = DEC_HS_TREES;
+        g_hdr_next = tree_group_codes(0u);
+      }
+      if (g_pend_len != 0u) return false;  // yield: the subgroup runs the IMTF of this map
+      continue;
     }
-  }
-  detect_trivial_literal_block_types();
-  s.dist_alphabet_size = 16u + s.ndirect + (24u << (s.npostfix + 1u));
-
-  // g = 0: literal trees, 1: insert&copy trees, 2: distance trees.
-  [[dont_unroll]] for (uint g = 0u; g < 3u; ++g) {
-    uint alphabet = g == 0u ? 256u : (g == 1u ? 704u : s.dist_alphabet_size);
-    uint num_trees = g == 0u ? s.num_lit_trees : (g == 1u ? s.num_block_types[1] : s.num_dist_trees);
-    uint roots = g == 0u ? VBR_SCR_OFF_HTREE_LIT
-                         : (g == 1u ? VBR_SCR_OFF_HTREE_CMD : VBR_SCR_OFF_HTREE_DIST);
-    uint codes = g == 0u ? VBR_SCR_OFF_LIT_CODES
-                         : (g == 1u ? VBR_SCR_OFF_CMD_CODES : VBR_SCR_OFF_DIST_CODES);
-    uint codes_end = g == 0u ? VBR_SCR_OFF_LIT_CODES + VBR_SCR_WORDS_LIT_CODES
-                             : (g == 1u ? VBR_SCR_OFF_CMD_CODES + VBR_SCR_WORDS_CMD_CODES
-                                        : VBR_SCR_OFF_DIST_CODES + VBR_SCR_WORDS_DIST_CODES);
-    decode_tree_group(alphabet, num_trees, roots, codes, codes_end);
-    if (s.status != VBR_DEC_OK) return;
+    // DEC_HS_TREES
+    uint g = (g_hdr >> 4) & 3u;
+    uint i = g_hdr >> 8;
+    if (g == 3u) break;
+    if (i >= tree_group_count(g)) {
+      g += 1u;
+      g_hdr = DEC_HS_TREES | (g << 4);
+      if (g < 3u) g_hdr_next = tree_group_codes(g);
+      continue;
+    }
+    if (g_budget == 0u) {
+      g_suspend = 1u;
+      return false;
+    }
+    // libbrotli HuffmanTreeGroupDecode, one tree: packed into scratch [codes, codes_end); the root
+    // offset of tree i goes to scratch[roots + i].
+    uint alphabet = tree_group_alphabet(g);
+    uint size = read_huffman_code(alphabet, alphabet, g_hdr_next, tree_group_codes_end(g));
+    if (s.status != VBR_DEC_OK) return false;
+    scr_set(tree_group_roots(g) + i, g_hdr_next);
+    g_hdr_next += size;
+    g_hdr = DEC_HS_TREES | (g << 4) | ((i + 1u) << 8);
   }
 
   // libbrotli BROTLI_STATE_BEFORE_COMPRESSED_METABLOCK_BODY.
   prepare_literal_decoding();
   s.dist_cmap_off = VBR_SCR_OFF_DIST_CMAP;
   s.cmd_tree = scr(VBR_SCR_OFF_HTREE_CMD);
+  return true;
 }
 
 #endif  // VBR_DEC_METABLOCK_GLSL

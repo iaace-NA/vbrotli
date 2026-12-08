@@ -89,8 +89,9 @@ static_assert(sizeof(ZpLKeysPush) == 40);
 struct ZpLMatchPush {
   uint64_t data, keys, vals, cands;
   uint32_t m, n, begin, end, window, max_len, R, K;
+  uint64_t cover;  // 0: no MatchFinder coverage skip
 };
-static_assert(sizeof(ZpLMatchPush) == 64);
+static_assert(sizeof(ZpLMatchPush) == 72);
 struct ZpTokHistPush {
   uint64_t tokens, lits, counts, hist;
   uint32_t window, abs_base, region_tiles, pad;
@@ -763,7 +764,7 @@ class Probe {
     const bool in_a = s.mf->sorter().record(cmd, ra);
     const ZpLMatchPush lp{s.input.address, in_a ? s.lk_a.address : s.lk_b.address,
                           in_a ? s.lv_a.address : s.lv_b.address, s.cands.address, m, n, 0, n,
-                          window, kMaxMatchLen, kLongR, kK};
+                          window, kMaxMatchLen, kLongR, kK, 0};
     Context::cmd_dispatch(cmd, p_lmatch_, &lp, gx, gy);
     Context::cmd_barrier(cmd);
   }

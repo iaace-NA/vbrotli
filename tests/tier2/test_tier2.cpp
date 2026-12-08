@@ -16,6 +16,13 @@
 //   5. throughput: one big stream (dickens prefix, --big-mib, default 8) at q5 / q9 / q11:
 //                 Pass 1 MB/s (GPU timestamps, one subgroup) vs M1 MB/s, Pass 2 GB/s (exact token
 //                 count, median of 5) and Pass 2 inside the pipeline (with region padding).
+//   6. crafted (tests/decode/crafted.h; security audit): maximal IMTF context maps at several
+//                 NTREES / RLEMAX settings, the most expensive meta-block header and a long copy
+//                 chain (one Tier-2 chase of copies / 2 steps). Tier-2 == M1 == refdec == libbrotli;
+//                 each stream also alone (default budget, then budget 61 for small streams) with
+//                 its longest single submission. --crafted-only (only this suite),
+//                 --crafted-types T (default 256), --crafted-chase N (default 1048576, 0 = none),
+//                 --crafted-filter S.
 // Suites 1-3 run for the device default subgroup size; the official vectors + corrupt suite also
 // for 32 and 64 when supported (--sg-all: everything). Passing also requires 0 validation errors.
 // Diagnostics: --skip-valid (skip the official+random batch), --each (decode every valid /
@@ -27,6 +34,7 @@
 #include "brotli_oracle.h"
 #include "brotli_refdec.h"
 #include "corpus.h"
+#include "crafted.h"
 #include "gpu_tables.h"
 #include "rfc7932_consts.h"
 #include "rfc7932_tables.h"
@@ -154,7 +162,13 @@ std::string check(const Item& it, const vbr::Tier2Output& t2, const vbr::BatchOu
   if (t2.bytes != m1.bytes) {
     size_t k = 0;
     while (k < t2.bytes.size() && k < m1.bytes.size() && t2.bytes[k] == m1.bytes[k]) ++k;
-    return "bytes differ from M1 at " + std::to_string(k) + " of " + std::to_string(t2.bytes.size());
+    std::string who;
+    if (it.has_ref) {
+      who = std::string(" (tier2 ") + (t2.bytes == it.ref_out ? "==" : "!=") + " refdec, m1 " +
+            (m1.bytes == it.ref_out ? "==" : "!=") + " refdec)";
+    }
+    return "bytes differ from M1 at " + std::to_string(k) + " of " +
+           std::to_string(t2.bytes.size()) + who;
   }
   if (it.has_ref && t2.bytes != it.ref_out) return "bytes differ from refdec";
   if (it.valid) {
@@ -309,7 +323,9 @@ const char* kSilesia[] = {"dickens", "mozilla", "mr", "nci", "ooffice", "osdb",
 int run(vbr::Context& ctx, int argc, char** argv) {
   size_t count = 1000, corrupt = 400, silesia_mib = 1, big_mib = 8, concat_mib = 64;
   uint64_t seed = 1;
-  bool sg_all = false, skip_valid = false, each = false;
+  bool sg_all = false, skip_valid = false, each = false, crafted_only = false;
+  uint32_t crafted_types = 256, crafted_chase = 1u << 20;
+  std::string crafted_filter;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--count" && i + 1 < argc) count = std::stoull(argv[++i]);
@@ -321,6 +337,10 @@ int run(vbr::Context& ctx, int argc, char** argv) {
     else if (a == "--sg-all") sg_all = true;
     else if (a == "--skip-valid") skip_valid = true;  // diagnostics: skip the random/official batch
     else if (a == "--each") each = true;              // diagnostics: one stream per decode call
+    else if (a == "--crafted-only") crafted_only = true;
+    else if (a == "--crafted-types" && i + 1 < argc) crafted_types = std::stoul(argv[++i]);
+    else if (a == "--crafted-chase" && i + 1 < argc) crafted_chase = std::stoul(argv[++i]);
+    else if (a == "--crafted-filter" && i + 1 < argc) crafted_filter = argv[++i];
     else {
       std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
       return 2;
@@ -344,11 +364,18 @@ int run(vbr::Context& ctx, int argc, char** argv) {
   tables.prefix_lut_addr = lut_buf.address;
 
   Totals tot;
+  if (crafted_only) {
+    count = corrupt = silesia_mib = big_mib = concat_mib = 0;
+    skip_valid = true;
+  }
   // ---- corpora ---------------------------------------------------------------------------------
   auto t0 = Clock::now();
-  std::vector<vbr::corpus::Case> cases = vbr::corpus::testdata_cases(VBR_BROTLI_TESTDATA_DIR);
+  std::vector<vbr::corpus::Case> cases;
+  if (!crafted_only) cases = vbr::corpus::testdata_cases(VBR_BROTLI_TESTDATA_DIR);
   const size_t n_official = cases.size();
-  for (auto& c : vbr::corpus::random_cases(seed, count)) cases.push_back(std::move(c));
+  if (count != 0) {
+    for (auto& c : vbr::corpus::random_cases(seed, count)) cases.push_back(std::move(c));
+  }
   std::vector<Item> official, valid;
   {
     std::vector<Item> all(cases.size());
@@ -416,7 +443,7 @@ int run(vbr::Context& ctx, int argc, char** argv) {
       bad.push_back(std::move(it));
     }
     size_t placed = 0;
-    for (size_t i = 0; i < cases.size() && placed < 24; i += 7) {
+    for (size_t i = 0; i < cases.size() && placed < 24 && corrupt != 0; i += 7) {
       if (cases[i].original.size() < 2) continue;
       Item it;
       it.name = cases[i].name + "/overflow";
@@ -431,7 +458,7 @@ int run(vbr::Context& ctx, int argc, char** argv) {
   // Adversarial streams.
   t0 = Clock::now();
   std::vector<Item> adv;
-  {
+  if (!crafted_only) {
     struct Gen { std::string name; std::vector<uint8_t> data; };
     std::vector<Gen> gens;
     gens.push_back({"deepchain-2500x120", deep_chain(seed + 11, 2500, 120)});
@@ -452,6 +479,23 @@ int run(vbr::Context& ctx, int argc, char** argv) {
     });
   }
   std::printf("adversarial: %zu streams prepared in %.1f s\n", adv.size(), secs_since(t0));
+
+  // Crafted streams (suite 6).
+  t0 = Clock::now();
+  std::vector<Item> crafted;
+  for (auto& c : vbr::crafted::standard_set(crafted_types, crafted_chase)) {
+    if (!crafted_filter.empty() && c.name.find(crafted_filter) == std::string::npos) continue;
+    Item it;
+    it.name = c.name;
+    it.compressed = std::move(c.compressed);
+    it.original = std::move(c.expected);
+    it.cap = static_cast<uint32_t>(it.original.size());
+    it.valid = true;
+    crafted.push_back(std::move(it));
+  }
+  parallel_for(crafted.size(), [&](size_t i) { run_refdec(crafted[i]); });
+  std::printf("crafted: %zu streams (types <= %u, chase copies %u) prepared in %.1f s\n",
+              crafted.size(), crafted_types, crafted_chase, secs_since(t0));
 
   for (const uint32_t sg : {0u, 32u, 64u}) {
     if (sg != 0 && (sg < info.min_subgroup_size || sg > info.max_subgroup_size)) {
@@ -484,15 +528,53 @@ int run(vbr::Context& ctx, int argc, char** argv) {
     if (full) {
       if (!skip_valid) run_suite(t2, m1, valid, "valid", tot);
       if (!silesia.empty()) run_suite(t2, m1, silesia, "silesia", tot);
-      run_suite(t2, m1, adv, "adversarial", tot);
-    } else {
+      if (!adv.empty()) run_suite(t2, m1, adv, "adversarial", tot);
+    } else if (!official.empty()) {
       run_suite(t2, m1, official, "official", tot);
     }
-    run_suite(t2, m1, bad, "corrupt", tot, true);
+    if (!crafted.empty()) {
+      // Suite 6: one batch, then every stream alone (default budget; budget 61 for small streams,
+      // which suspends at every resumable point), with the longest single submission.
+      run_suite(t2, m1, crafted, "crafted", tot);
+      vbr::Tier2Decoder::Options ot = o;
+      ot.budget = 61;
+      vbr::Tier2Decoder t2tiny(ctx, tables, ot);
+      vbr::BatchDecoder m1tiny(ctx, tables, vbr::shader_path("parse_subgroup.spv"), sg, 0, 61);
+      double worst_t2 = 0.0, worst_m1 = 0.0;
+      for (const Item& it : crafted) {
+        for (int b = 0; b < 2; ++b) {
+          if (b == 1 && it.original.size() > (256u << 10)) continue;
+          std::vector<vbr::BatchInput> in{{it.compressed, it.cap}};
+          vbr::Tier2Stats ts;
+          vbr::BatchStats ms;
+          std::vector<vbr::Tier2Output> a = (b == 0 ? t2 : t2tiny).decode(in, &ts);
+          std::vector<vbr::BatchOutput> bo = (b == 0 ? m1 : m1tiny).decode(in, &ms);
+          const std::string e = check(it, a[0], bo[0]);
+          if (!e.empty()) {
+            ++tot.errors;
+            std::fprintf(stderr, "MISMATCH crafted%s [%s]: %s\n", b ? "-tiny" : "",
+                         it.name.c_str(), e.c_str());
+          }
+          std::printf("    crafted %-28s %s %8zu B -> %9zu B: %s; tier2 %5u dispatches, longest "
+                      "%8.2f ms, chases %u (steps %u, max %u); m1 %5u dispatches, longest %8.2f ms\n",
+                      it.name.c_str(), b ? "budget 61 " : "budget def", it.compressed.size(),
+                      it.original.size(), e.empty() ? "ok" : e.c_str(), ts.dispatches,
+                      ts.max_dispatch_ms, a[0].chases, a[0].chase_steps, a[0].max_chase_steps,
+                      ms.dispatches, ms.max_dispatch_ms);
+          if (b == 0) {
+            worst_t2 = std::max(worst_t2, ts.max_dispatch_ms);
+            worst_m1 = std::max(worst_m1, ms.max_dispatch_ms);
+          }
+        }
+      }
+      std::printf("    crafted: longest single submission tier2 %.2f ms, m1 %.2f ms\n", worst_t2,
+                  worst_m1);
+    }
+    if (!bad.empty()) run_suite(t2, m1, bad, "corrupt", tot, true);
   }
 
   // ---- adversarial details (one stream per decode: tokens downloadable) -------------------------
-  {
+  if (!adv.empty()) {
     std::printf("--- adversarial chain depths (Tier-2 tokens) ---\n");
     vbr::Tier2Decoder t2(ctx, tables);
     uint32_t best_depth = 0;
@@ -530,7 +612,7 @@ int run(vbr::Context& ctx, int argc, char** argv) {
                 vbr::BatchDecoder::kDefaultBudget);
     std::vector<std::pair<std::string, std::vector<uint8_t>>> longs;
     const std::string bb = std::string(VBR_BROTLI_TESTDATA_DIR) + "/bb.binast";
-    if (std::filesystem::exists(bb)) {
+    if (!crafted_only && std::filesystem::exists(bb)) {
       std::vector<uint8_t> d = vbr::oracle::read_file(bb);
       longs.push_back({"bb.binast/q0", d});
       longs.push_back({"bb.binast/q1", d});

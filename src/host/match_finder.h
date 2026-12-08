@@ -72,8 +72,8 @@ struct MatchFindPush {  // match_find.comp
   uint64_t vals;
   uint64_t data;
   uint64_t out_cands;
-  uint64_t ext_lo;
-  uint64_t ext_hi;
+  uint64_t ext;      // uvec2[n]: bytes i+4..i+11 per sorted entry (match_find_gather.comp)
+  uint64_t cover;    // uint32[end - begin] coverage distances (match_find.comp) or 0
   uint32_t n;
   uint32_t window;
   uint32_t max_len;
@@ -82,8 +82,10 @@ struct MatchFindPush {  // match_find.comp
   uint32_t min_len;
   uint32_t begin;  // positions [begin, end) produce output
   uint32_t end;
+  uint32_t s_begin;  // sorted index entries [s_begin, s_end) are visited
+  uint32_t s_end;
 };
-static_assert(sizeof(MatchFindPush) == 80);
+static_assert(sizeof(MatchFindPush) == 88);
 
 struct MatchCountPush {  // match_find_count.comp
   uint64_t cands;
@@ -96,12 +98,13 @@ static_assert(sizeof(MatchCountPush) == 24);
 struct MatchGatherPush {  // match_find_gather.comp
   uint64_t vals;
   uint64_t data;
-  uint64_t ext_lo;
-  uint64_t ext_hi;
+  uint64_t ext;
+  uint64_t keys;
+  uint64_t heavy;
   uint32_t n;
   uint32_t pad;
 };
-static_assert(sizeof(MatchGatherPush) == 40);
+static_assert(sizeof(MatchGatherPush) == 48);
 
 // --- reusable GPU LSD radix sort -------------------------------------------------------------
 
@@ -169,8 +172,9 @@ struct MatchFindParams {
 // n * K * 8 bytes exceeds the device's maxBufferSize, e.g. 64 MiB with K = 8, and for meta-block
 // windows).
 // Caller-owned index workspace (MatchFinder::workspace_at): 4 uint32 arrays of capacity
-// entries (the radix-sort ping-pong pairs, then the sorted index + its 8-byte extension) and the
-// sort scratch. One per independent stream, so several indexes can be built / queried in the same
+// entries (the radix-sort ping-pong pairs, then the sorted index + its 8-byte extension, a
+// uvec2 array spanning the free pair, which therefore must be contiguous as workspace_at lays it
+// out) and the sort scratch. One per independent stream, so several indexes can be built / queried in the same
 // command buffer with no barrier between them. Dead after the last record_candidates of an index
 // (callers may reuse the memory for something else until the next record_index).
 struct MatchFinderWorkspace {
@@ -179,8 +183,14 @@ struct MatchFinderWorkspace {
   bool sorted_in_a = true;  // set by record_index
   uint64_t sorted_keys() const { return sorted_in_a ? keys_a : keys_b; }
   uint64_t sorted_vals() const { return sorted_in_a ? vals_a : vals_b; }
-  uint64_t ext_lo() const { return sorted_in_a ? keys_b : keys_a; }
-  uint64_t ext_hi() const { return sorted_in_a ? vals_b : vals_a; }
+  uint64_t ext() const { return sorted_in_a ? keys_b : keys_a; }  // uvec2[capacity]
+  // After record_index (until the next one; the sort scratch is dead then): uint32
+  // heavy[heavy_tiles(n)], per 256 sorted entries the number that probably repeat >= 256 bytes
+  // of their nearest older occurrence (match_find_gather.comp; a scheduling hint for the
+  // candidate pass, whose cost such entries dominate).
+  uint64_t heavy() const { return scratch; }
+  static constexpr uint32_t kHeavyTile = 256;
+  static uint32_t heavy_tiles(uint32_t n) { return (n + kHeavyTile - 1) / kHeavyTile; }
 };
 
 class MatchFinder {
@@ -196,7 +206,24 @@ class MatchFinder {
   void record_candidates(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n,
                          const MatchFindParams& params, uint32_t begin, uint32_t end,
                          uint64_t out_addr, uint64_t counts_addr,
-                         const MatchFinderWorkspace& ws) const;
+                         const MatchFinderWorkspace& ws, uint64_t cover_addr = 0) const;
+  // Candidates of the SORTED index entries [s_begin, s_end) (one thread each, no idle threads;
+  // ranges of the sorted index are as independent as position ranges): every entry whose
+  // position i is in [begin, end) writes its K slots at out_addr + (i - begin) * K. Splitting
+  // [0, n) into sorted ranges therefore fills the candidates of [begin, end) exactly once,
+  // identical to record_candidates(begin, end). Records no counts (record_counts after the
+  // last range). cover_addr != 0 (4-byte aligned): also writes uint32 cover[i - begin], the
+  // distance up to which every earlier occurrence of the position's 4-byte key was examined
+  // (0xFFFFFFFF = all inside the window; see match_find.comp), for the long-match pass. Ends with
+  // a barrier.
+  void record_candidates_sorted(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n,
+                                const MatchFindParams& params, uint32_t begin, uint32_t end,
+                                uint32_t s_begin, uint32_t s_end, uint64_t out_addr,
+                                const MatchFinderWorkspace& ws, uint64_t cover_addr = 0) const;
+  // Per-position count bytes of m positions' candidates (K per position) at cands_addr. Ends
+  // with a barrier.
+  void record_counts(VkCommandBuffer cmd, uint64_t cands_addr, uint64_t counts_addr, uint32_t m,
+                     uint32_t K) const;
 
   static constexpr uint32_t kGridX = 32768;  // workgroups per dispatch row (2-D grids)
 
@@ -233,6 +260,9 @@ class MatchFinder {
             uint64_t counts_addr);
 
   const RadixSortGpu& sorter() const { return sorter_; }
+  // The finder's own workspace (valid after reserve(); reflects the last record_index), for the
+  // workspace overloads above.
+  MatchFinderWorkspace own_workspace() const { return own_ws(); }
 
   // Diagnostics: (name, bytes) of every device buffer the finder holds (reserve(n) sizing).
   void memory_report(std::vector<std::pair<std::string, uint64_t>>& out, const std::string& prefix) const;
@@ -250,7 +280,7 @@ class MatchFinder {
 
   uint32_t capacity_ = 0;
   bool sorted_in_a_ = true;
-  Buffer keys_a_, vals_a_, keys_b_, vals_b_, scratch_;
+  Buffer arena_;  // workspace_at(arena_.address, capacity_)
 };
 
 }  // namespace vbr
