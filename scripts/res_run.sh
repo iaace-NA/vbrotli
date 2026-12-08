@@ -6,8 +6,9 @@
 #
 # GPU access (anything that creates a Vulkan device):
 #   --lvp   run on lavapipe (CPU Vulkan). Required for new/unverified shaders. Never touches the real GPU.
-#   --gpu   run on the real RX 9060 XT: waits for the global GPU lock (one GPU process at a time),
-#           caps device memory via VBR_MAX_VRAM_MB (default 4096). Only for code that already passed on lavapipe.
+#   --gpu   run on the real RX 9060 XT, UNRESTRICTED (user decision 2026-12-07): normal CPU priority, no CPU quota,
+#           no device-memory cap (VBR_MAX_VRAM_MB unset/0 unless the caller sets it); still waits for the global
+#           GPU lock so concurrent agents' GPU runs are serialized.
 #   --bench like --gpu (global GPU lock, real GPU) but for the FINAL benchmark runs only, which the user
 #           approved: normal CPU priority (nice 0), no CPU quota, default CPU/IO weight, its own slice
 #           vbrotli-bench.slice (12 GiB RAM, no swap), VBR_MAX_VRAM_MB default 8192. Run it only while no
@@ -50,12 +51,12 @@ done
 case "$mode" in
   cpu|lvp) envs+=(--setenv=VK_DRIVER_FILES="$LVP" --setenv=VBR_MAX_VRAM_MB="${VBR_MAX_VRAM_MB:-4096}") ;;
   gpu)
-    envs+=(--setenv=VK_DRIVER_FILES="$RADEON" --setenv=VBR_MAX_VRAM_MB="${VBR_MAX_VRAM_MB:-4096}")
+    envs+=(--setenv=VK_DRIVER_FILES="$RADEON" --setenv=VBR_MAX_VRAM_MB="${VBR_MAX_VRAM_MB:-0}")
     ;;
   bench) envs+=(--setenv=VK_DRIVER_FILES="$RADEON" --setenv=VBR_MAX_VRAM_MB="${VBR_MAX_VRAM_MB:-8192}") ;;
 esac
 
-if [[ "$mode" == bench ]]; then
+if [[ "$mode" == bench || "$mode" == gpu ]]; then
   run=(systemd-run --user --scope --quiet --collect --slice="$BENCH_SLICE" --nice=0 "${envs[@]}"
        --working-directory="$PWD" -- "$@")
 else
