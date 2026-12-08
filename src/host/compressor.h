@@ -103,14 +103,19 @@ class Compressor {
     bool optimize_histograms = true; // libbrotli BrotliOptimizeHistograms (RLE-friendly counts)
     // q10 / q11: extend the match candidates with a 12-byte-hash long-match index.
     bool long_matches = true;
-    // Tuning (0 = quality default): match-finder neighbours examined per position, and
-    // same-hash occurrences examined by the long-match index.
+    // q10 / q11: long matches only for streams of at least this many bytes (0 = every stream);
+    // decided per stream, so a batch can mix both. Unset = quality default (q10: 2 MiB, q11: 0).
+    std::optional<uint32_t> long_match_min_bytes;
+    // Tuning (0 = quality default): match-finder neighbours examined per position (q9: 16,
+    // q10: 64, q11: 512), and same-hash occurrences examined by the long-match index (q10: 256,
+    // q11: 1024).
     uint32_t match_r = 0;
     uint32_t long_match_r = 0;
     uint32_t zopfli_region_tiles = 0;  // cost-model region in VBR_ZP_TILE tiles (0 = 256 KiB)
     // q10 / q11 copies of 2-3 bytes: allowed candidates (bit i < 16: short distance code i,
-    // bit 16 + k: explicit distance 1 + k); 0 = none.
-    uint32_t short_mask = 0xFFFFFFFFu;
+    // bit 16 + k: explicit distance 1 + k); 0 = none. Unset = quality default (q10: none,
+    // q11: all 0xFFFFFFFF).
+    std::optional<uint32_t> short_mask;
     // q10 / q11: first DP pass with cost tables from the q9 parse's statistics (else the static
     // libbrotli pass-1 estimates).
     bool calibrate_costs = true;
@@ -120,13 +125,13 @@ class Compressor {
     // compress_batch: streams per wave (0 = default 8); always reduced to what fits the device
     // memory budget at the wave's largest stream (down to 1).
     uint32_t wave_size = 0;
-    // ---- Ablation / diagnostic knobs (Milestone 7 Phase B q11 ablation). 0 / false = the
-    // quality default, so a default Options produces the committed output bit for bit. ----
+    // ---- Tuning / diagnostic knobs (Milestone 7 Phase B). 0 / false / unset = the quality
+    // default (PLAN.md "Phase B defaults"). ----
     // Match-finder candidates per position (1..8; capped at the slot's K: 8, 4 for meta-blocks
-    // above 4 MiB).
+    // above 4 MiB; 0 = 4 at q10, the slot's K at q9 / q11).
     uint32_t match_k = 0;
     // q10 / q11 DP: candidate lengths above it get one edge instead of one per length, ring probes
-    // stop there (4..511; 0 = VBR_ZP_MAXZ_Q10 150 / VBR_ZP_MAXZ_Q11 325).
+    // stop there (4..511; 0 = 64 at q10, 150 at q11).
     uint32_t max_zopfli_len = 0;
     // q10 / q11 DP passes (1..3; 0 = 1 at q10, 2 at q11). Pass k > 1 uses the cost tables from the
     // histograms of pass k - 1 (zopfli_costs, or zp_calcosts with pass2_mix).
@@ -147,10 +152,11 @@ class Compressor {
     uint32_t zopfli_litctx = 0;
     float zopfli_litctx_alpha = 4.0f;
     // q10 / q11 block splitting (M7 Phase B): 0 = the micro-block splitter; 1 = the DP splitter
+    // (unset = quality default: the DP splitter at q10 and q11)
     // (BlockSplitOptions::dp_passes_pre, libbrotli's FindBlocks recipe at symbol granularity) for
     // literals, commands and distances. q9 is unaffected. Passes before / after the merge of the
     // entropy codes: 0 = default (5 / 2 at q10 and q11); entropy codes: 0 = 32.
-    uint32_t block_refine = 0;
+    std::optional<uint32_t> block_refine;
     uint32_t block_refine_pre = 0;
     uint32_t block_refine_post = 0;
     uint32_t block_refine_codes = 0;

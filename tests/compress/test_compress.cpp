@@ -46,6 +46,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <optional>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -68,7 +69,7 @@ struct Opts {
   uint32_t match_r = 0;
   uint32_t long_r = 0;  // 0 = default, 1 = long-match index off
   uint32_t region_tiles = 0;
-  uint32_t short_mask = 0xFFFFFFFFu;
+  std::optional<uint32_t> short_mask;  // unset = the compressor's quality default
   bool calibrate = true;
   float mix = 0.5f;
   float mix2 = 0.0f;
@@ -331,7 +332,7 @@ int main(int argc, char** argv) {
     co.long_matches = o.long_r != 1;
     co.long_match_r = o.long_r;
     co.zopfli_region_tiles = o.region_tiles;
-    co.short_mask = o.short_mask;
+    if (o.short_mask) co.short_mask = *o.short_mask;
     co.calibrate_costs = o.calibrate;
     co.calibrate_mix = o.mix;
     co.pass2_mix = o.mix2;
@@ -409,7 +410,11 @@ int main(int argc, char** argv) {
       }
       if (mode == 1) {
         const auto idx = vbr::read_block_index(br);
-        bool ok = idx.has_value() && idx->header.lgwin == o.lgwin;
+        // Effective window (Milestone 7 Phase B): clamp(ceil_log2(n + 16), 10, lgwin).
+        uint32_t want_lg = 10;
+        while (want_lg < o.lgwin && (uint64_t(1) << want_lg) < uint64_t(in.size()) + 16) ++want_lg;
+        bool ok = idx.has_value() && idx->header.lgwin == want_lg;
+        const uint32_t lg = want_lg;
         uint64_t uo = 0;
         if (ok) {
           for (size_t k = 0; k < idx->entries.size() && ok; ++k) {
@@ -421,13 +426,13 @@ int main(int argc, char** argv) {
             uo += e.uncomp_len;
             if (!ok) break;
             // Isolated decode.
-            const uint32_t window = 1u << o.lgwin;
+            const uint32_t window = 1u << lg;
             const uint32_t pre = std::min(e.uncomp_offset, window);
             // Fake history: the real bytes before the block XOR 0x5A (every byte differs).
             std::vector<uint8_t> filler(in.begin() + (e.uncomp_offset - pre),
                                         in.begin() + e.uncomp_offset);
             for (auto& x : filler) x ^= 0x5A;
-            const std::vector<uint8_t> s = isolated_stream(br, e, o.lgwin, filler);
+            const std::vector<uint8_t> s = isolated_stream(br, e, lg, filler);
             const auto d = vbr::oracle::decompress(s);
             ok = d && d->size() == size_t(pre) + e.uncomp_len &&
                  std::memcmp(d->data() + pre, in.data() + e.uncomp_offset, e.uncomp_len) == 0;

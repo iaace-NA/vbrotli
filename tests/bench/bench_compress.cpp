@@ -64,7 +64,8 @@
 //          --golden-write FILE / --golden-check FILE: sha256 + size of every GPU stream (+ input
 //            sha256) per (corpus, file, quality); check fails (exit 1) on any difference
 //          --copt KEY=VALUE (repeatable): vbr::Compressor::Options override for every GPU compression
-//            (ablation / diagnostic knobs: match_r, match_k, long_match_r, long_matches, max_zopfli_len,
+//            (ablation / diagnostic knobs: match_r, match_k, long_match_r, long_matches, long_match_min_bytes,
+//            max_zopfli_len,
 //            zopfli_passes, zopfli_region_tiles, zopfli_tile, zopfli_warm, zopfli_ncache, zopfli_counters,
 //            zopfli_litctx, zopfli_litctx_alpha,
 //            short_mask, calibrate_costs, calibrate_mix, pass2_mix, dictionary, block_split,
@@ -756,6 +757,7 @@ void apply_copts(const Opts& o, vbr::Compressor::Options& co) {
     else if (k == "match_k") co.match_k = u;
     else if (k == "long_match_r") co.long_match_r = u;
     else if (k == "long_matches") co.long_matches = u != 0;
+    else if (k == "long_match_min_bytes") co.long_match_min_bytes = u;
     else if (k == "max_zopfli_len") co.max_zopfli_len = u;
     else if (k == "zopfli_passes") co.zopfli_passes = u;
     else if (k == "zopfli_region_tiles") co.zopfli_region_tiles = u;

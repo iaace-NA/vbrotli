@@ -119,10 +119,34 @@ static_assert(sizeof(M3ConcatPush) == 24);
 constexpr uint32_t kR = 512;
 constexpr uint32_t k_for(uint32_t blk) { return blk <= (4u << 20) ? 8u : 4u; }
 // q10 / q11 (ZopfliParser): neighbours examined per position.
-constexpr uint32_t kRZopfli = 512;
-constexpr uint32_t kRQ11 = 2048;  // q11: +0.13 % on Silesia for ~15 % time
+// Phase B defaults (json-batch / Silesia / web sweep, PLAN.md): q10 R 64, q11 R 512.
+constexpr uint32_t kRQ10 = 64;
+constexpr uint32_t kRQ11 = 512;
 // q10 / q11 long-match index: same-12-byte-hash occurrences examined per position.
 constexpr uint32_t kLongR = 1024;
+constexpr uint32_t kLongRQ10 = 256;
+// q10 / q11 DP: longest candidate length with one edge per length (Options::max_zopfli_len).
+constexpr uint32_t kMaxZQ10 = 64;
+constexpr uint32_t kMaxZQ11 = 150;
+// Phase B per-quality defaults of the std::optional Options (unset = these).
+uint32_t q_short_mask(const vbr::Compressor::Options& o) {
+  return o.short_mask.value_or(o.quality >= 11 ? 0xFFFFFFFFu : 0u);
+}
+bool q_block_refine(const vbr::Compressor::Options& o) {
+  return o.quality >= 10 && o.block_refine.value_or(1u) != 0;
+}
+// Effective window per stream (Milestone 7 Phase B): clamp(ceil_log2(n + 16), 10, opts.lgwin).
+// The window (2^lgwin - 16) still covers the whole stream, so every match distance and every
+// static-dictionary reference stays the same; only WBITS in the stream header gets smaller.
+uint32_t effective_lgwin(uint32_t lgwin, uint64_t n) {
+  uint32_t lg = 10;
+  while (lg < lgwin && (uint64_t(1) << lg) < n + 16) ++lg;
+  return lg;
+}
+// Options::long_matches gated by Options::long_match_min_bytes (per stream of n bytes).
+bool long_matches_on(const vbr::Compressor::Options& o, uint64_t n) {
+  return o.long_matches && n >= o.long_match_min_bytes.value_or(o.quality == 10 ? (2u << 20) : 0u);
+}
 // Zopfli DP tiles per submission (the DP runs at ~10-25 MB/s on the RX 9060 XT: 128 tiles =
 // 256 KiB ~ 10-25 ms per submission).
 constexpr uint32_t kDpTilesPerSubmit = 128;
@@ -499,8 +523,8 @@ SlotSize size_for(uint32_t n, const Compressor::Options& o) {
   z.n_mf = sc ? std::min(z.blk, n) : n;
   z.sep = !sc && z.nb > 1;
   z.two_pass = zq && dp_passes(o) >= 2;
-  const uint32_t window = (1u << o.lgwin) - 16u;
-  if (zq && o.long_matches && z.sep) {
+  const uint32_t window = (1u << effective_lgwin(o.lgwin, n)) - 16u;
+  if (zq && long_matches_on(o, n) && z.sep) {
     z.lm = uint32_t(std::min<uint64_t>(n, uint64_t(window) + z.blk));
   }
   if (zq) {
@@ -949,7 +973,7 @@ struct Compressor::Impl {
       if (parser) parser_extra = parser_extra > uint64_t(parser_n) * 36 ? parser_extra - uint64_t(parser_n) * 36 : 0;
     }
     const uint64_t headroom = std::max<uint64_t>(64ull << 20, budget / 16);
-    const uint64_t fp = slot_footprint(z, o.block_refine != 0 && o.quality >= 10) + al(VkDeviceSize(z.n) + 64);  // + staging of its input
+    const uint64_t fp = slot_footprint(z, q_block_refine(o)) + al(VkDeviceSize(z.n) + 64);  // + staging of its input
     const uint64_t used = fixed + parser_extra + headroom;
     const uint64_t avail = budget > used ? budget - used : 0;
     const uint64_t w = fp != 0 ? avail / fp : want;
@@ -1282,7 +1306,7 @@ struct Compressor::Impl {
                           bs + len,
                           window,
                           kMaxMatchLen,
-                          o.long_match_r != 0 ? o.long_match_r : kLongR,
+                          o.long_match_r != 0 ? o.long_match_r : (o.quality >= 11 ? kLongR : kLongRQ10),
                           K,
                           s.dcands.address};  // coverage written by the candidate pass
     Context::cmd_dispatch(cmd, p_lmatch, &lp, gx, gy);
@@ -1303,13 +1327,12 @@ struct Compressor::Impl {
     da.cand_base = 0;
     da.cand_end = s.len;
     da.window = s.window;
-    da.max_zopfli_len = o.max_zopfli_len != 0 ? o.max_zopfli_len
-                                              : (o.quality >= 11 ? VBR_ZP_MAXZ_Q11 : VBR_ZP_MAXZ_Q10);
+    da.max_zopfli_len = o.max_zopfli_len != 0 ? o.max_zopfli_len : (o.quality >= 11 ? kMaxZQ11 : kMaxZQ10);
     da.region_tiles = region_tiles_of(o);
     da.variant = zp_variant(o);
     da.abs_base = s.bs;
     da.back_base = sc ? 0u : s.bs;
-    da.short_mask = o.short_mask;
+    da.short_mask = q_short_mask(o);
     da.data = s.input.address;
     da.cands = s.cands.address;
     da.dcands = o.dictionary ? s.dcands.address : 0;
@@ -1452,7 +1475,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
     s.n = uint32_t(items[i].in.size());
     s.nb = blocks_of(s.n, o);
     s.blk = std::min(o.block_size, std::max(s.n, 4096u));
-    s.lgwin = o.lgwin;  // per stream (Phase B: effective window from the stream size)
+    s.lgwin = effective_lgwin(o.lgwin, s.n);  // per stream: the smallest window covering it
     s.window = (1u << s.lgwin) - 16u;
     s.st = Stats{};
     s.st.blocks = s.nb;
@@ -1547,13 +1570,14 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
       s->cap = token_cap(s->len, zq);
     }
     auto kK = [&](const Slot& s) {
-      return o.match_k != 0 ? std::min(o.match_k, k_for(s.blk)) : k_for(s.blk);
+      return o.match_k != 0 ? std::min(o.match_k, k_for(s.blk))
+                            : (o.quality == 10 ? std::min(4u, k_for(s.blk)) : k_for(s.blk));
     };
     auto mparams = [&](const Slot& s) {
       MatchFindParams mp;
       mp.window = s.window;
       mp.max_len = kMaxMatchLen;
-      mp.R = o.match_r != 0 ? o.match_r : (o.quality >= 11 ? kRQ11 : (zq ? kRZopfli : kR));
+      mp.R = o.match_r != 0 ? o.match_r : (o.quality >= 11 ? kRQ11 : (zq ? kRQ10 : kR));
       mp.K = kK(s);
       mp.min_len = 4;
       return mp;
@@ -1630,7 +1654,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
             const uint32_t K = kK(s);
             // q10 / q11 long matches: the coverage distances go to dcands (free until the
             // dictionary pass, which runs after the long-match pass).
-            const uint64_t cover = (zq && o.long_matches) ? s.dcands.address : 0;
+            const uint64_t cover = (zq && long_matches_on(o, s.n)) ? s.dcands.address : 0;
             if (it.sorted) {
               // Index entries [a, b) of the block's (sc) or the whole single-block input's index.
               const uint32_t pb = sc ? 0u : s.bs;
@@ -1652,7 +1676,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
       submit([&](VkCommandBuffer cmd) {
         if (zq && o.long_matches) {
           run_stage(cmd, g, kStLongMatch, [&](VkCommandBuffer c, Slot& s) {
-            rec_long_matches(c, s, sc ? s.bs + s.len : s.n, sc, kK(s), o);
+            if (long_matches_on(o, s.n)) rec_long_matches(c, s, sc ? s.bs + s.len : s.n, sc, kK(s), o);
           });
         }
         run_stage(cmd, g, kStDict, [&](VkCommandBuffer c, Slot& s) {
@@ -1824,7 +1848,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
       std::vector<BlockSplitJob*> jobs;
       // Options::block_refine: the DP splitter at q10 / q11.
       BlockSplitOptions dpo;
-      if (o.block_refine != 0 && o.quality >= 10) {
+      if (q_block_refine(o)) {
         dpo.dp_passes_pre = o.block_refine_pre != 0 ? o.block_refine_pre : 5u;
         dpo.dp_passes_post = o.block_refine_post != 0 ? o.block_refine_post : 2u;
         dpo.dp_max_codes = o.block_refine_codes != 0 ? o.block_refine_codes : 32u;
