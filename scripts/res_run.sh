@@ -8,13 +8,18 @@
 #   --lvp   run on lavapipe (CPU Vulkan). Required for new/unverified shaders. Never touches the real GPU.
 #   --gpu   run on the real RX 9060 XT: waits for the global GPU lock (one GPU process at a time),
 #           caps device memory via VBR_MAX_VRAM_MB (default 4096). Only for code that already passed on lavapipe.
+#   --bench like --gpu (global GPU lock, real GPU) but for the FINAL benchmark runs only, which the user
+#           approved: normal CPU priority (nice 0), no CPU quota, default CPU/IO weight, its own slice
+#           vbrotli-bench.slice (12 GiB RAM, no swap), VBR_MAX_VRAM_MB default 8192. Run it only while no
+#           other agent is building or testing, so timings are representative.
 #   (neither) CPU-only work such as builds: VK_DRIVER_FILES is pointed at lavapipe anyway, so a stray
 #           Vulkan program can never reach the real GPU by accident.
 #
-# Usage: scripts/res_run.sh [--lvp|--gpu] [--] command args...
+# Usage: scripts/res_run.sh [--lvp|--gpu|--bench] [--] command args...
 set -euo pipefail
 
 SLICE=vbrotli-bg.slice
+BENCH_SLICE=vbrotli-bench.slice
 LOCK="${XDG_RUNTIME_DIR:-/tmp}/vbrotli-gpu.lock"
 LVP=/usr/share/vulkan/icd.d/lvp_icd.json
 RADEON=/usr/share/vulkan/icd.d/radeon_icd.json
@@ -24,6 +29,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --lvp) mode=lvp; shift ;;
     --gpu) mode=gpu; shift ;;
+    --bench) mode=bench; shift ;;
     --) shift; break ;;
     *) break ;;
   esac
@@ -34,8 +40,10 @@ done
 systemctl --user set-property --runtime "$SLICE" MemoryMax=12G MemorySwapMax=0 CPUQuota=800% \
   CPUWeight=20 IOWeight=20 >/dev/null 2>&1 || true
 
+systemctl --user set-property --runtime "$BENCH_SLICE" MemoryMax=12G MemorySwapMax=0 >/dev/null 2>&1 || true
+
 envs=(--setenv=HOME="$HOME" --setenv=PATH="$PATH" --setenv=LP_NUM_THREADS=8)
-for v in VBR_SILESIA_DIR VBR_WEB_DIR VBR_SHADER_DIR VBR_NO_VALIDATION VBR_DEVICE_INDEX; do
+for v in VBR_SILESIA_DIR VBR_WEB_DIR VBR_MATCH_DIR VBR_SHADER_DIR VBR_NO_VALIDATION VBR_DEVICE_INDEX; do
   [[ -n "${!v:-}" ]] && envs+=(--setenv="$v=${!v}")
 done
 
@@ -44,12 +52,18 @@ case "$mode" in
   gpu)
     envs+=(--setenv=VK_DRIVER_FILES="$RADEON" --setenv=VBR_MAX_VRAM_MB="${VBR_MAX_VRAM_MB:-4096}")
     ;;
+  bench) envs+=(--setenv=VK_DRIVER_FILES="$RADEON" --setenv=VBR_MAX_VRAM_MB="${VBR_MAX_VRAM_MB:-8192}") ;;
 esac
 
-run=(systemd-run --user --scope --quiet --collect --slice="$SLICE" --nice=10 -p IOWeight=20 "${envs[@]}"
-     --working-directory="$PWD" -- "$@")
+if [[ "$mode" == bench ]]; then
+  run=(systemd-run --user --scope --quiet --collect --slice="$BENCH_SLICE" --nice=0 "${envs[@]}"
+       --working-directory="$PWD" -- "$@")
+else
+  run=(systemd-run --user --scope --quiet --collect --slice="$SLICE" --nice=10 -p IOWeight=20 "${envs[@]}"
+       --working-directory="$PWD" -- "$@")
+fi
 
-if [[ "$mode" == gpu ]]; then
+if [[ "$mode" == gpu || "$mode" == bench ]]; then
   exec flock "$LOCK" "${run[@]}"
 else
   exec "${run[@]}"
