@@ -129,6 +129,7 @@ Execute strictly in order. Do not advance until the current milestone's Gate pas
 ### Milestone 2: Decoupled Pass-2 Parallel LZ77 Materializer (`token_scan.comp`, `lz77_materialize.comp`)
 - **Tasks:** Refactor `parse_subgroup.comp` to emit `BrotliToken[]` + `LiteralBuf`. Implement GPU exclusive prefix sum for `out_offset`, parallel literal/dictionary scatter, overlapping RLE broadcast expansion, and parallel pointer-jumping LZ77 resolution.
 - **Gate:** Byte-identical output vs. Milestone 1 across all test vectors, including adversarial deep-chained copies (chain depth > 1,000) and `dist = 1..15` overlapping RLE copies. Benchmark single-stream Pass 2 bandwidth (> 100 GB/s effective target on discrete GPU).
+- **Status (2026-12-07): COMPLETE as-is, closed permanently.** Correctness gate passed. Measured Pass 2 bandwidth is 7–9 GB/s on the RX 9060 XT; the > 100 GB/s target is waived by decision. No further Pass 1 / Pass 2 decode optimization.
 
 ### Milestone 3: GPU Match Finder + Quality 9 Compressor (End-to-End GPU Bit-Pack)
 - **Tasks:** Implement `match_find.comp` (radix-sorted 4-byte bucket matcher), q9 lazy parser, basic single-block-type `huffman_build.comp`, and parallel prefix-sum `bitpack.comp`. Add optional `--self-contained` RFC 7932 §11.2/§11.3 metadata-index emitter.
@@ -145,6 +146,10 @@ Execute strictly in order. Do not advance until the current milestone's Gate pas
 ### Milestone 6: Speculative Intra-Block GPU Decompressor (`parse_speculative.comp`)
 - **Tasks:** Implement Tier-3 speculative 8 KB chunked bitstream decoder for arbitrary unindexed single `.br` files (testing bit offsets `0..7` + convergence verification + seam fallback into Tier-2).
 - **Gate:** Differential fuzzing on 10,000 arbitrary `brotli -0..-11` files proves 0 mismatches; telemetry logs speculative convergence hit rate and speedup over Tier-2 single-subgroup parse.
+- **Status (2026-12-07): PARKED.** Partial work is preserved on branch `exp/m6-speculative`; the gate was not run. Decompression is frozen at M1 + M2 (+ Tier-1 indexed blocks).
+
+### Priority (2026-12-07): compression only
+The primary goal is GPU-accelerated RFC 7932 compression at q9/q10/q11 matching `libbrotli` ratios at high throughput. Order: finish M5 -> wire M4 (q10/q11 optimal parser + static dictionary matcher) into `vbrotli -z -9/-10/-11` -> close the M3 gate -> full Silesia + web-corpus benchmark table (size % vs `libbrotli` per file, end-to-end MB/s, per-stage GPU timing, 100% `libbrotli` decode) -> report and pause. A compression-focused M7 is planned from those numbers.
 
 ### Milestone 7: Cross-Vendor Hardening & Adversarial Fuzzing
 - **Tasks:** Tune `subgroupSize` paths (32 NVIDIA vs. 64 AMD), clamp all GPU buffer writes against malformed bitstreams (out-of-bounds distance, truncated streams, over-subscribed Huffman trees), and run 24h differential fuzzing (`libbrotli` <-> Vulkan).
