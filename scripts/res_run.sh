@@ -44,7 +44,7 @@ systemctl --user set-property --runtime "$SLICE" MemoryMax=12G MemorySwapMax=0 C
 systemctl --user set-property --runtime "$BENCH_SLICE" MemoryMax=12G MemorySwapMax=0 >/dev/null 2>&1 || true
 
 envs=(--setenv=HOME="$HOME" --setenv=PATH="$PATH" --setenv=LP_NUM_THREADS=8)
-for v in VBR_SILESIA_DIR VBR_WEB_DIR VBR_MATCH_DIR VBR_SHADER_DIR VBR_NO_VALIDATION VBR_DEVICE_INDEX; do
+for v in VBR_SILESIA_DIR VBR_WEB_DIR VBR_MATCH_DIR VBR_SHADER_DIR VBR_NO_VALIDATION VBR_DEVICE_INDEX VBR_LOG_SUBMIT_MS VBR_ABORT_SUBMIT_MS; do
   [[ -n "${!v:-}" ]] && envs+=(--setenv="$v=${!v}")
 done
 

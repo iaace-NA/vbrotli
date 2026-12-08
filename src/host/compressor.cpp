@@ -1606,10 +1606,15 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
           subs.back().push_back(CandItem{s, a, s->len, true, true});
           continue;
         }
-        const uint32_t chunk = kCandChunkMulti;
+        // The walk cost per position grows with R: above R = 512 the chunk and the per-submission
+        // position budget shrink by R / 512 (q11 R = 2048: 128 KiB; a 512 KiB chunk of repetitive
+        // web data took ~100 ms on the RX 9060 XT). Position ranges never change the candidates.
+        const uint32_t rscale = std::max(1u, mparams(*s).R / 512u);
+        const uint32_t chunk = kCandChunkMulti / rscale;
+        const uint64_t pos_budget = kCandSubmitBytes / rscale;
         for (uint32_t a = 0; a < s->len; a += chunk) {
           const uint32_t e = std::min(s->len, a + chunk);
-          if (!subs.back().empty() && acc + (e - a) > kCandSubmitBytes) {
+          if (!subs.back().empty() && acc + (e - a) > pos_budget) {
             subs.emplace_back();
             acc = 0;
           }
