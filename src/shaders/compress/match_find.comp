@@ -9,7 +9,10 @@
 // continue at offset 12. Output-neutral shortcuts: stop at distance > window (all further ones are
 // farther), stop once K are kept (any later candidate is either rejected or ends the walk), stop
 // when len == cap (nothing later can be longer), and skip the full comparison when any byte in
-// [best - 7, best] differs (then len <= best, so the candidate cannot be kept).
+// [best - 7, best] differs (then len <= best, so the candidate cannot be kept; the position's own
+// 8 bytes there are loaded once per value of best). The number of same-key entries among the
+// min(R, s) preceding ones is found first (one probe for long runs, else a galloping search), so
+// the walk itself never reads keys.
 //
 // Only positions i in [begin, end) produce output (the index always covers all n positions, so
 // the candidate array can be split into several buffers / meta-block windows), and only sorted
@@ -93,15 +96,39 @@ void main() {
     const uint cap = min(pc.max_len, pc.n - i);
     uint best = 0u;
     const uint64_t ext_i = packUint2x32(uvec2(ext_lo.v[s], ext_hi.v[s]));
-    const uint steps = min(pc.R, s);
-    bool stopped = false;  // the walk ended before t > steps
-    uint last = 0u;        // distance of the last examined occurrence
+    // steps = number of t in [1, lim] with keys[s - t] == key (a prefix of t: keys are sorted).
+    const uint lim = min(pc.R, s);
+    uint steps = 0u;
+    if (lim > 0u) {
+      if (keys.v[s - lim] == key) {
+        steps = lim;
+      } else {
+        uint hi = lim;  // keys[s - hi] != key
+        for (uint g = 1u; g < hi; g <<= 1u) {
+          if (keys.v[s - g] == key) {
+            steps = g;
+          } else {
+            hi = g;
+            break;
+          }
+        }
+        while (hi - steps > 1u) {
+          const uint t = (steps + hi) >> 1u;
+          if (keys.v[s - t] == key) {
+            steps = t;
+          } else {
+            hi = t;
+          }
+        }
+      }
+    }
+    // The walk ends at the start of the key's run (all occurrences seen) when steps < lim.
+    bool stopped = steps < lim;
+    uint last = 0u;  // distance of the last examined occurrence
+    uint64_t tail_i = uint64_t(0);
+    uint tail_best = 0u;  // best value tail_i was loaded for (0: none)
     for (uint t = 1u; t <= steps; ++t) {
       const uint s2 = s - t;
-      if (keys.v[s2] != key) {  // start of this key's run
-        stopped = true;
-        break;
-      }
       const uint j = vals.v[s2];  // j < i (stable sort)
       const uint dist = i - j;
       if (dist > pc.window) {
@@ -117,8 +144,15 @@ void main() {
       } else if (cap <= 12u) {
         len = cap;
       } else {
-        // len >= 12: if best >= 12 and some byte in [best - 7, best] differs, len <= best.
-        if (best >= 12u && !vbr_match_tail_equal(data, nq, i, j, best)) continue;
+        // len >= 12: if best >= 12 and some byte in [best - 7, best] differs, len <= best
+        // (best < cap <= n - i, so only bytes below n are compared).
+        if (best >= 12u) {
+          if (tail_best != best) {
+            tail_i = vbr_match_ld64u(data, nq, i + best - 7u);
+            tail_best = best;
+          }
+          if (vbr_match_ld64u(data, nq, j + best - 7u) != tail_i) continue;
+        }
         len = 12u + vbr_match_len(data, nq, i + 12u, j + 12u, cap - 12u);
       }
       if (len >= pc.min_len && len > best) {
@@ -146,7 +180,7 @@ void main() {
         break;
       }
     }
-    if (!stopped && steps < s) cov = last;  // stopped at R (0 if R == 0)
+    if (!stopped && lim < s) cov = last;  // stopped at R (0 if R == 0)
   }
   // (With min_len > 4 an examined occurrence may be longer than every kept one.)
   if (pc.cover != 0ul) VbrMatchU32(pc.cover).v[i - pc.begin] = pc.min_len <= 4u ? cov : 0u;
