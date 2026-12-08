@@ -139,6 +139,7 @@ void main() {
       }
     }
     st.s.num_commands = ncmd;
+    st.s.pad0 = 0u;  // padding must be deterministic (host compares state fields)
     return;
   }
 

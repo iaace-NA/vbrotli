@@ -79,6 +79,14 @@ bool same(const CmdEncResult& a, const CmdEncResult& b) {
   return std::memcmp(&a, &b, sizeof(a)) == 0;
 }
 
+// Meaningful CmdEncState fields only: pad0 is padding and may hold stale bytes when the GPU
+// has not written the whole struct (e.g. n == 0), so it must not take part in the comparison.
+bool same_state(const CmdEncState& a, const CmdEncState& b) {
+  return std::memcmp(a.ring_out, b.ring_out, sizeof(a.ring_out)) == 0 &&
+         a.error_bits == b.error_bits && a.num_commands == b.num_commands &&
+         a.num_pushes == b.num_pushes;
+}
+
 void print_res(const char* tag, const CmdEncResult& r) {
   std::printf("      %s cmd=%08x ins=%u copy=%u nbits=%06x dsym=%u dextra=%u\n", tag, r.cmd,
               r.ins_extra, r.copy_extra, r.nbits, r.dist_sym, r.dist_extra);
@@ -142,7 +150,7 @@ bool check_stream(Env& env, const char* name, const std::vector<BrotliToken>& to
   }
   if (ok && first_diff(tokens, ref, lb, "ref ", "brotli") >= 0) ok = false;
   if (ok && first_diff(tokens, ref, gpu, "ref ", "gpu ") >= 0) ok = false;
-  if (ok && std::memcmp(&sref, &sgpu, sizeof(sref)) != 0) {
+  if (ok && !same_state(sref, sgpu)) {
     std::printf("    state mismatch: ring ref %u %u %u %u gpu %u %u %u %u, cmds %u/%u, "
                 "pushes %u/%u, err %x/%x\n", sref.ring_out[0], sref.ring_out[1],
                 sref.ring_out[2], sref.ring_out[3], sgpu.ring_out[0], sgpu.ring_out[1],
@@ -236,7 +244,7 @@ bool run_error_case(Env& env, uint64_t seed) {
   env.gpu->run(tok, meta, gpu, sgpu);
   bool ok = want.size() == 6;
   if (first_diff(tok, ref, gpu, "ref ", "gpu ") >= 0) ok = false;
-  if (std::memcmp(&sref, &sgpu, sizeof(sref)) != 0) ok = false;
+  if (!same_state(sref, sgpu)) ok = false;
   uint32_t all = 0;
   size_t nerr = 0;
   for (const Want& w : want) {
@@ -293,8 +301,8 @@ bool run_bench(Env& env, uint32_t n, int iters, uint64_t seed) {
   }
   vkDestroyQueryPool(ctx.device(), pool, nullptr);
   g.download(n, gpu, sgpu);
-  bool ok = first_diff(tok, ref, gpu, "ref ", "gpu ") < 0 &&
-            std::memcmp(&sref, &sgpu, sizeof(sref)) == 0 && g.enc.scan_error() == 0u;
+  bool ok = first_diff(tok, ref, gpu, "ref ", "gpu ") < 0 && same_state(sref, sgpu) &&
+            g.enc.scan_error() == 0u;
   std::string err;
   if (ok && !decode_check(tok, *env.lut, meta, gpu, sgpu, err)) {
     std::printf("    semantic round trip: %s\n", err.c_str());
