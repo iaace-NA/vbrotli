@@ -199,6 +199,16 @@ Every exact configuration (binary + SPIR-V + options) passes lavapipe with the V
 - All streams: effective_lgwin = clamp(ceil_log2(n + 16), 10, lgwin) per stream (only WBITS changes).
 - q9 unchanged except the effective window. `Options::short_mask`, `block_refine` and `long_match_min_bytes` are std::optional (unset = these quality defaults); the other tuning fields use 0 = quality default.
 
+### Phase B closed (2026-12-08, user decision)
+Closed with the D1 (q10) / Q_a (q11) defaults; q10 match_r 32 skipped. Report: docs/bench/m7-phase-b.md. Current golden: tests/golden/m7-phase-b-defaults.tsv.
+
+### Phase C go-ahead (2026-12-08): C.0 baseline, then C.1 offline feasibility, pause before C.2
+- New production corpus `tests/vectors/match-v5-new/*.json.br` (gitignored): 1,000 live match-v5 streams, already packed + Brotli-compressed ({"s","t"} on decompress); mean 985 KiB, p95 1,661 KiB, max 2,497 KiB (41.7 % > 1 MiB), 15 regions, 4 game modes, patches 16.13-16.23.
+- C.0: Phase B defaults on match-v5-new, q10 / q11, GPU vs libbrotli 1T/8T/16T; note multi-block wave overhead.
+- C.1 (offline, default encoder untouched): one micro-MLP architecture (20 -> 24 -> 16 -> 6, ReLU, vec4-friendly, ~1k params) with two weight profiles: `json-all` (v4 + v5 + match-v5-new) and `json-v5-recent` (match-v5-new only). Splits by whole match; match-v5-new chronological by patch: 16.13-16.19 train, 16.20 val, 16.21-16.23 held-out test. Features: match geometry only (log2 lengths / distances of the top-4 candidates, dict length, 2-byte lookahead at i+1, i+2, length gain vs i+1) + ~6 coarse character classes; never raw bytes / strings. Loss: bit-regret weighted vs Phase B zopfli_dp optimal paths. Evaluate real .br size (KiB/pair, % of libbrotli) on held-out test for Mode 1 (pruned DP at q10 / q11: literal-only pruning + top-1 / top-2 candidates; optionally a pre-averaged cost table for 1-pass q11) and Mode 2 (MLP scores into the q9 parser, no zopfli_dp; q10 moonshot within <= 101.0 %). Generalization: train-vs-test gap < 0.2 %, username-scramble test, schema-shift transfer (old v4/v5 -> new; early -> late patches), p95 / worst-file tail.
+- Pause after the C.0 + C.1 report (Pareto: projected MB/s vs held-out KiB/pair and % of libbrotli, Mode 1 vs Mode 2, both profiles) before C.2 (`Compressor::Options::advisor`, default none; GLSL shader).
+- README.md stays untracked until M7 wraps up.
+
 ### Phase C heads-up (record only; NOT part of Phase B)
 After Phase B locks the general-purpose encoder (defaults stay 100 % workload-agnostic for Silesia, web and arbitrary inputs), explore an opt-in workload-specialized advisor: `Compressor::Options::advisor` (default `none`), CLI/bench `--advisor packed-json` / weights blob. Idea: one tiny baked-weight micro-MLP (~300-500 weights, plain portable GLSL, no cooperative_matrix; inputs = match geometry + coarse character classes only, so it cannot overfit to strings/usernames) for candidate scoring / DP edge pruning, plus small pre-learned context-aware cost tables (aim: remove q11's second DP pass). Validate offline in Python on held-out matches (real .br KiB/pair, username-scramble test, v4 -> v5 transfer test) after Phase B's candidate/DP layout is final, before any shader code. Phase B must keep the candidate-scoring and DP-cost interfaces clean enough to plug this in.
 
