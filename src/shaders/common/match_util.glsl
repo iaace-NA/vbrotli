@@ -17,6 +17,10 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer VbrMatchU32 
   uint v[];
 };
 
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer VbrMatchExt {
+  uvec2 v[];  // match_find_gather.comp: bytes i+4 .. i+11 of every sorted entry
+};
+
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer VbrMatchCand {
   uvec2 v[];  // MatchCandidate { length_and_flags, distance_or_word }
 };
