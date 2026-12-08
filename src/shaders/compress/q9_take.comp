@@ -1,0 +1,63 @@
+// q9 parallel lazy parser, pass 2: the lazy rule (see vbr_parse_abi.h). i in [0, n]:
+//   take[i] = best_len[i] != 0 && !(i + 1 < n && best_score[i + 1] > best_score[i] + delta)
+//   next[i] = take[i] ? i + best_len[i] : i + 1;  take[n] = 0, next[n] = n (sink)
+// and the walk's initial state: nodef[i] = (i == 0 || i == n), exit[n] = n, reached[n] = 0.
+// Push constants (64 bytes): vbr::Q9TakePush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_parse_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Q9I32 {
+  int v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Q9U32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Q9U32 {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer Q9U8 {
+  uint8_t v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t best_score;
+  uint64_t best_len;
+  uint64_t take;
+  uint64_t next;
+  uint64_t reached;
+  uint64_t nodef;
+  uint64_t exit_;
+  uint n;
+  uint delta;
+} pc;
+
+layout(local_size_x = VBR_Q9_WG) in;
+
+void main() {
+  Q9I32 bs = Q9I32(pc.best_score);
+  Q9U32RO bl = Q9U32RO(pc.best_len);
+  Q9U8 tk = Q9U8(pc.take);
+  Q9U32 nx = Q9U32(pc.next);
+  Q9U32 nf = Q9U32(pc.nodef);
+  const uint stride = gl_NumWorkGroups.x * VBR_Q9_WG;
+  for (uint i = gl_GlobalInvocationID.x; i <= pc.n; i += stride) {
+    bool take = false;
+    uint nxt = i;
+    if (i < pc.n) {
+      const uint len = bl.v[i];
+      take = len != 0u;
+      if (take && i + 1u < pc.n) take = !(bs.v[i + 1u] > bs.v[i] + int(pc.delta));
+      nxt = take ? i + len : i + 1u;
+    } else {
+      Q9U32(pc.exit_).v[i] = i;
+      Q9U8(pc.reached).v[i] = uint8_t(0u);
+    }
+    tk.v[i] = uint8_t(take ? 1u : 0u);
+    nx.v[i] = nxt;
+    nf.v[i] = (i == 0u || i == pc.n) ? 1u : 0u;
+  }
+}

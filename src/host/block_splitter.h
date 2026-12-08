@@ -1,0 +1,129 @@
+// GPU block splitting + histogram clustering (PLAN.md §5 stage 4, Milestone 5).
+//
+// Input: one symbol stream (uint16, values < alphabet) — literals (A = 256), insert-and-copy
+// codes (A = 704) or distance codes (A <= 520). Output: a tiling of [0, n) into blocks, a block
+// type per block (<= 256 types, ids consecutive by first appearance), one histogram per type
+// and the estimated total cost in bits.
+//
+// Algorithm (all on the GPU; kernels in src/shaders/compress/block_split_*.comp):
+//  1. Micro-blocks of 512 symbols; per-micro-block histogram in shared memory + its cost H.
+//  2. Adjacent merging, in rounds. Each round computes for every adjacent pair (p, p+1)
+//       delta_p = H(B_p u B_p+1) - H(B_p) - H(B_p+1) - C_switch
+//     (only pairs touching a block that changed in the previous round are recomputed) and
+//     merges every pair with delta_p < 0 that is a strict local minimum of the key
+//     (delta_p, p & 1, p) among its neighbours (p-1, p+1). Selected pairs never share a block;
+//     the global best pair is always selected; the parity term lets runs of equal deltas
+//     (identical micro-blocks) merge all even pairs at once. Rounds repeat until no pair is
+//     selected.
+//  3. Clustering of the resulting blocks' histograms into <= 256 types, greedy: repeatedly
+//     merge the pair (i < j) with the smallest key (H(i u j) - H(i) - H(j), i, j).
+//       - While more than 1024 clusters remain: hierarchical levels. Groups of 64 consecutive
+//         clusters are clustered independently (one workgroup each) merging only negative
+//         deltas; if a level shrinks the count by less than 25 %, the next level instead
+//         forces every group down to <= 32 clusters.
+//       - Final stage: one group with all (<= 1024) clusters; merges negative deltas, then
+//         keeps merging the least-bad pair until <= 256 clusters remain.
+//     Pair deltas are evaluated in parallel (one subgroup per pair); the selection loop runs
+//     on one workgroup per group with incrementally maintained per-row best partners (one
+//     dispatch pair "row update + select" per greedy step).
+//  4. Adjacent blocks of the same cluster are coalesced into one block; type ids are assigned
+//     in order of first appearance. If the resulting estimate exceeds the single-block
+//     estimate H(whole stream), a single block of type 0 is emitted instead.
+//
+// Cost model (integer fixed point, 16 fractional bits, identical on GPU and CPU reference):
+//  - log2: L(x) = round(log2(x) * 2^16) from a 4096-entry table for x < 4096, otherwise
+//    table[x >> e] + e * 2^16 with e = msb(x) - 11 (12-bit truncated mantissa).
+//  - H(hist) = libbrotli's BrotliPopulationCost: <= 4 used symbols use the exact simple-code
+//    costs (12 / 20 + total / 28 + 2*sum - max / 37 + 3*h23 + 2*(h0+h1) - max(h23, h0) bits);
+//    otherwise the Shannon data cost sum c * (L(total) - L(c)) plus a tree-header estimate:
+//    code-length symbols (depth = round(-log2 p) clamped to 15), zero runs coded with
+//    repeat code 17 (3 extra bits each, trailing zeros free), 18 + 2 * max_depth bits, and
+//    the entropy of the code-length-code histogram (at least 1 bit per code length).
+//  - C_switch (estimated bits of one block-switch command) = libbrotli's tuned constants:
+//    28.1 bits for literals (A <= 256), 13.5 for insert-and-copy (A >= 704), 14.6 for distances.
+//  - Total estimate = sum over types H(type histogram) + (blocks - 1) * C_switch. The block
+//    type/count prefix-code headers and context maps are not included.
+//
+// Kernels (all workgroups of 256, buffers by device address through one BsDesc, see
+// src/common/vbr_blocksplit_abi.h):
+//   block_split_hist      micro-block histograms + costs, initial block list
+//   block_split_pairs     adjacent pair deltas (indirect dispatch)     } one round; rounds are
+//   block_split_select    local-minimum selection + list compaction   } recorded in batches and
+//   block_split_merge     hist[left] += hist[right] (indirect)        } become no-ops once converged
+//   block_split_labels    cluster init / root resolution per block
+//   block_split_cpairs    all pair deltas of a cluster group, or the refreshed row of a merge
+//   block_split_cselect   greedy step per cluster group (row bests, argmin, merge)
+//   block_split_ccompact  compaction of surviving clusters between levels
+//   block_split_final     runs (coalesced blocks), type ranks + histograms + estimate, emission
+// PopulationCost is evaluated by one subgroup with only subgroup arithmetic/ballot operations
+// (src/shaders/common/blocksplit_cost.glsl): any subgroup size up to 128 gives identical
+// results (tested: 8 on llvmpipe, 32 and 64 on RDNA4).
+#pragma once
+
+#include "vk_context.h"
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace vbr {
+
+struct BlockSplitOptions {
+  uint32_t alphabet_size = 256;  // 1..768
+  int64_t switch_cost_q16 = -1;  // < 0: default_switch_cost_q16(alphabet_size)
+};
+
+struct BlockSplitStats {
+  uint32_t micro_blocks = 0;
+  uint32_t merge_rounds = 0;          // adjacent-merge rounds that merged something
+  uint32_t blocks_after_merge = 0;    // blocks entering clustering
+  uint32_t cluster_levels = 0;        // hierarchical levels (excluding the final stage)
+  uint32_t clusters_before_final = 0;
+  uint32_t submits = 0;
+  double gpu_ms = 0.0;                // wall time of all submits + state readbacks
+  double merge_ms = 0.0;              // stages 1-2 (histograms + adjacent merge rounds)
+  double cluster_ms = 0.0;            // stage 3
+  double final_ms = 0.0;              // stage 4 + result download
+};
+
+struct BlockSplitResult {
+  uint32_t alphabet_size = 0;
+  std::vector<uint32_t> block_start;  // tiles [0, n), increasing
+  std::vector<uint32_t> block_len;
+  std::vector<uint32_t> block_type;   // < num_types, first appearances in increasing order
+  uint32_t num_types = 0;
+  std::vector<uint32_t> type_hist;    // num_types * alphabet_size
+  int64_t total_bits_q16 = 0;         // estimate of the emitted split
+  int64_t single_block_bits_q16 = 0;  // H(whole stream)
+  int64_t types_bits_q16 = 0;         // sum of H(type) before the single-block fallback
+  bool fell_back_to_single = false;
+  BlockSplitStats stats;
+};
+
+constexpr uint32_t kBlockSplitMaxSymbols = 1u << 28;
+
+// libbrotli's block switch cost constants in Q16 (see header comment).
+int64_t default_switch_cost_q16(uint32_t alphabet_size);
+// The Q16 log2 table both the GPU and the CPU references use (VBR_BS_LOG_TABLE_SIZE entries).
+const std::vector<uint32_t>& block_split_log2_table();
+
+class BlockSplitter {
+ public:
+  // required_subgroup_size != 0 pins the subgroup size of every kernel (must lie within the
+  // device's [min_subgroup_size, max_subgroup_size]); results are identical for any size.
+  explicit BlockSplitter(Context& ctx, uint32_t required_subgroup_size = 0);
+  ~BlockSplitter();
+  BlockSplitter(const BlockSplitter&) = delete;
+  BlockSplitter& operator=(const BlockSplitter&) = delete;
+
+  // `symbols` holds n uint16 symbols on the device (device address used directly).
+  BlockSplitResult run(const Buffer& symbols, uint32_t n, const BlockSplitOptions& opts);
+  // Convenience: uploads the symbols first (upload time excluded from stats.gpu_ms).
+  BlockSplitResult run(std::span<const uint16_t> symbols, const BlockSplitOptions& opts);
+
+ private:
+  struct Impl;
+  Impl* impl_;
+};
+
+}  // namespace vbr

@@ -1,0 +1,41 @@
+// Match finder stage 1a: radix-sort input. One thread per position i < n:
+//   keys[i] = little-endian uint32 of data[i .. i+4)  (past n: the host's zero padding)
+//   vals[i] = i
+// Positions with fewer than 4 bytes left still get a record; match_find gives them no
+// candidates. 2-D grid of 256-thread workgroups (x <= VBR_MATCH_GRID_X).
+//
+// Push constants (32 bytes), mirrored by vbr::MatchKeysPush:
+//   0: data  uint64  n + 8 bytes (8-byte aligned, zero padded)
+//   8: keys  uint64  uint32 keys[n]
+//  16: vals  uint64  uint32 vals[n]
+//  24: n     uint32
+//  28: pad   uint32
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "match_util.glsl"
+
+layout(push_constant, std430) uniform Push {
+  uint64_t data;
+  uint64_t keys;
+  uint64_t vals;
+  uint n;
+  uint pad;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  const uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  const uint i = wg * 256u + gl_LocalInvocationID.x;
+  if (i >= pc.n) return;
+  // Aligned 32-bit words w0, w1 cover bytes up to 4 * (i / 4) + 7 <= i + 7 <= n + 6.
+  VbrMatchU32 d = VbrMatchU32(pc.data);
+  const uint q = i >> 2u;
+  const uint s = (i & 3u) * 8u;
+  const uint w0 = d.v[q];
+  const uint key = s == 0u ? w0 : ((w0 >> s) | (d.v[q + 1u] << (32u - s)));
+  VbrMatchU32(pc.keys).v[i] = key;
+  VbrMatchU32(pc.vals).v[i] = i;
+}

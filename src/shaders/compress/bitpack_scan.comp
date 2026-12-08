@@ -1,0 +1,48 @@
+// Bit packer pass 2 (PLAN.md §5 stage 5): ONE workgroup scans the per-tile bit counts into uint64
+// tile offsets: tile_offsets[t] = initial_bit_offset + sum(tile_sums[0..t)), and writes
+// status = {total_bits, overflow}. Chunks of VBR_BITPACK_TILE tile sums are scanned in uint32
+// (a chunk sums to <= 4096 * 131072 = 2^29 bits) and carried in uint64. Push: BitpackPush.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "bitpack_common.glsl"
+
+layout(local_size_x = VBR_BITPACK_WG_SIZE) in;
+
+#define MAX_CHUNKS ((VBR_BITPACK_MAX_ENTRIES / VBR_BITPACK_TILE + VBR_BITPACK_TILE - 1) / VBR_BITPACK_TILE)
+
+void main() {
+  const uint t = gl_LocalInvocationID.x;
+  BpU32 sums = BpU32(pc.tile_sums_addr);
+  BpU64 offs = BpU64(pc.tile_offsets_addr);
+  uint64_t carry = pc.initial_bit_offset;
+  for (uint c = 0u; c < MAX_CHUNKS && c * VBR_BITPACK_TILE < pc.num_tiles; ++c) {
+    const uint first = c * VBR_BITPACK_TILE + t * VBR_BITPACK_PER_THREAD;
+    uint s[VBR_BITPACK_PER_THREAD];
+    uint local_sum = 0u;
+    for (uint j = 0u; j < VBR_BITPACK_PER_THREAD; ++j) {
+      const uint idx = first + j;
+      s[j] = idx < pc.num_tiles ? sums.v[idx] : 0u;
+      local_sum += s[j];
+    }
+    uint chunk_total;
+    uint run = bp_wg_exclusive_scan(local_sum, chunk_total);
+    for (uint j = 0u; j < VBR_BITPACK_PER_THREAD; ++j) {
+      const uint idx = first + j;
+      if (idx < pc.num_tiles) offs.v[idx] = carry + uint64_t(run);
+      run += s[j];
+    }
+    carry += uint64_t(chunk_total);
+  }
+  if (t == 0u) {
+    BitpackStatus st;
+    st.total_bits = carry;
+    st.overflow = ((carry + 31ul) >> 5) > pc.out_capacity_words ? 1u : 0u;
+    st.pad0 = 0u;
+    BpStatus(pc.status_addr).s = st;
+  }
+}

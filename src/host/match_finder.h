@@ -1,0 +1,225 @@
+// GPU match finder, PLAN.md §5 stage 1 (radix-sorted 4-byte bucket index), and the reusable
+// GPU LSD radix sort it is built on.
+//
+// Pipeline for n input bytes (all buffers passed as device addresses, no descriptor sets):
+//   match_keys.comp     keys[i] = LE32(data + i), vals[i] = i
+//   RadixSortGpu        4 stable 8-bit LSD passes (radix_hist / radix_scan / radix_scatter);
+//                       within one key positions stay increasing
+//   match_find_gather.comp  ext[s] = bytes vals[s] + 4 .. + 11 into the free ping-pong buffers
+//   match_find.comp     one thread per sorted entry: the up to R preceding same-key entries are
+//                       the R most recent earlier occurrences; keeps up to K Pareto-optimal
+//                       (len, dist) candidates per position
+//   match_find_count.comp  per-position count bytes from the candidate array (position order)
+//
+// Push-constant mirrors below must match the shaders' push blocks byte for byte.
+#pragma once
+
+#include "vk_context.h"
+
+#include <cstdint>
+#include <memory>
+
+namespace vbr {
+
+// --- push-constant mirrors -----------------------------------------------------------------
+
+struct RadixHistPush {  // radix_hist.comp
+  uint64_t keys;
+  uint64_t hist;
+  uint32_t n;
+  uint32_t shift;
+  uint32_t tiles;
+  uint32_t pad;
+};
+static_assert(sizeof(RadixHistPush) == 32);
+
+struct RadixScanPush {  // radix_scan.comp
+  uint64_t hist;
+  uint64_t totals;
+  uint32_t tiles;
+  uint32_t pad;
+};
+static_assert(sizeof(RadixScanPush) == 24);
+
+struct RadixScatterPush {  // radix_scatter.comp
+  uint64_t keys_in;
+  uint64_t vals_in;
+  uint64_t keys_out;
+  uint64_t vals_out;
+  uint64_t hist;
+  uint64_t totals;
+  uint32_t n;
+  uint32_t shift;
+  uint32_t tiles;
+  uint32_t pad;
+};
+static_assert(sizeof(RadixScatterPush) == 64);
+
+struct MatchKeysPush {  // match_keys.comp
+  uint64_t data;
+  uint64_t keys;
+  uint64_t vals;
+  uint32_t n;
+  uint32_t pad;
+};
+static_assert(sizeof(MatchKeysPush) == 32);
+
+struct MatchFindPush {  // match_find.comp
+  uint64_t keys;
+  uint64_t vals;
+  uint64_t data;
+  uint64_t out_cands;
+  uint64_t ext_lo;
+  uint64_t ext_hi;
+  uint32_t n;
+  uint32_t window;
+  uint32_t max_len;
+  uint32_t R;
+  uint32_t K;
+  uint32_t min_len;
+  uint32_t begin;  // positions [begin, end) produce output
+  uint32_t end;
+};
+static_assert(sizeof(MatchFindPush) == 80);
+
+struct MatchCountPush {  // match_find_count.comp
+  uint64_t cands;
+  uint64_t counts;
+  uint32_t m;
+  uint32_t K;
+};
+static_assert(sizeof(MatchCountPush) == 24);
+
+struct MatchGatherPush {  // match_find_gather.comp
+  uint64_t vals;
+  uint64_t data;
+  uint64_t ext_lo;
+  uint64_t ext_hi;
+  uint32_t n;
+  uint32_t pad;
+};
+static_assert(sizeof(MatchGatherPush) == 40);
+
+// --- reusable GPU LSD radix sort -------------------------------------------------------------
+
+// Stable LSD radix sort of (uint32 key, uint32 value) pairs held in SoA device buffers,
+// 8 bits per pass, n up to 2^28. Deterministic: equal keys keep their input order.
+struct RadixSortArgs {
+  uint64_t keys_a = 0;   // in: keys; out: sorted keys when record() returns true
+  uint64_t vals_a = 0;
+  uint64_t keys_b = 0;   // ping-pong buffers (n uint32 each)
+  uint64_t vals_b = 0;
+  uint64_t scratch = 0;  // RadixSortGpu::scratch_bytes(n) bytes
+  uint32_t n = 0;
+  uint32_t key_bits = 32;  // sort by key bits [0, key_bits); rounded up to a multiple of 8
+};
+
+class RadixSortGpu {
+ public:
+  static constexpr uint32_t kTile = 4096;      // radix_common.glsl VBR_RADIX_TILE
+  static constexpr uint32_t kGridX = 32768;    // radix_common.glsl VBR_RADIX_GRID_X
+  static constexpr uint32_t kMaxN = 1u << 28;
+
+  static uint32_t tiles(uint32_t n) { return (n + kTile - 1) / kTile; }
+  // hist[256 * tiles] + totals[256] (uint32).
+  static VkDeviceSize scratch_bytes(uint32_t n) {
+    return (VkDeviceSize(256) * tiles(n) + 256) * sizeof(uint32_t);
+  }
+  static uint32_t passes(uint32_t key_bits) { return (key_bits + 7) / 8; }
+
+  // Creates the three pipelines. The Context must outlive the sorter. required_subgroup_size != 0
+  // pins the subgroup size (must be a power of two in [min, max] subgroup size; for tests).
+  explicit RadixSortGpu(Context& ctx, uint32_t required_subgroup_size = 0);
+  ~RadixSortGpu();
+  RadixSortGpu(const RadixSortGpu&) = delete;
+  RadixSortGpu& operator=(const RadixSortGpu&) = delete;
+
+  // Records all passes (with barriers between and after them) into cmd. Returns true if the
+  // sorted pairs end in the A buffers (even number of passes), false if in B. n <= 1 or
+  // key_bits == 0 records nothing and returns true. Throws std::invalid_argument if n > kMaxN.
+  bool record(VkCommandBuffer cmd, const RadixSortArgs& args) const;
+
+  // Convenience: submit_and_wait(record(...)).
+  bool sort(const RadixSortArgs& args);
+
+ private:
+  Context* ctx_;
+  Pipeline hist_;
+  Pipeline scan_;
+  Pipeline scatter_;
+};
+
+// --- match finder ----------------------------------------------------------------------------
+
+struct MatchFindParams {
+  uint32_t window = (1u << 22) - 16;  // max backward distance: (1 << lgwin) - 16
+  uint32_t max_len = 65535;           // length cap, <= 65535 (16-bit length field)
+  uint32_t R = 16;                    // neighbors examined per position
+  uint32_t K = 4;                     // candidates kept per position, 1..8
+  uint32_t min_len = 4;               // shortest candidate kept, >= 1
+};
+
+// Stage-1 match finder. Owns the sort scratch (keys/vals ping-pong + histogram), grown on demand.
+//
+// The index (keys + sort) always covers all n positions; candidates can be produced for the whole
+// input at once or for position ranges [begin, end) into separate output buffers (needed when
+// n * K * 8 bytes exceeds the device's maxBufferSize, e.g. 64 MiB with K = 8, and for meta-block
+// windows).
+class MatchFinder {
+ public:
+  static constexpr uint32_t kGridX = 32768;  // workgroups per dispatch row (2-D grids)
+
+  explicit MatchFinder(Context& ctx);  // the Context must outlive the finder
+  ~MatchFinder();
+  MatchFinder(const MatchFinder&) = delete;
+  MatchFinder& operator=(const MatchFinder&) = delete;
+
+  // Allocates scratch for inputs of up to n bytes (find() calls it as needed; call it ahead of
+  // time to keep allocation out of a timed region).
+  void reserve(uint32_t n);
+
+  // Records the index of the n bytes at data_addr into cmd: keys, radix sort, ext gather (ends
+  // with a barrier). Replaces any earlier index (the scratch buffers are reused).
+  //   data_addr: 8-byte aligned, n bytes followed by >= 8 zero bytes
+  // reserve(n) must have been called. Throws std::invalid_argument on n > 2^28 / misalignment.
+  void record_index(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n);
+
+  // Records candidate collection for positions [begin, end) (ends with a barrier); needs the
+  // index of the same data_addr / n recorded earlier (in this or an earlier submission).
+  //   out_addr:    MatchCandidate[(end - begin) * K], 8-byte aligned, every slot written
+  //                (16-byte alignment + even K enables 16-byte stores)
+  //   counts_addr: uint8_t[end - begin], every entry written
+  void record_candidates(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n,
+                         const MatchFindParams& params, uint32_t begin, uint32_t end,
+                         uint64_t out_addr, uint64_t counts_addr);
+
+  // record_index + record_candidates for all n positions.
+  void record(VkCommandBuffer cmd, uint64_t data_addr, uint32_t n, const MatchFindParams& params,
+              uint64_t out_addr, uint64_t counts_addr);
+
+  // Convenience: reserve(n) + submit_and_wait(record(...)).
+  void find(uint64_t data_addr, uint32_t n, const MatchFindParams& params, uint64_t out_addr,
+            uint64_t counts_addr);
+
+  const RadixSortGpu& sorter() const { return sorter_; }
+
+ private:
+  void release();
+
+  Context* ctx_;
+  RadixSortGpu sorter_;
+  Pipeline keys_;
+  Pipeline gather_;
+  Pipeline find_;
+  Pipeline count_;
+  uint64_t sorted_keys() const { return sorted_in_a_ ? keys_a_.address : keys_b_.address; }
+  uint64_t sorted_vals() const { return sorted_in_a_ ? vals_a_.address : vals_b_.address; }
+  uint64_t ext_lo() const { return sorted_in_a_ ? keys_b_.address : keys_a_.address; }
+  uint64_t ext_hi() const { return sorted_in_a_ ? vals_b_.address : vals_a_.address; }
+
+  uint32_t capacity_ = 0;
+  bool sorted_in_a_ = true;
+  Buffer keys_a_, vals_a_, keys_b_, vals_b_, scratch_;
+};
+
+}  // namespace vbr

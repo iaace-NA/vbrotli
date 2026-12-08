@@ -1,0 +1,26 @@
+#version 460
+// Clustering: after a level, compacts the alive clusters (in list order) of clist[p0] into
+// clist[1 - p0] and stores the count in BsState::num_clusters. Single workgroup.
+// Push: p0 = input clist selector, p1 = c.
+#include "blocksplit_common.glsl"
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint c = pc.p1;
+  U32Ref in_list = U32Ref(pc.p0 == 0u ? BS_D.clist0 : BS_D.clist1);
+  U32Ref out_list = U32Ref(pc.p0 == 0u ? BS_D.clist1 : BS_D.clist0);
+  U32Ref alive = U32Ref(BS_D.alive);
+  BsStateRef st = BsStateRef(BS_D.state);
+
+  const uint chunk = (c + VBR_BS_WG - 1u) / VBR_BS_WG;
+  const uint j0 = min(c, lid * chunk);
+  const uint j1 = min(c, j0 + chunk);
+  uint cnt = 0u;
+  for (uint j = j0; j < j1; ++j) cnt += alive.v[j] != 0u ? 1u : 0u;
+  uint pos = bs_wg_exclusive_scan(cnt);
+  const uint total = bs_scan_total;
+  for (uint j = j0; j < j1; ++j) {
+    if (alive.v[j] != 0u) out_list.v[pos++] = in_list.v[j];
+  }
+  if (lid == 0u) st.s.num_clusters = total;
+}

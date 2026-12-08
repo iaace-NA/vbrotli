@@ -1,0 +1,60 @@
+// Generic single-pass exclusive prefix sum of uint32 (wrapping), n < 2^32
+// (vbr::GpuScan limits it to 2^28), ONE dispatch, decoupled look-back. See
+// prefix_sum.glsl for the algorithm and the status-buffer layout.
+//
+// In place is safe: each tile loads all its elements into registers before
+// any store, and tiles are disjoint. Only 4-byte alignment is required.
+// Workgroups whose claimed ticket is >= the tile count exit (the host may
+// launch a few extra when the grid is split into 2D).
+//
+// Push constants (std430, 32 bytes; mirror: ScanPush in src/host/gpu_scan.cpp):
+//   0  in_addr      uint64   uint32[n]
+//   8  out_addr     uint64   uint32[n] (may equal in_addr)
+//   16 status_addr  uint64   look-back status words (zeroed before the dispatch)
+//   24 n            uint32
+//   28 pad          uint32
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+#include "prefix_sum.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer VbrScanU32Buf {
+  uint v[];
+};
+
+layout(push_constant) uniform VbrScanPush {
+  uint64_t in_addr;
+  uint64_t out_addr;
+  uint64_t status_addr;
+  uint n;
+  uint pad;
+} pc;
+
+layout(local_size_x = VBR_SCAN_LOCAL_SIZE) in;
+
+void main() {
+  uint tile = vbr_scan_claim_tile(pc.status_addr);
+  uint ntiles = (pc.n + VBR_SCAN_TILE - 1u) / VBR_SCAN_TILE;
+  if (tile >= ntiles) return;  // uniform: tile is a shared value
+
+  VbrScanU32Buf src = VbrScanU32Buf(pc.in_addr);
+  VbrScanU32Buf dst = VbrScanU32Buf(pc.out_addr);
+  uint base = tile * VBR_SCAN_TILE + gl_LocalInvocationID.x;
+
+  uint v[VBR_SCAN_EPT];
+  for (uint k = 0u; k < VBR_SCAN_EPT; k++) {
+    uint idx = base + k * VBR_SCAN_LOCAL_SIZE;
+    v[k] = idx < pc.n ? src.v[idx] : 0u;
+  }
+  vbr_scan_tile(pc.status_addr, tile, v);
+  for (uint k = 0u; k < VBR_SCAN_EPT; k++) {
+    uint idx = base + k * VBR_SCAN_LOCAL_SIZE;
+    if (idx < pc.n) dst.v[idx] = v[k];
+  }
+}

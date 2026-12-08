@@ -1,0 +1,140 @@
+// Match finder stage 1b (PLAN.md §5 stage 1): one thread per SORTED entry s.
+// The (key, position) pairs are sorted stably by key, so the up to R entries preceding s with
+// the same key are the R most recent earlier occurrences of the 4-byte key at i = vals[s].
+// Walking them nearest-first (distance increasing), each match length is computed with 64-bit
+// XOR + findLSB, capped by min(max_len, n - i). Pareto rule: a candidate is kept iff
+// len >= min_len and len is strictly greater than every kept (closer) candidate's length; at most
+// K are kept. Bytes 4..11 of every sorted entry come from match_find_gather.comp's ext arrays
+// (sorted order, coalesced), so lengths < 12 need no random access to `data`; longer ones
+// continue at offset 12. Output-neutral shortcuts: stop at distance > window (all further ones are
+// farther), stop once K are kept (any later candidate is either rejected or ends the walk), stop
+// when len == cap (nothing later can be longer), and skip the full comparison when any byte in
+// [best - 7, best] differs (then len <= best, so the candidate cannot be kept).
+//
+// Only positions i in [begin, end) produce output (the index always covers all n positions, so
+// the candidate array can be split into several buffers / meta-block windows). For such i (every
+// slot written exactly once, by the thread owning i), with r = i - begin:
+//   out[r * K + k] = MatchCandidate { len (bits 0..15, is_dict = 0), i - j } for the kept ones,
+//   remaining slots all zero. Positions with n - i < 4: none. The K slots are built in registers
+//   and stored as one block (16-byte stores when K is even and `out` is 16-byte aligned). The
+//   per-position count bytes are derived afterwards by match_find_count.comp (coalesced, instead
+//   of scattered byte stores).
+//
+// Push constants (80 bytes), mirrored by vbr::MatchFindPush:
+//   0: keys    uint64  sorted uint32 keys[n]
+//   8: vals    uint64  sorted uint32 positions[n]
+//  16: data    uint64  n + 8 bytes (8-byte aligned, zero padded)
+//  24: out     uint64  MatchCandidate[(end - begin) * K], 8-byte aligned
+//  32: ext_lo  uint64  uint32[n] bytes i+4..i+7 per sorted entry (match_find_gather.comp)
+//  40: ext_hi  uint64  uint32[n] bytes i+8..i+11
+//  48: n  52: window  56: max_len (<= 65535)  60: R  64: K (1..8)  68: min_len
+//  72: begin  76: end
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "match_util.glsl"
+
+layout(push_constant, std430) uniform Push {
+  uint64_t keys;
+  uint64_t vals;
+  uint64_t data;
+  uint64_t out_cands;
+  uint64_t ext_lo;
+  uint64_t ext_hi;
+  uint n;
+  uint window;
+  uint max_len;
+  uint R;
+  uint K;
+  uint min_len;
+  uint begin;
+  uint end;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  const uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  const uint s = wg * 256u + gl_LocalInvocationID.x;
+  if (s >= pc.n) return;
+
+  VbrMatchU32 keys = VbrMatchU32(pc.keys);
+  VbrMatchU32 vals = VbrMatchU32(pc.vals);
+  VbrMatchU64 data = VbrMatchU64(pc.data);
+  VbrMatchU32 ext_lo = VbrMatchU32(pc.ext_lo);
+  VbrMatchU32 ext_hi = VbrMatchU32(pc.ext_hi);
+
+  const uint key = keys.v[s];
+  const uint i = vals.v[s];
+  if (i < pc.begin || i >= pc.end) return;
+  const uint nq = vbr_match_nwords(pc.n);
+  const uint base = (i - pc.begin) * pc.K;
+  uint kept = 0u;
+  // Kept candidates live in registers (constant-index updates only) and are stored at the end
+  // as 16-byte pairs: each position's K slots are one contiguous block.
+  uvec2 c0 = uvec2(0u), c1 = uvec2(0u), c2 = uvec2(0u), c3 = uvec2(0u);
+  uvec2 c4 = uvec2(0u), c5 = uvec2(0u), c6 = uvec2(0u), c7 = uvec2(0u);
+
+  if (pc.n - i >= 4u) {
+    const uint cap = min(pc.max_len, pc.n - i);
+    uint best = 0u;
+    const uint64_t ext_i = packUint2x32(uvec2(ext_lo.v[s], ext_hi.v[s]));
+    const uint steps = min(pc.R, s);
+    for (uint t = 1u; t <= steps; ++t) {
+      const uint s2 = s - t;
+      if (keys.v[s2] != key) break;  // start of this key's run
+      const uint j = vals.v[s2];      // j < i (stable sort)
+      const uint dist = i - j;
+      if (dist > pc.window) break;
+      // Bytes 0..3 are equal (same key); bytes 4..11 from the gathered ext words.
+      const uint64_t x = ext_i ^ packUint2x32(uvec2(ext_lo.v[s2], ext_hi.v[s2]));
+      uint len;
+      if (x != uint64_t(0)) {
+        len = min(4u + (vbr_match_ffs64(x) >> 3u), cap);
+      } else if (cap <= 12u) {
+        len = cap;
+      } else {
+        // len >= 12: if best >= 12 and some byte in [best - 7, best] differs, len <= best.
+        if (best >= 12u && !vbr_match_tail_equal(data, nq, i, j, best)) continue;
+        len = 12u + vbr_match_len(data, nq, i + 12u, j + 12u, cap - 12u);
+      }
+      if (len >= pc.min_len && len > best) {
+        const uvec2 c = uvec2(len, dist);
+        switch (kept) {
+          case 0u: c0 = c; break;
+          case 1u: c1 = c; break;
+          case 2u: c2 = c; break;
+          case 3u: c3 = c; break;
+          case 4u: c4 = c; break;
+          case 5u: c5 = c; break;
+          case 6u: c6 = c; break;
+          default: c7 = c; break;
+        }
+        ++kept;
+        best = len;
+        if (kept >= pc.K) break;
+      }
+      if (len >= cap) break;
+    }
+  }
+
+  if ((pc.K & 1u) == 0u && (pc.out_cands & 15ul) == 0ul) {
+    VbrMatchCand4 o = VbrMatchCand4(pc.out_cands);
+    const uint b2 = base >> 1u;  // base is even
+    o.v[b2] = uvec4(c0, c1);
+    if (pc.K >= 4u) o.v[b2 + 1u] = uvec4(c2, c3);
+    if (pc.K >= 6u) o.v[b2 + 2u] = uvec4(c4, c5);
+    if (pc.K >= 8u) o.v[b2 + 3u] = uvec4(c6, c7);
+  } else {
+    VbrMatchCand o = VbrMatchCand(pc.out_cands);
+    o.v[base] = c0;
+    if (pc.K >= 2u) o.v[base + 1u] = c1;
+    if (pc.K >= 3u) o.v[base + 2u] = c2;
+    if (pc.K >= 4u) o.v[base + 3u] = c3;
+    if (pc.K >= 5u) o.v[base + 4u] = c4;
+    if (pc.K >= 6u) o.v[base + 5u] = c5;
+    if (pc.K >= 7u) o.v[base + 6u] = c6;
+    if (pc.K >= 8u) o.v[base + 7u] = c7;
+  }
+}

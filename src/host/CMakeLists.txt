@@ -3,9 +3,12 @@ add_library(vbr_host STATIC
   vk_context.cpp
   vk_util.cpp
   staging_ring.cpp
-  vma_impl.cpp)
+  vma_impl.cpp
+  batch_decoder.cpp)
 
 target_include_directories(vbr_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+# batch_decoder.cpp includes vbr_decode_abi.h from src/common.
+target_include_directories(vbr_host PRIVATE ${PROJECT_SOURCE_DIR}/src/common)
 
 target_link_libraries(vbr_host PUBLIC
   volk::volk

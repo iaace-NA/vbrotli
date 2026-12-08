@@ -1,0 +1,51 @@
+// q9 parallel lazy parser, walk: ONE round of pointer doubling over the node graph
+// (q9_link.comp): M = nidx[n] + 1 nodes, successor S with S(k) > k except the sink
+// S(M - 1) = M - 1 (node n). k in [0, M):
+//   if rn[k]: rn[S(k)] = 1;   S'(k) = S(S(k))   (jump_in -> jump_out, ping-pong)
+// Invariant after round r (0-based): rn contains every orbit node S^t(node 0), t < 2^(r+1),
+// and nothing else. The thread owning orbit node t < 2^r (marked before this round,
+// barrier-separated) marks node t + 2^r; the rn read/write race inside a round is benign
+// (all writes store 1; observing a fresh mark only marks a later orbit node early).
+// The host runs R2 = ceil(log2(tiles + 1)) rounds (the orbit has at most tiles + 1 nodes).
+// M is only known on the GPU: the host dispatches a fixed grid and threads stride up to M.
+// Push constants (40 bytes): vbr::Q9WalkPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_parse_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer Q9U8 {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Q9U32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Q9U32 {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t rn;
+  uint64_t jump_in;
+  uint64_t jump_out;
+  uint64_t nidx;
+  uint n;
+  uint pad;
+} pc;
+
+layout(local_size_x = VBR_Q9_WG) in;
+
+void main() {
+  Q9U8 rn = Q9U8(pc.rn);
+  Q9U32RO ji = Q9U32RO(pc.jump_in);
+  Q9U32 jo = Q9U32(pc.jump_out);
+  const uint M = min(Q9U32RO(pc.nidx).v[pc.n], pc.n) + 1u;
+  const uint stride = gl_NumWorkGroups.x * VBR_Q9_WG;
+  for (uint k = gl_GlobalInvocationID.x; k < M; k += stride) {
+    const uint j = min(ji.v[k], M - 1u);  // always in [k, M); min() only guards the address
+    if (rn.v[k] != uint8_t(0u)) rn.v[j] = uint8_t(1u);
+    jo.v[k] = ji.v[j];
+  }
+}

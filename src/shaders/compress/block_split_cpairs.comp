@@ -1,0 +1,76 @@
+#version 460
+// Clustering: pair-delta matrix of each cluster group (one subgroup per pair, grid-stride).
+// The c clusters of clist are cut into G = ceil(c / S) groups of S consecutive entries;
+// group g, local index i is list position g*S + i. For i != j in a group:
+//   cmat[g*S*S + i*S + j] = cmat[g*S*S + j*S + i] = H(i u j) - H(i) - H(j)
+// Push: p0 = clist selector, p1 = c, p2 = S.
+//   mode VBR_BS_CPAIRS_ALL: every pair i < j of every group.
+//   mode VBR_BS_CPAIRS_ROW: row a of every group that merged in the last select (gstate.a).
+#include "blocksplit_common.glsl"
+
+#define BS_COUNT(i) (hist.v[sa * alphabet + (i)] + hist.v[sb * alphabet + (i)])
+#include "blocksplit_cost.glsl"
+
+void main() {
+  const uint c = pc.p1;
+  const uint S = pc.p2;
+  const uint G = (c + S - 1u) / S;
+  const uint alphabet = BS_D.alphabet;
+  U32Ref clist = U32Ref(pc.p0 == 0u ? BS_D.clist0 : BS_D.clist1);
+  U32Ref hist = U32Ref(BS_D.hist);
+  U32Ref tab = U32Ref(BS_D.log2_table);
+  I64Ref cost = I64Ref(BS_D.cost);
+  I64Ref cmat = I64Ref(BS_D.cmat);
+  U32Ref alive = U32Ref(BS_D.alive);
+  GroupRef gstate = GroupRef(BS_D.gstate);
+  const uint teams = gl_NumSubgroups;
+  const uint m = BS_D.num_micro;
+
+  if (pc.mode == VBR_BS_CPAIRS_ALL) {
+    // Only the S*(S-1)/2 pairs i < j are enumerated: item q -> row i, column j > i.
+    const uint per_group = S * (S - 1u) / 2u;
+    const uint items = G * per_group;
+    for (uint w = gl_WorkGroupID.x * teams + gl_SubgroupID; w < items; w += gl_NumWorkGroups.x * teams) {
+      const uint g = w / per_group;
+      const uint q = w - g * per_group;
+      // Row i holds S-1-i pairs; rows before i hold i*(2S-1-i)/2. Float guess, integer fix-up.
+      uint i = uint(max(0.0, floor((float(2u * S - 1u) - sqrt(float((2u * S - 1u) * (2u * S - 1u)) - 8.0 * float(q))) * 0.5)));
+      i = min(i, S - 2u);
+      for (uint guard = 0u; guard < 4u && i > 0u && i * (2u * S - 1u - i) / 2u > q; ++guard) --i;
+      for (uint guard = 0u; guard < 4u && (i + 1u) * (2u * S - 2u - i) / 2u <= q; ++guard) ++i;
+      const uint j = q - i * (2u * S - 1u - i) / 2u + i + 1u;
+      const uint base = g * S;
+      const uint sz = min(S, c - base);
+      if (j >= sz) continue;
+      const uint si = min(clist.v[base + i], m - 1u);  // clamp: see block_split_pairs
+      const uint sj = min(clist.v[base + j], m - 1u);
+      const int64_t combo = bs_team_cost(tab, alphabet, hist, si, sj);
+      if (subgroupElect()) {
+        const int64_t d = combo - cost.v[si] - cost.v[sj];
+        const uint mbase = g * S * S;
+        cmat.v[mbase + i * S + j] = d;
+        cmat.v[mbase + j * S + i] = d;
+      }
+    }
+  } else {
+    const uint items = G * S;
+    for (uint w = gl_WorkGroupID.x * teams + gl_SubgroupID; w < items; w += gl_NumWorkGroups.x * teams) {
+      const uint g = w / S;
+      const uint kk = w - g * S;
+      const uint base = g * S;
+      const uint sz = min(S, c - base);
+      const uint a = gstate.v[g].a;
+      if (gstate.v[g].done != 0u || a == VBR_BS_NONE) continue;
+      if (kk >= sz || kk == a || alive.v[base + kk] == 0u) continue;
+      const uint sa = min(clist.v[base + min(a, S - 1u)], m - 1u);  // clamp: see block_split_pairs
+      const uint sk = min(clist.v[base + kk], m - 1u);
+      const int64_t combo = bs_team_cost(tab, alphabet, hist, sa, sk);
+      if (subgroupElect()) {
+        const int64_t d = combo - cost.v[sa] - cost.v[sk];
+        const uint mbase = g * S * S;
+        cmat.v[mbase + a * S + kk] = d;
+        cmat.v[mbase + kk * S + a] = d;
+      }
+    }
+  }
+}

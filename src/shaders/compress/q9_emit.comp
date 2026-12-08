@@ -1,0 +1,76 @@
+// q9 parallel lazy parser: BrotliToken emission. One thread per slot t in [0, slots) (slot
+// layout: q9_slotinfo.comp). Slot t writes cnt = out_off[t + 1] - out_off[t] tokens at
+// out_off[t]: cnt - 1 literal-only chunks of 65535 literals, then a token with the remaining
+// literals plus the copy (copy_len = slot_len[t], dist_or_dict = slot_key[t]; none for the
+// trailing slot). out_offset = absolute input position of the token's first byte (the parse
+// reproduces the input); the run's literals start at LiteralBuf index litidx[p] - (p - lit)
+// (litidx[p] = slot_li[t], or litidx[n] for the trailing slot).
+// Global thread 0 writes Q9Counts. Tokens are written as uvec4 (BrotliToken layout:
+// out_offset, lit_offset, lit_len | copy_len << 16, dist_or_dict).
+// Push constants (88 bytes): vbr::Q9EmitPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_parse_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Q9U32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Q9Tok {
+  uvec4 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Q9Cnt {
+  uvec4 v;
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t toff;
+  uint64_t slot_pos;
+  uint64_t slot_len;
+  uint64_t slot_key;
+  uint64_t slot_li;
+  uint64_t litidx;
+  uint64_t out_off;
+  uint64_t tokens;
+  uint64_t counts;
+  uint64_t nidx;
+  uint n;
+  uint slots;
+} pc;
+
+layout(local_size_x = VBR_Q9_WG) in;
+
+void main() {
+  Q9U32RO tf = Q9U32RO(pc.toff);
+  Q9U32RO sp = Q9U32RO(pc.slot_pos);
+  Q9U32RO sl = Q9U32RO(pc.slot_len);
+  Q9U32RO oo = Q9U32RO(pc.out_off);
+  Q9Tok toks = Q9Tok(pc.tokens);
+  const uint T = min(tf.v[pc.n], pc.slots - 1u);
+  const uint cap = pc.slots + pc.n / VBR_Q9_MAX_RUN + 1u;  // q9_token_cap(n)
+  const uint total_lits = Q9U32RO(pc.litidx).v[pc.n];
+  if (gl_GlobalInvocationID.x == 0u) {
+    Q9Cnt(pc.counts).v =
+        uvec4(oo.v[pc.slots], total_lits, tf.v[pc.n], Q9U32RO(pc.nidx).v[pc.n] + 1u);
+  }
+  const uint stride = gl_NumWorkGroups.x * VBR_Q9_WG;
+  for (uint t = gl_GlobalInvocationID.x; t < pc.slots; t += stride) {
+    const uint base = oo.v[t];
+    const uint cnt = oo.v[t + 1u] - base;
+    if (cnt == 0u || t > T) continue;
+    const uint lit = (t > 0u) ? sp.v[t - 1u] + sl.v[t - 1u] : 0u;
+    const bool is_copy = t < T;
+    const uint p = is_copy ? sp.v[t] : pc.n;
+    const uint litbase = (is_copy ? Q9U32RO(pc.slot_li).v[t] : total_lits) - (p - lit);
+    const uint copy_len = is_copy ? sl.v[t] : 0u;
+    const uint key = is_copy ? Q9U32RO(pc.slot_key).v[t] : 0u;
+    for (uint c = 0u; c < cnt && base + c < cap; ++c) {
+      const uint off = c * VBR_Q9_MAX_RUN;
+      const uint l = min(p - lit - off, VBR_Q9_MAX_RUN);
+      const bool last = c + 1u == cnt;
+      toks.v[base + c] = uvec4(lit + off, litbase + off, l | ((last ? copy_len : 0u) << 16u),
+                               last ? key : 0u);
+    }
+  }
+}

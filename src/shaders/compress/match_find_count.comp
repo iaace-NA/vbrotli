@@ -1,0 +1,40 @@
+// Match finder stage 1c: per-position candidate counts, derived in position order (coalesced)
+// from the candidate array written by match_find.comp instead of with one scattered byte store
+// per position there. Kept candidates occupy slots 0 .. count-1 and have length >= min_len >= 1;
+// unused slots are all zero, so counts[r] = number of slots with a nonzero length.
+// One thread per position r < m (positions [begin, end) of match_find, r = i - begin).
+//
+// Push constants (24 bytes), mirrored by vbr::MatchCountPush:
+//   0: cands   uint64  MatchCandidate[m * K]
+//   8: counts  uint64  uint8[m]
+//  16: m  20: K (1..8)
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(push_constant, std430) uniform Push {
+  uint64_t cands;
+  uint64_t counts;
+  uint m;
+  uint K;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Cands {
+  uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer Counts {
+  uint8_t v[];
+};
+
+layout(local_size_x = 256) in;
+
+void main() {
+  const uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  const uint r = wg * 256u + gl_LocalInvocationID.x;
+  if (r >= pc.m) return;
+  Cands c = Cands(pc.cands);
+  uint cnt = 0u;
+  for (uint k = 0u; k < pc.K; ++k) cnt += (c.v[r * pc.K + k].x & 0xFFFFu) != 0u ? 1u : 0u;
+  Counts(pc.counts).v[r] = uint8_t(cnt);
+}

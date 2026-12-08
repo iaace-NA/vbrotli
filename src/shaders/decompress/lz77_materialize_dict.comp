@@ -1,0 +1,73 @@
+// lz77_materialize_dict.comp — Pass 2 step 2b (PLAN.md §4): zero-dependency
+// static-dictionary expansion. One invocation per dictionary token from
+// token_scan's compacted list (grid-stride loop over status[DICT_COUNT]):
+// the token is validated (ids in range, transformed length == copy_len, inside
+// out_size) and expanded with vbr_transform_word (M0, verified exact) straight
+// into out[out_offset + lit_len ..). Invalid tokens set VBR_MAT_ERR_DICT and
+// write nothing. Runs before lz77_materialize_tile, which reads these bytes.
+//
+// Push constants (std430, 72 bytes; mirror: DictPush in materializer.cpp):
+//   0 tokens_addr  8 dict_list_addr  16 status_addr  24 out_addr
+//   32 dict_addr  40 lut_addr  48 transforms_addr  56 affixes_addr
+//   64 out_size  68 pad   (uint32)
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "static_dict.glsl"
+#include "lz77_materialize_common.glsl"
+
+layout(push_constant) uniform VbrDictPush {
+  uint64_t tokens_addr;
+  uint64_t dict_list_addr;
+  uint64_t status_addr;
+  uint64_t out_addr;
+  uint64_t dict_addr;
+  uint64_t lut_addr;
+  uint64_t transforms_addr;
+  uint64_t affixes_addr;
+  uint out_size;
+  uint pad;
+} pc;
+
+layout(local_size_x = 64) in;
+
+// Validates dictionary token `dd` whose output starts at `cs` and has the
+// (transformed) length `cl`, then expands it. Returns false if invalid.
+bool expand_dict(uint cs, uint cl, uint dd) {
+  uint transform_id = (dd >> 24) & 0x7Fu;
+  uint word_len = (dd >> 16) & 0x1Fu;
+  uint word_idx = dd & 0xFFFFu;
+  if (transform_id >= uint(VBR_NUM_TRANSFORMS) || word_len < uint(VBR_DICT_MIN_LEN) ||
+      word_len > uint(VBR_DICT_MAX_LEN) || (dd & 0x00E00000u) != 0u) {
+    return false;
+  }
+  uint bits = VbrDictLUTBuf(pc.lut_addr).lut.size_bits_by_length[word_len];
+  if (bits == 0u || bits > 16u || word_idx >= (1u << bits)) return false;
+  TransformEntry te = VbrTransformBuf(pc.transforms_addr).entries[transform_id];
+  uint op = uint(te.op);
+  uint omit = (op >= 1u && op <= 9u) ? op : ((op >= 12u && op <= 20u) ? op - 11u : 0u);
+  uint body = word_len > omit ? word_len - omit : 0u;
+  uint expect = uint(te.prefix_len) + body + uint(te.suffix_len);
+  if (expect != cl || uint64_t(cs) + uint64_t(cl) > uint64_t(pc.out_size)) return false;
+  vbr_transform_word(pc.dict_addr, pc.lut_addr, pc.transforms_addr, pc.affixes_addr,
+                     VbrBytesBuf(pc.out_addr), cs, word_len, word_idx, transform_id);
+  return true;
+}
+
+void main() {
+  VbrMatU32 status = VbrMatU32(pc.status_addr);
+  VbrMatTokens tokens = VbrMatTokens(pc.tokens_addr);
+  VbrMatU32 list = VbrMatU32(pc.dict_list_addr);
+  uint count = min(status.v[VBR_MAT_ST_DICT_COUNT], pc.out_size);
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  bool bad = false;
+  for (uint i = gl_GlobalInvocationID.x; i < count; i += stride) {
+    uvec4 tok = tokens.t[list.v[i]];
+    uint ll = tok.z & 0xFFFFu;
+    if (!expand_dict(tok.x + ll, tok.z >> 16, tok.w)) bad = true;
+  }
+  if (bad) atomicOr(status.v[VBR_MAT_ST_ERROR], VBR_MAT_ERR_DICT);
+}

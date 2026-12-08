@@ -1,0 +1,222 @@
+// cmd_encode.comp — Milestone 3 command encoder: BrotliToken[] -> RFC 7932 insert-and-copy
+// command symbols + distance symbols (+ extra bits), exactly libbrotli's choices.
+//
+// The mapping, the literal-merging rule and the parallel distance-ring formulation are
+// documented in src/common/vbr_cmdenc_abi.h. One shader, five passes selected by the
+// specialization constant PASS (VBR_CE_PASS_*); the host runs vbr::GpuScan (in place)
+// between them. One thread per element, 2D grid (x * y workgroups), every access guarded:
+// threads beyond the pass's range return immediately. No subgroup operations.
+//
+// Push constants: CmdEncPush (48 bytes): tokens, out, meta, scratch, state addresses + n.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_cmdenc_abi.h"
+
+layout(constant_id = 0) const uint PASS = 0u;
+
+layout(local_size_x = VBR_CE_WG) in;
+
+// BrotliToken read as uvec4: x out_offset, y lit_offset, z lit_len | copy_len << 16, w dist.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer CeTokens {
+  uvec4 t[];
+};
+layout(buffer_reference, std430) readonly buffer CeMeta {
+  CmdEncMeta m;
+};
+layout(buffer_reference, std430) buffer CeScratch {
+  uint v[];
+};
+layout(buffer_reference, std430) writeonly buffer CeOut {
+  CmdEncResult r[];
+};
+layout(buffer_reference, std430) buffer CeState {
+  CmdEncState s;
+};
+
+layout(push_constant) uniform CePushBlock {
+  CmdEncPush pc;
+};
+
+uint g_stride;  // n + 1
+
+uint scr(uint array, uint k) { return array * g_stride + k; }
+
+bool tok_is_dict(uvec4 t) { return (t.w & 0x80000000u) != 0u; }
+uint tok_lit(uvec4 t) { return t.z & 0xFFFFu; }
+uint tok_copy(uvec4 t) { return t.z >> 16u; }
+bool tok_is_copy(uvec4 t) { return !tok_is_dict(t) && tok_copy(t) != 0u; }
+// Command token: dict refs, backward copies, and the last token (final insert-only).
+bool tok_is_cmd(uvec4 t, uint i) { return tok_is_dict(t) || tok_copy(t) != 0u || i + 1u == pc.n; }
+
+// Merged insert length of command token i: copy position minus the end of the previous
+// command token (out_offset[0] if none). Wraps when out_offset is inconsistent; the caller
+// range-checks it against VBR_CE_MAX_INSERT.
+uint insert_len_of(CeTokens tok, CeScratch sc, uvec4 t, uint i) {
+  uint rank = sc.v[scr(VBR_CE_SCR_CR, i)];
+  uint prev_end = rank > 0u ? sc.v[scr(VBR_CE_SCR_CMDEND, rank - 1u)] : tok.t[0].x;
+  return t.x + tok_lit(t) - prev_end;
+}
+
+// Ring before the copy with rank `copy_rank` (= ring before any token whose copy rank is
+// copy_rank): the last four pushes, padded with ring_init.
+void ring_at(CeScratch sc, CeMeta meta, uint copy_rank, out uint ring[4]) {
+  uint q = sc.v[scr(VBR_CE_SCR_PR, copy_rank)];
+  for (uint m = 0u; m < 4u; ++m) {
+    ring[m] = q > m ? sc.v[scr(VBR_CE_SCR_PD, q - 1u - m)] : meta.m.ring_init[m - q];
+  }
+}
+
+void main() {
+  const uint n = pc.n;
+  g_stride = n + 1u;
+  const uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * VBR_CE_WG +
+                 gl_LocalInvocationID.x;
+  if (i > n) return;
+
+  CeTokens tok = CeTokens(pc.tokens_addr);
+  CeMeta meta = CeMeta(pc.meta_addr);
+  CeScratch sc = CeScratch(pc.scratch_addr);
+
+  if (PASS == VBR_CE_PASS_FLAGS) {
+    uint fc = 0u, fb = 0u;
+    if (i < n) {
+      uvec4 t = tok.t[i];
+      fc = tok_is_cmd(t, i) ? 1u : 0u;
+      fb = tok_is_copy(t) ? 1u : 0u;
+    } else {
+      CeState(pc.state_addr).s.error_bits = 0u;
+    }
+    sc.v[scr(VBR_CE_SCR_CR, i)] = fc;
+    sc.v[scr(VBR_CE_SCR_BR, i)] = fb;
+    return;
+  }
+
+  if (PASS == VBR_CE_PASS_SCATTER) {
+    if (i >= n) return;
+    uvec4 t = tok.t[i];
+    if (tok_is_cmd(t, i)) {
+      sc.v[scr(VBR_CE_SCR_CMDEND, sc.v[scr(VBR_CE_SCR_CR, i)])] = t.x + tok_lit(t) + tok_copy(t);
+    }
+    if (tok_is_copy(t)) sc.v[scr(VBR_CE_SCR_CD, sc.v[scr(VBR_CE_SCR_BR, i)])] = t.w;
+    return;
+  }
+
+  if (PASS == VBR_CE_PASS_PUSHFLAGS || PASS == VBR_CE_PASS_PUSHSCATTER) {
+    const uint ncopies = sc.v[scr(VBR_CE_SCR_BR, n)];
+    uint pf = 0u;
+    if (i < ncopies) {
+      uint prev = i > 0u ? sc.v[scr(VBR_CE_SCR_CD, i - 1u)] : meta.m.ring_init[0];
+      pf = sc.v[scr(VBR_CE_SCR_CD, i)] != prev ? 1u : 0u;
+    }
+    if (PASS == VBR_CE_PASS_PUSHFLAGS) {
+      sc.v[scr(VBR_CE_SCR_PR, i)] = pf;
+    } else if (pf != 0u) {
+      sc.v[scr(VBR_CE_SCR_PD, sc.v[scr(VBR_CE_SCR_PR, i)])] = sc.v[scr(VBR_CE_SCR_CD, i)];
+    }
+    return;
+  }
+
+  // ---- PASS == VBR_CE_PASS_ENCODE ----------------------------------------------------------
+  CeState st = CeState(pc.state_addr);
+  if (i == n) {
+    // Stream state: ring after the last token, command count.
+    uint ring[4];
+    const uint ncopies = sc.v[scr(VBR_CE_SCR_BR, n)];
+    ring_at(sc, meta, ncopies, ring);
+    st.s.ring_out[0] = ring[0];
+    st.s.ring_out[1] = ring[1];
+    st.s.ring_out[2] = ring[2];
+    st.s.ring_out[3] = ring[3];
+    st.s.num_pushes = sc.v[scr(VBR_CE_SCR_PR, ncopies)];
+    uint ncmd = sc.v[scr(VBR_CE_SCR_CR, n)];
+    if (n > 0u) {
+      uvec4 tl = tok.t[n - 1u];
+      if (!tok_is_dict(tl) && tok_copy(tl) == 0u && insert_len_of(tok, sc, tl, n - 1u) == 0u) {
+        ncmd -= 1u;  // empty trailing insert-only command is skipped
+      }
+    }
+    st.s.num_commands = ncmd;
+    return;
+  }
+
+  uvec4 t = tok.t[i];
+  CmdEncResult res;
+  res.cmd = 0u;
+  res.ins_extra = 0u;
+  res.copy_extra = 0u;
+  res.nbits = 0u;
+  res.dist_sym = 0u;
+  res.dist_extra = 0u;
+  CeOut outb = CeOut(pc.out_addr);
+
+  if (!tok_is_cmd(t, i)) {
+    res.cmd = VBR_CE_F_SKIP;
+    outb.r[i] = res;
+    return;
+  }
+
+  const bool is_dict = tok_is_dict(t);
+  const bool lit_only = !is_dict && tok_copy(t) == 0u;  // final insert-only candidate
+  const uint pos = t.x + tok_lit(t);
+  const uint insert_len = insert_len_of(tok, sc, t, i);
+  uint err = 0u;
+  if (insert_len > VBR_CE_MAX_INSERT) err |= VBR_CE_ERR_INSERT;
+
+  if (lit_only && insert_len == 0u && err == 0u) {
+    res.cmd = VBR_CE_F_SKIP;
+    outb.r[i] = res;
+    return;
+  }
+
+  uint copy_len = 4u;  // insert-only: libbrotli InitInsertCommand copy-length code for 4
+  uint code = 16u;     // insert-only: never emitted
+  uint flags = 0u;
+  if (lit_only) {
+    flags = VBR_CE_F_INSERT_ONLY;
+  } else {
+    const uint max_distance = min(pos, (1u << meta.m.lgwin) - 16u);
+    if (is_dict) {
+      const uint word_len = (t.w >> 16u) & 0xFFu;
+      const uint ndbits = word_len < 32u ? meta.m.dict_size_bits[word_len] : 0u;
+      const uint dist = vbr_ce_dict_distance(t.w, ndbits, max_distance);
+      if (dist == 0u) err |= VBR_CE_ERR_DICT;
+      copy_len = word_len;
+      code = dist + 15u;
+      flags = VBR_CE_F_DICT;
+    } else {
+      const uint d = t.w;
+      copy_len = tok_copy(t);
+      if (copy_len < 2u) err |= VBR_CE_ERR_COPY_LEN;
+      if (d == 0u || d > max_distance) err |= VBR_CE_ERR_DISTANCE;
+      uint ring[4];
+      ring_at(sc, meta, sc.v[scr(VBR_CE_SCR_BR, i)], ring);
+      code = vbr_ce_distance_code(d, max_distance, ring[0], ring[1], ring[2], ring[3]);
+    }
+  }
+
+  if (err != 0u) {
+    res.cmd = VBR_CE_F_ERROR | err;
+    atomicOr(st.s.error_bits, err);
+    outb.r[i] = res;
+    return;
+  }
+
+  const uint ic = vbr_ce_insert_code(insert_len);
+  const uint jc = vbr_ce_copy_code(copy_len);
+  const uint sym = vbr_ce_combine(ic, jc, !lit_only && code == 0u);
+  res.ins_extra = insert_len - meta.m.ins_base[ic];
+  res.copy_extra = copy_len - meta.m.copy_base[jc];
+  res.nbits = meta.m.ins_extra[ic] | (meta.m.copy_extra[jc] << 8u);
+  if (!lit_only && sym >= 128u) {
+    CeDistEnc de = vbr_ce_prefix_encode(code, meta.m.ndirect, meta.m.npostfix);
+    flags |= VBR_CE_F_HAS_DIST;
+    res.dist_sym = de.sym;
+    res.dist_extra = de.extra;
+    res.nbits |= de.nbits << 16u;
+  }
+  res.cmd = sym | flags;
+  outb.r[i] = res;
+}

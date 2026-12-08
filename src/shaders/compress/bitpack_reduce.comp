@@ -1,0 +1,33 @@
+// Bit packer pass 1 (PLAN.md §5 stage 5): tile_sums[tile] = sum of min(nbits, 32) over the
+// VBR_BITPACK_TILE entries of the tile. One workgroup per tile, 2D grid. Push: BitpackPush.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "bitpack_common.glsl"
+
+layout(local_size_x = VBR_BITPACK_WG_SIZE) in;
+
+shared uint s_sum;
+
+void main() {
+  const uint tile = bp_group_id();
+  if (tile >= pc.num_tiles) return;  // uniform per workgroup
+  const uint t = gl_LocalInvocationID.x;
+  if (t == 0u) s_sum = 0u;
+  barrier();
+  BpEntries ent = BpEntries(pc.entries_addr);
+  const uint base = tile * VBR_BITPACK_TILE;
+  uint sum = 0u;
+  for (uint k = 0u; k < VBR_BITPACK_PER_THREAD; ++k) {
+    const uint idx = base + k * VBR_BITPACK_WG_SIZE + t;
+    if (idx < pc.num_entries) sum += bp_clamp_nbits(ent.e[idx].y);
+  }
+  sum = subgroupAdd(sum);
+  if (subgroupElect()) atomicAdd(s_sum, sum);
+  barrier();
+  if (t == 0u) BpU32(pc.tile_sums_addr).v[tile] = s_sum;
+}

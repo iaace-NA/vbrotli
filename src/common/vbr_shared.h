@@ -39,12 +39,29 @@ struct MatchCandidate {
 };
 
 // Shared command token (compressor stage 4->6, decompressor pass 1->2).
+//
+// A token produces lit_len + copy_len output bytes at out_offset:
+//   1. lit_len literals copied from LiteralBuf[lit_offset ..];
+//   2. copy_len bytes from one of
+//      - a backward copy, dist_or_dict = dist (bit 31 clear, dist >= 1, at most
+//        the number of bytes produced before this byte): out[p] = out[p - dist]
+//        byte by byte, so dist < copy_len repeats the last `dist` bytes (RLE);
+//      - a static dictionary word, bit 31 set:
+//          (1u << 31) | (transform_id << 24) | (word_len << 16) | word_idx
+//        transform_id < 121 (bits 24..30), word_len 4..24 (bits 16..20; bits
+//        21..23 zero), word_idx < 2^size_bits_by_length[word_len] (bits 0..15).
+//        copy_len is the TRANSFORMED output length, so the scan over
+//        lit_len + copy_len is exact for every kind of token.
+// lit_len/copy_len are 16-bit: producers split longer runs/copies into several
+// tokens (a long copy = several tokens with the same dist; equivalent). Tokens
+// with lit_len = copy_len = 0 are allowed. out_offset is written by the
+// materializer's scan (exclusive prefix sum of lit_len + copy_len).
 struct BrotliToken {
-  uint32_t out_offset;  // populated by parallel exclusive prefix sum
-  uint32_t lit_offset;  // offset into flat LiteralBuf
+  uint32_t out_offset;    // populated by parallel exclusive prefix sum
+  uint32_t lit_offset;    // offset into flat LiteralBuf
   uint16_t lit_len;
-  uint16_t copy_len;
-  uint32_t dist_or_dict;  // backward dist, or (1<<31) | (transform<<24) | word_id
+  uint16_t copy_len;      // backward-copy length, or transformed dictionary-word length
+  uint32_t dist_or_dict;  // backward dist (bit 31 clear), or dictionary word (see above)
 };
 
 // Two-level canonical Huffman entry (8-bit root = 256 entries, 1 KB per tree).

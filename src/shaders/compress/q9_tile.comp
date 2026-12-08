@@ -1,0 +1,99 @@
+// q9 parallel lazy parser, walk passes on tiles of VBR_Q9_TILE positions (one workgroup per
+// tile, grid-stride over tiles; see vbr_parse_abi.h). Tile [s, e), e = min(s + TILE, n).
+// LDS J[k] starts as next[s + k] and is squared VBR_Q9_TILE_LOG times, absorbing at >= e
+// (J(x) = x for x >= e); every step advances at least 1, so afterwards J[k] = first orbit
+// point of s + k at or beyond e.
+//   MODE 0: exit[s + k] = J[k]; nodef[J[k]] = 1 (benign: every writer stores 1).
+//   MODE 1: mark[k] = 1 for the tile's entry (node with rn set; at most one per tile); each
+//           round also does mark[J[k] - s] |= mark[k] for J[k] < e (benign monotone race, as
+//           in q9_walk.comp). After VBR_Q9_TILE_LOG rounds the marks are exactly the orbit
+//           points inside the tile (< TILE of them); reached[s + k] = mark[k].
+// Push constants (48 bytes): vbr::Q9TilePush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_parse_abi.h"
+
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Q9U32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Q9U32 {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer Q9U8RO {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer Q9U8 {
+  uint8_t v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t next;
+  uint64_t exit_;
+  uint64_t nodef;
+  uint64_t rn;
+  uint64_t reached;
+  uint n;
+  uint pad;
+} pc;
+
+#define EPT (VBR_Q9_TILE / VBR_Q9_WG)
+layout(local_size_x = VBR_Q9_WG) in;
+
+shared uint J[VBR_Q9_TILE];
+shared uint mark[VBR_Q9_TILE];
+
+void main() {
+  Q9U32RO nx = Q9U32RO(pc.next);
+  const uint lid = gl_LocalInvocationID.x;
+  const uint tiles = (pc.n + VBR_Q9_TILE - 1u) / VBR_Q9_TILE;
+  for (uint tile = gl_WorkGroupID.x; tile < tiles; tile += gl_NumWorkGroups.x) {
+    const uint s = tile * VBR_Q9_TILE;
+    const uint e = min(s + VBR_Q9_TILE, pc.n);
+    for (uint q = 0u; q < EPT; ++q) {
+      const uint k = lid + q * VBR_Q9_WG;
+      const uint i = s + k;
+      J[k] = (i < e) ? nx.v[i] : e;
+      uint m = 0u;
+      if (MODE == 1u && i < e) {
+        Q9U32RO ni = Q9U32RO(pc.nodef);
+        const uint id = ni.v[i];
+        if (ni.v[i + 1u] != id && Q9U8RO(pc.rn).v[id] != uint8_t(0u)) m = 1u;
+      }
+      mark[k] = m;
+    }
+    barrier();
+    for (uint r = 0u; r < VBR_Q9_TILE_LOG; ++r) {
+      uint nj[EPT];
+      for (uint q = 0u; q < EPT; ++q) {
+        const uint k = lid + q * VBR_Q9_WG;
+        const uint j = J[k];
+        nj[q] = j;
+        if (j < e) {
+          nj[q] = J[j - s];
+          if (MODE == 1u && mark[k] != 0u) mark[j - s] = 1u;
+        }
+      }
+      barrier();
+      for (uint q = 0u; q < EPT; ++q) J[lid + q * VBR_Q9_WG] = nj[q];
+      barrier();
+    }
+    for (uint q = 0u; q < EPT; ++q) {
+      const uint k = lid + q * VBR_Q9_WG;
+      const uint i = s + k;
+      if (i >= e) continue;
+      if (MODE == 0u) {
+        const uint x = min(J[k], pc.n);
+        Q9U32(pc.exit_).v[i] = x;
+        Q9U32(pc.nodef).v[x] = 1u;
+      } else {
+        Q9U8(pc.reached).v[i] = uint8_t(mark[k]);
+      }
+    }
+    barrier();  // LDS reuse by the next tile of this workgroup
+  }
+}

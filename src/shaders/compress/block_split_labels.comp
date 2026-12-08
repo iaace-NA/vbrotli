@@ -1,0 +1,35 @@
+#version 460
+// Cluster bookkeeping, one thread per block (grid-stride).
+//   mode VBR_BS_LABELS_INIT:    p0 = blist selector, p1 = k blocks. Every block becomes its own
+//                               cluster: clist0[j] = label[j] = blist[j], parent[slot] = slot.
+//   mode VBR_BS_LABELS_RESOLVE: p1 = k, p2 = max hops. label[j] = root of label[j] in the
+//                               parent forest (chains within one level are < group size).
+#include "blocksplit_common.glsl"
+
+void main() {
+  const uint k = pc.p1;
+  U32Ref label = U32Ref(BS_D.label);
+  U32Ref parent = U32Ref(BS_D.parent);
+  const uint stride = gl_NumWorkGroups.x * VBR_BS_WG;
+  if (pc.mode == VBR_BS_LABELS_INIT) {
+    U32Ref blist = U32Ref(pc.p0 == 0u ? BS_D.blist0 : BS_D.blist1);
+    U32Ref clist = U32Ref(BS_D.clist0);
+    for (uint j = gl_GlobalInvocationID.x; j < k; j += stride) {
+      const uint s = min(blist.v[j], BS_D.num_micro - 1u);
+      clist.v[j] = s;
+      label.v[j] = s;
+      parent.v[s] = s;
+    }
+  } else {
+    const uint max_hops = pc.p2;
+    for (uint j = gl_GlobalInvocationID.x; j < k; j += stride) {
+      uint x = min(label.v[j], BS_D.num_micro - 1u);  // clamp: see block_split_pairs
+      for (uint h = 0u; h < max_hops; ++h) {
+        const uint px = min(parent.v[x], BS_D.num_micro - 1u);
+        if (px == x) break;
+        x = px;
+      }
+      label.v[j] = x;
+    }
+  }
+}

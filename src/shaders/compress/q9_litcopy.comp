@@ -1,0 +1,41 @@
+// q9 parallel lazy parser, pass 8: LiteralBuf. j in [0, n): byte j is a literal iff
+// litidx[j + 1] != litidx[j] (litidx = exclusive scan of litf); then lits[litidx[j]] = data[j].
+// Literal bytes are exactly the visited non-copy positions, in stream order, so every token's
+// literals are contiguous in LiteralBuf. Push constants (32 bytes): vbr::Q9LitCopyPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_parse_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer Q9U8RO {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer Q9U8 {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Q9U32RO {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t data;
+  uint64_t lits;
+  uint64_t litidx;
+  uint n;
+  uint pad;
+} pc;
+
+layout(local_size_x = VBR_Q9_WG) in;
+
+void main() {
+  Q9U8RO data = Q9U8RO(pc.data);
+  Q9U8 lits = Q9U8(pc.lits);
+  Q9U32RO li = Q9U32RO(pc.litidx);
+  const uint stride = gl_NumWorkGroups.x * VBR_Q9_WG;
+  for (uint j = gl_GlobalInvocationID.x; j < pc.n; j += stride) {
+    const uint k = li.v[j];
+    if (li.v[j + 1u] != k && k < pc.n) lits.v[k] = data.v[j];
+  }
+}

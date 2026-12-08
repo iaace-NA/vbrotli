@@ -1,0 +1,37 @@
+// Match finder stage 1a': after the sort, gather for every sorted entry s the 8 bytes following
+// its 4-byte key: ext = LE64(data + vals[s] + 4) (bytes past the n + 8 readable ones read as 0),
+// split into ext_lo[s] / ext_hi[s]. match_find compares these in sorted order (coalesced) and only reads
+// `data` at random for matches of 12 bytes or more. 2-D grid of 256-thread workgroups.
+//
+// Push constants (40 bytes), mirrored by vbr::MatchGatherPush:
+//   0: vals    uint64  sorted uint32 positions[n]
+//   8: data    uint64  n + 8 bytes (8-byte aligned, zero padded)
+//  16: ext_lo  uint64  uint32[n]  bytes i+4 .. i+7
+//  24: ext_hi  uint64  uint32[n]  bytes i+8 .. i+11
+//  32: n  36: pad
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "match_util.glsl"
+
+layout(push_constant, std430) uniform Push {
+  uint64_t vals;
+  uint64_t data;
+  uint64_t ext_lo;
+  uint64_t ext_hi;
+  uint n;
+  uint pad;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  const uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  const uint s = wg * 256u + gl_LocalInvocationID.x;
+  if (s >= pc.n) return;
+  const uint i = VbrMatchU32(pc.vals).v[s];
+  const uvec2 e = unpackUint2x32(vbr_match_ld64u(VbrMatchU64(pc.data), vbr_match_nwords(pc.n), i + 4u));
+  VbrMatchU32(pc.ext_lo).v[s] = e.x;
+  VbrMatchU32(pc.ext_hi).v[s] = e.y;
+}

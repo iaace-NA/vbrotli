@@ -1,0 +1,126 @@
+#version 460
+// Block split output.
+//   mode VBR_BS_FINAL_RUNS  (single WG; p0 = blist selector, p1 = k blocks):
+//     coalesces adjacent blocks with the same cluster root into runs, writes run starts and
+//     root slots, and firstkey[root] = max(k - first run index) (firstkey pre-zeroed).
+//   mode VBR_BS_FINAL_TYPES (single WG; p0 = clist selector, p1 = c clusters <= 256):
+//     type id = rank of first appearance; copies type histograms; computes the estimate
+//       total = sum_types H(type) + (runs - 1) * C_switch
+//     and falls back to a single block when total > H(whole stream).
+//   mode VBR_BS_FINAL_EMIT  (grid over runs): run lengths and type ids.
+#include "blocksplit_common.glsl"
+
+shared uint sh_tot[VBR_BS_MAX_ALPHABET];
+#define BS_COUNT(i) sh_tot[i]
+#include "blocksplit_cost.glsl"
+
+shared uint sh_slot_by_rank[VBR_BS_MAX_TYPES];
+shared int64_t sh_types_bits;
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint n = BS_D.n;
+  const uint alphabet = BS_D.alphabet;
+  BsStateRef st = BsStateRef(BS_D.state);
+  U32Ref label = U32Ref(BS_D.label);
+  U32Ref firstkey = U32Ref(BS_D.firstkey);
+  U32Ref type_of = U32Ref(BS_D.type_of);
+  U32Ref run_label = U32Ref(BS_D.run_label);
+  U32Ref out_blocks = U32Ref(BS_D.out_blocks);
+  U32Ref out_types = U32Ref(BS_D.out_types);
+  U32Ref out_hist = U32Ref(BS_D.out_hist);
+  U32Ref hist = U32Ref(BS_D.hist);
+  U32Ref tab = U32Ref(BS_D.log2_table);
+  I64Ref cost = I64Ref(BS_D.cost);
+
+  if (pc.mode == VBR_BS_FINAL_RUNS) {
+    if (gl_WorkGroupID.x != 0u) return;
+    const uint k = pc.p1;
+    U32Ref blist = U32Ref(pc.p0 == 0u ? BS_D.blist0 : BS_D.blist1);
+    const uint chunk = (k + VBR_BS_WG - 1u) / VBR_BS_WG;
+    const uint j0 = min(k, lid * chunk);
+    const uint j1 = min(k, j0 + chunk);
+    uint cnt = 0u;
+    for (uint j = j0; j < j1; ++j) {
+      if (j == 0u || label.v[j] != label.v[j - 1u]) ++cnt;
+    }
+    uint r = bs_wg_exclusive_scan(cnt);
+    const uint runs = bs_scan_total;
+    for (uint j = j0; j < j1; ++j) {
+      const uint lj = label.v[j];
+      if (j == 0u || lj != label.v[j - 1u]) {
+        out_blocks.v[2u * r] = blist.v[j] * VBR_BS_MICRO;
+        run_label.v[r] = lj;
+        atomicMax(firstkey.v[lj], k - r);
+        ++r;
+      }
+    }
+    if (lid == 0u) st.s.num_runs = runs;
+  } else if (pc.mode == VBR_BS_FINAL_TYPES) {
+    if (gl_WorkGroupID.x != 0u) return;
+    U32Ref clist = U32Ref(pc.p0 == 0u ? BS_D.clist0 : BS_D.clist1);
+    const uint c = min(pc.p1, VBR_BS_MAX_TYPES);
+    if (lid < c) {
+      const uint s = clist.v[lid];
+      const uint fk = firstkey.v[s];
+      uint rank = 0u;
+      for (uint t = 0u; t < c; ++t) rank += firstkey.v[clist.v[t]] > fk ? 1u : 0u;
+      type_of.v[s] = rank;
+      sh_slot_by_rank[rank] = s;
+    }
+    if (lid == 0u) {
+      int64_t tb = 0;
+      for (uint t = 0u; t < c; ++t) tb += cost.v[clist.v[t]];
+      sh_types_bits = tb;
+    }
+    barrier();
+    for (uint x = lid; x < alphabet; x += VBR_BS_WG) {
+      uint v = 0u;
+      for (uint t = 0u; t < c; ++t) v += hist.v[sh_slot_by_rank[t] * alphabet + x];
+      sh_tot[x] = v;
+    }
+    barrier();
+    // Every subgroup evaluates the same cost, so every lane has the result without a broadcast.
+    const int64_t single = bs_team_cost(tab, alphabet, hist, 0u, 0u);
+    barrier();
+    const uint runs = st.s.num_runs;
+    const int64_t types_bits = sh_types_bits;
+    const int64_t total = types_bits + int64_t(runs - 1u) * BS_D.switch_cost;
+    const bool fallback = total > single;
+    if (fallback) {
+      for (uint x = lid; x < alphabet; x += VBR_BS_WG) out_hist.v[x] = sh_tot[x];
+    } else {
+      for (uint t = 0u; t < c; ++t) {
+        const uint s = sh_slot_by_rank[t];
+        for (uint x = lid; x < alphabet; x += VBR_BS_WG) {
+          out_hist.v[t * alphabet + x] = hist.v[s * alphabet + x];
+        }
+      }
+    }
+    barrier();
+    if (lid == 0u) {
+      st.s.single_bits = single;
+      st.s.types_bits = types_bits;
+      st.s.fallback = fallback ? 1u : 0u;
+      st.s.num_types = fallback ? 1u : c;
+      st.s.num_runs = fallback ? 1u : runs;
+      st.s.total_bits = fallback ? single : total;
+    }
+  } else {
+    const uint runs = st.s.num_runs;
+    const bool fallback = st.s.fallback != 0u;
+    const uint stride = gl_NumWorkGroups.x * VBR_BS_WG;
+    for (uint r = gl_GlobalInvocationID.x; r < runs; r += stride) {
+      if (fallback) {
+        out_blocks.v[0] = 0u;
+        out_blocks.v[1] = n;
+        out_types.v[0] = 0u;
+      } else {
+        const uint start = out_blocks.v[2u * r];
+        const uint next = r + 1u < runs ? out_blocks.v[2u * (r + 1u)] : n;
+        out_blocks.v[2u * r + 1u] = next - start;
+        out_types.v[r] = type_of.v[run_label.v[r]];
+      }
+    }
+  }
+}

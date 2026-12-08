@@ -1,0 +1,41 @@
+#version 460
+// Block split stage 2a (one round): merge cost of every adjacent block pair (p, p+1) of the
+// current block list. One subgroup per pair (grid-stride over workgroups x subgroups,
+// dispatched indirectly from BsState::pair_args). Pairs whose two blocks are both clean (unchanged since the previous
+// round) keep their cached pdelta/pcombo, which equal a recomputation bit-for-bit.
+//   pcombo[l] = H(l u r),  pdelta[l] = H(l u r) - H(l) - H(r) - C_switch
+#include "blocksplit_common.glsl"
+
+#define BS_COUNT(i) (hist.v[sa * alphabet + (i)] + hist.v[sb * alphabet + (i)])
+#include "blocksplit_cost.glsl"
+
+void main() {
+  BsStateRef st = BsStateRef(BS_D.state);
+  const uint k = st.s.num_blocks;
+  const uint alphabet = BS_D.alphabet;
+  U32Ref list = U32Ref(st.s.list_sel == 0u ? BS_D.blist0 : BS_D.blist1);
+  U32Ref hist = U32Ref(BS_D.hist);
+  U32Ref tab = U32Ref(BS_D.log2_table);
+  I64Ref cost = I64Ref(BS_D.cost);
+  U32Ref dirty = U32Ref(BS_D.dirty);
+  I64Ref pdelta = I64Ref(BS_D.pdelta);
+  I64Ref pcombo = I64Ref(BS_D.pcombo);
+  const int64_t cswitch = BS_D.switch_cost;
+  const uint m = BS_D.num_micro;
+
+  if (k < 2u) return;
+  const uint teams = gl_NumSubgroups;
+  for (uint p = gl_WorkGroupID.x * teams + gl_SubgroupID; p < k - 1u; p += gl_NumWorkGroups.x * teams) {
+    // Slots are clamped to [0, m): a no-op for valid data, but it keeps every dependent access
+    // in bounds even where an implementation speculates loads of inactive invocations
+    // (observed with llvmpipe).
+    const uint l = min(list.v[p], m - 1u);
+    const uint r = min(list.v[p + 1u], m - 1u);
+    if (dirty.v[l] == 0u && dirty.v[r] == 0u) continue;
+    const int64_t combo = bs_team_cost(tab, alphabet, hist, l, r);
+    if (subgroupElect()) {
+      pcombo.v[l] = combo;
+      pdelta.v[l] = combo - cost.v[l] - cost.v[r] - cswitch;
+    }
+  }
+}

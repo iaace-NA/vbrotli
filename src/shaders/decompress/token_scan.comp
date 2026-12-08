@@ -1,0 +1,107 @@
+// token_scan.comp — Pass 2 step 1 (PLAN.md §4): BrotliToken::out_offset =
+// exclusive scan of (lit_len + copy_len), fused into ONE dispatch with:
+//   * the materializer's tile index: tile_first[m] = the token whose output
+//     range [o, o + len) contains byte m * VBR_MAT_TILE (exactly one token
+//     per tile boundary, since the ranges of non-empty tokens partition the
+//     output);
+//   * the total output size (status[VBR_MAT_ST_TOTAL]; error bit if it is not
+//     out_size);
+//   * a compacted list of the dictionary tokens with copy_len > 0 (token
+//     indices, count in status[VBR_MAT_ST_DICT_COUNT]) for
+//     lz77_materialize_dict.comp. There are at most out_size of them;
+//   * the run epoch: epoch[0] += 1 (persistent word that tags the tile
+//     kernel's map entries, see lz77_materialize_common.glsl).
+//
+// The scan is the same decoupled look-back code as vbr::GpuScan
+// (prefix_sum.glsl); the token's 16 bytes are read as one uvec4.
+//
+// Push constants (std430, 64 bytes; mirror: TokenScanPush in materializer.cpp):
+//   0  tokens_addr       BrotliToken[n] (16-byte aligned), out_offset written
+//   8  tile_first_addr   uint32[num_tiles]
+//   16 status_addr       materializer status words
+//   24 scan_status_addr  look-back status words (zeroed before the dispatch)
+//   32 dict_list_addr    uint32[out_size] (dictionary token indices)
+//   40 epoch_addr        uint32[1], persistent run counter
+//   48 n, 52 out_size, 56 num_tiles, 60 pad   (uint32)
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+#include "prefix_sum.glsl"
+#include "lz77_materialize_common.glsl"
+
+layout(push_constant) uniform VbrTokenScanPush {
+  uint64_t tokens_addr;
+  uint64_t tile_first_addr;
+  uint64_t status_addr;
+  uint64_t scan_status_addr;
+  uint64_t dict_list_addr;
+  uint64_t epoch_addr;
+  uint n;
+  uint out_size;
+  uint num_tiles;
+  uint pad;
+} pc;
+
+layout(local_size_x = VBR_SCAN_LOCAL_SIZE) in;
+
+void main() {
+  uint tile = vbr_scan_claim_tile(pc.scan_status_addr);
+  uint ntiles = (pc.n + VBR_SCAN_TILE - 1u) / VBR_SCAN_TILE;
+  if (tile >= ntiles) return;  // uniform
+  if (tile == 0u && gl_LocalInvocationIndex == 0u) atomicAdd(VbrMatU32(pc.epoch_addr).v[0], 1u);
+
+  VbrMatTokens tokens = VbrMatTokens(pc.tokens_addr);
+  uint base = tile * VBR_SCAN_TILE + gl_LocalInvocationID.x;
+
+  uint v[VBR_SCAN_EPT];
+  for (uint k = 0u; k < VBR_SCAN_EPT; k++) {
+    uint idx = base + k * VBR_SCAN_LOCAL_SIZE;
+    uint z = idx < pc.n ? tokens.t[idx].z : 0u;
+    v[k] = (z & 0xFFFFu) + (z >> 16);
+  }
+  vbr_scan_tile(pc.scan_status_addr, tile, v);
+
+  VbrMatU32 tok_words = VbrMatU32(pc.tokens_addr);
+  VbrMatU32 tile_first = VbrMatU32(pc.tile_first_addr);
+  VbrMatU32 status = VbrMatU32(pc.status_addr);
+  VbrMatU32 dict_list = VbrMatU32(pc.dict_list_addr);
+  for (uint k = 0u; k < VBR_SCAN_EPT; k++) {
+    uint idx = base + k * VBR_SCAN_LOCAL_SIZE;
+    bool is_dict = false;
+    if (idx < pc.n) {
+      uvec4 tok = tokens.t[idx];
+      uint o = v[k];
+      tok_words.v[idx * 4u] = o;
+      uint ll = tok.z & 0xFFFFu;
+      uint cl = tok.z >> 16;
+      uint64_t end = uint64_t(o) + uint64_t(ll + cl);
+      if (ll + cl > 0u) {
+        // Tile boundaries m * TILE inside [o, end): at most 33 per token.
+        uint64_t m_lo = (uint64_t(o) + uint64_t(VBR_MAT_TILE - 1u)) >> VBR_MAT_TILE_SHIFT;
+        uint64_t m_hi = (end - 1ul) >> VBR_MAT_TILE_SHIFT;
+        m_hi = min(m_hi, uint64_t(pc.num_tiles) - 1ul);
+        for (uint64_t m = m_lo; m <= m_hi; m++) tile_first.v[uint(m)] = idx;
+      }
+      if (idx == pc.n - 1u) {
+        status.v[VBR_MAT_ST_TOTAL] = uint(end);
+        if (end != uint64_t(pc.out_size)) atomicOr(status.v[VBR_MAT_ST_ERROR], VBR_MAT_ERR_SIZE);
+      }
+      is_dict = (tok.w & 0x80000000u) != 0u && cl > 0u;
+    }
+    uvec4 bal = subgroupBallot(is_dict);
+    uint cnt = subgroupBallotBitCount(bal);
+    if (cnt > 0u) {  // subgroup-uniform
+      uint dbase = 0u;
+      if (subgroupElect()) dbase = atomicAdd(status.v[VBR_MAT_ST_DICT_COUNT], cnt);
+      dbase = subgroupBroadcastFirst(dbase);
+      uint slot = dbase + subgroupBallotExclusiveBitCount(bal);
+      if (is_dict && slot < pc.out_size) dict_list.v[slot] = idx;
+    }
+  }
+}

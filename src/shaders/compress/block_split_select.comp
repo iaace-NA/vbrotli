@@ -1,0 +1,127 @@
+#version 460
+// Block split stage 2b (one round, single workgroup): chooses a conflict-free set of
+// adjacent merges and compacts the block list.
+//
+// Pair p (blocks p, p+1) is selected iff pdelta_p < 0 and p is a strict local minimum of the
+// key (pdelta_p, p & 1, p) among its neighbouring pairs p-1 and p+1. Two selected pairs
+// therefore never share a block, and the globally best pair is always selected (progress
+// guarantee). The parity term makes runs of equal deltas (identical micro-blocks) merge every
+// even pair in one round instead of one pair per round.
+// Survivors keep their left slot; merged blocks get cost = pcombo and dirty = 1; all other
+// survivors get dirty = 0. Writes the indirect args of the next pairs/merge dispatches and
+// sets `converged` when nothing was selected (all later recorded rounds become no-ops).
+#include "blocksplit_common.glsl"
+
+I64Ref g_pdelta;
+U32Ref g_list;
+uint g_k;
+
+// Small lists (the long tail of rounds) are staged in shared memory with one coalesced pass,
+// so the per-lane serial chunk loops below do not chain global-memory latencies.
+#define BS_SELECT_SHARED 2048u
+shared uint sh_list[BS_SELECT_SHARED];
+shared int64_t sh_delta[BS_SELECT_SHARED];
+bool g_staged;
+
+uint list_at(uint j) { return g_staged ? sh_list[j] : g_list.v[j]; }
+int64_t delta_of(uint p) { return g_staged ? sh_delta[p] : g_pdelta.v[g_list.v[p]]; }
+
+// key(p) < key(q) for neighbours q = p +- 1 (opposite parity): smaller delta, ties to the
+// even index. Out-of-range neighbours never win.
+bool selected(uint p) {
+  if (p + 1u >= g_k) return false;  // p must be a pair index in [0, k-2]
+  const int64_t d = delta_of(p);
+  if (d >= 0) return false;
+  const bool even = (p & 1u) == 0u;
+  if (p > 0u) {
+    const int64_t dl = delta_of(p - 1u);
+    if (!(d < dl || (d == dl && even))) return false;
+  }
+  if (p + 2u < g_k) {
+    const int64_t dr = delta_of(p + 1u);
+    if (!(d < dr || (d == dr && even))) return false;
+  }
+  return true;
+}
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  BsStateRef st = BsStateRef(BS_D.state);
+  if (st.s.converged != 0u) return;
+  const uint k = st.s.num_blocks;
+  const uint sel = st.s.list_sel;
+  g_k = k;
+  g_list = U32Ref(sel == 0u ? BS_D.blist0 : BS_D.blist1);
+  U32Ref out_list = U32Ref(sel == 0u ? BS_D.blist1 : BS_D.blist0);
+  g_pdelta = I64Ref(BS_D.pdelta);
+  I64Ref pcombo = I64Ref(BS_D.pcombo);
+  I64Ref cost = I64Ref(BS_D.cost);
+  U32Ref dirty = U32Ref(BS_D.dirty);
+  U32Ref merges = U32Ref(BS_D.merges);
+
+  g_staged = k <= BS_SELECT_SHARED;
+  if (g_staged) {
+    for (uint j = lid; j < k; j += VBR_BS_WG) {
+      const uint slot = g_list.v[j];
+      sh_list[j] = slot;
+      sh_delta[j] = j + 1u < k ? g_pdelta.v[slot] : int64_t(0);
+    }
+    barrier();
+  }
+
+  const uint chunk = (k + VBR_BS_WG - 1u) / VBR_BS_WG;
+  const uint j0 = min(k, lid * chunk);
+  const uint j1 = min(k, j0 + chunk);
+
+  // Pass 1: count survivors and merges of this lane's chunk.
+  uint ns = 0u, nm = 0u;
+  bool prev_sel = j0 > 0u ? selected(j0 - 1u) : false;
+  for (uint j = j0; j < j1; ++j) {
+    const bool cur_sel = selected(j);
+    if (!prev_sel) ++ns;
+    if (cur_sel) ++nm;
+    prev_sel = cur_sel;
+  }
+  const uint sbase = bs_wg_exclusive_scan(ns);
+  const uint total_s = bs_scan_total;
+  const uint mbase = bs_wg_exclusive_scan(nm);
+  const uint total_m = bs_scan_total;
+
+  if (total_m != 0u) {
+    // Pass 2: emit.
+    uint spos = sbase, mpos = mbase;
+    prev_sel = j0 > 0u ? selected(j0 - 1u) : false;
+    for (uint j = j0; j < j1; ++j) {
+      const bool cur_sel = selected(j);
+      if (!prev_sel) {
+        const uint slot = list_at(j);
+        out_list.v[spos++] = slot;
+        dirty.v[slot] = cur_sel ? 1u : 0u;
+        if (cur_sel) {
+          cost.v[slot] = pcombo.v[slot];
+          merges.v[2u * mpos] = slot;
+          merges.v[2u * mpos + 1u] = list_at(j + 1u);
+          ++mpos;
+        }
+      }
+      prev_sel = cur_sel;
+    }
+  }
+
+  barrier();
+  if (lid == 0u) {
+    if (total_m == 0u) {
+      st.s.converged = 1u;
+      st.s.num_merges = 0u;
+      st.s.pair_args[0] = 0u;
+      st.s.merge_args[0] = 0u;
+    } else {
+      st.s.num_blocks = total_s;
+      st.s.list_sel = 1u - sel;
+      st.s.num_merges = total_m;
+      st.s.rounds = st.s.rounds + 1u;
+      st.s.pair_args[0] = min(total_s - 1u, VBR_BS_MAX_GROUPS_X);
+      st.s.merge_args[0] = min(total_m, VBR_BS_MAX_GROUPS_X);
+    }
+  }
+}

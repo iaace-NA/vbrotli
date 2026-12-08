@@ -1,0 +1,46 @@
+#version 460
+// Block split stage 1: one workgroup per 512-symbol micro-block (grid-stride). Builds the
+// micro-block histogram in shared memory, writes it to hist[slot], its PopulationCost (costed
+// by one subgroup) to cost[slot], marks the block dirty and initialises the block list
+// (blist0[slot] = slot).
+// Symbols >= alphabet are clamped to alphabet - 1 (the CPU reference does the same).
+#include "blocksplit_common.glsl"
+
+shared uint sh_hist[VBR_BS_MAX_ALPHABET];
+#define BS_COUNT(i) sh_hist[i]
+#include "blocksplit_cost.glsl"
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint n = BS_D.n;
+  const uint alphabet = BS_D.alphabet;
+  const uint m = BS_D.num_micro;
+  U16Ref sym = U16Ref(BS_D.symbols);
+  U32Ref hist = U32Ref(BS_D.hist);
+  U32Ref tab = U32Ref(BS_D.log2_table);
+  I64Ref cost = I64Ref(BS_D.cost);
+  U32Ref dirty = U32Ref(BS_D.dirty);
+  U32Ref blist = U32Ref(BS_D.blist0);
+
+  for (uint slot = gl_WorkGroupID.x; slot < m; slot += gl_NumWorkGroups.x) {
+    barrier();
+    for (uint i = lid; i < VBR_BS_MAX_ALPHABET; i += VBR_BS_WG) sh_hist[i] = 0u;
+    barrier();
+    const uint begin = slot * VBR_BS_MICRO;
+    const uint end = min(begin + VBR_BS_MICRO, n);
+    for (uint i = begin + lid; i < end; i += VBR_BS_WG) {
+      const uint s = min(uint(sym.v[i]), alphabet - 1u);
+      atomicAdd(sh_hist[s], 1u);
+    }
+    barrier();
+    for (uint i = lid; i < alphabet; i += VBR_BS_WG) hist.v[slot * alphabet + i] = sh_hist[i];
+    if (gl_SubgroupID == 0u) {  // one subgroup costs the histogram (barrier-free routine)
+      const int64_t h = bs_team_cost(tab, alphabet, hist, 0u, 0u);
+      if (subgroupElect()) {
+        cost.v[slot] = h;
+        dirty.v[slot] = 1u;
+        blist.v[slot] = slot;
+      }
+    }
+  }
+}

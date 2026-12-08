@@ -1,0 +1,56 @@
+// LSD radix sort, phase 1 of a pass: per-tile 256-bin histogram of digit (key >> shift) & 255.
+// One workgroup per tile of VBR_RADIX_TILE keys (2-D grid, see radix_common.glsl).
+// Writes hist[d * tiles + tile] for all 256 digits (digit-major, so radix_scan can scan each
+// digit row contiguously).
+//
+// Push constants (32 bytes), mirrored by vbr::RadixHistPush:
+//   0: keys   uint64  uint32 keys[n]
+//   8: hist   uint64  uint32 hist[256 * tiles]
+//  16: n      uint32
+//  20: shift  uint32  0, 8, 16 or 24
+//  24: tiles  uint32  ceil(n / VBR_RADIX_TILE)
+//  28: pad    uint32
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+#include "radix_common.glsl"
+
+layout(push_constant, std430) uniform Push {
+  uint64_t keys;
+  uint64_t hist;
+  uint n;
+  uint shift;
+  uint tiles;
+  uint pad;
+} pc;
+
+layout(local_size_x = VBR_RADIX_LOCAL_SIZE) in;
+
+shared uint s_hist[256];
+
+void main() {
+  const uint tile = vbr_radix_tile_index();
+  if (tile >= pc.tiles) return;  // uniform for the whole workgroup
+  const uint tid = gl_LocalInvocationID.x;
+  s_hist[tid] = 0u;
+  barrier();
+
+  VbrRadixU32 keys = VbrRadixU32(pc.keys);
+  const uint base = tile * VBR_RADIX_TILE;
+  for (uint r = 0u; r < VBR_RADIX_ITEMS; ++r) {
+    const uint idx = base + r * VBR_RADIX_LOCAL_SIZE + tid;
+    const bool valid = idx < pc.n;
+    const uint d = valid ? (keys.v[idx] >> pc.shift) & 255u : 0u;
+    // One shared atomic per distinct digit per subgroup round (low contention on skewed data).
+    const uvec4 m = vbr_radix_match8(d, valid);
+    if (valid && subgroupBallotExclusiveBitCount(m) == 0u) {
+      atomicAdd(s_hist[d], subgroupBallotBitCount(m));
+    }
+  }
+  barrier();
+
+  VbrRadixU32(pc.hist).v[tid * pc.tiles + tile] = s_hist[tid];
+}

@@ -1,0 +1,309 @@
+// PLAN.md §5 stage 2: exact RFC 7932 static-dictionary matcher.
+//
+// One thread per input position i. For every distinct transform prefix P matching at i, the
+// thread walks the folded input from s = i + |P| through the host-built fold-trie hash table
+// (see vbr_dictmatch_abi.h), validates each terminal byte-exactly for its transform op
+// (identity / uppercase-first / uppercase-all / omit-first-n / omit-last-n) and tries the
+// transforms (P, op, suffix) that can match. The best candidate (longest output; ties ->
+// lower transform id -> shorter word -> lower word index) is written to out[i] (zeros when
+// none). Encoding: see vbr_dictmatch_abi.h.
+//
+// Workgroup: VBR_DM_WG positions; the input bytes [base, base + WG + TILE_PAD) are staged in
+// shared memory (one byte per uint, no 8-bit shared storage needed), together with the
+// divergently indexed parts of DictMatchMeta. No subgroup operations: any subgroup size works
+// (the host requests 32 where supported, which suits the divergent walk on RDNA).
+// Push constants: DictMatchPush (56 bytes). Dispatch: ceil((n - base) / WG) groups, <= 65535
+// per dispatch (DictMatcher::record splits larger inputs).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_shared.h"
+#include "vbr_dictmatch_abi.h"
+
+layout(local_size_x = VBR_DM_WG) in;
+
+layout(buffer_reference, std430) readonly buffer DmBytes {
+  uint8_t b[];
+};
+layout(buffer_reference, std430) readonly buffer DmU32 {
+  uint32_t w[];
+};
+layout(buffer_reference, std430) readonly buffer DmMetaBuf {
+  DictMatchMeta m;
+};
+layout(buffer_reference, std430) readonly buffer DmSlots {
+  DictHashSlot s[];
+};
+layout(buffer_reference, std430) writeonly buffer DmOut {
+  MatchCandidate c[];
+};
+
+layout(push_constant) uniform DmPush {
+  DictMatchPush pc;
+};
+
+shared uint tile[VBR_DM_WG + VBR_DM_TILE_PAD];
+// Workgroup copy of the divergently-indexed parts of DictMatchMeta.
+shared uint s_list_info[VBR_DM_MAX_PREFIXES * VBR_DM_OP_STRIDE];
+shared uint s_sub_range[VBR_DM_MAX_LISTS * VBR_DM_SUFFIX_CLASSES];
+shared uint s_suffix_class[64];
+shared uint s_list_tid[256];
+shared uint s_suffix_len[128];
+shared uint s_suffix_bytes[256];
+shared uint s_len_offset[32];
+
+
+// Best candidate so far (thread-private).
+uint best_len = 0u;
+uint best_tid = 0u;
+uint best_wlen = 0u;
+uint best_widx = 0u;
+
+uint affix_byte(uint w0, uint w1, uint k) {
+  uint w = (k < 4u) ? w0 : w1;
+  return (w >> (8u * (k & 3u))) & 0xFFu;
+}
+
+// Tries the transform list `info` (list id + 1 | longest suffix << 24, see DictMatchMeta) for a
+// validated transformed word of length m at tile position s; the prefix (length plen)
+// already matched. Only suffixes starting with the next input byte can match: their class
+// sub-list is sorted longest-first, so its first full match is the best transform for this
+// word; otherwise the lowest-id empty-suffix transform is.
+void try_list(uint info, uint plen, uint s, uint m, uint rem, uint wlen, uint widx) {
+  if ((info & 0xFFFFu) == 0u) return;               // no transform for (prefix, op)
+  if (plen + m + (info >> 24) < best_len) return;   // cannot reach the best length
+  uint lbase = ((info & 0xFFFFu) - 1u) * uint(VBR_DM_SUFFIX_CLASSES);
+  uint tid = 0xFFFFFFFFu;
+  uint slen = 0u;
+  if (m < rem) {
+    uint b = tile[s + m];
+    uint cls = (s_suffix_class[b >> 2] >> (8u * (b & 3u))) & 0xFFu;
+    uint r = (cls != 0u) ? s_sub_range[lbase + cls] : 0u;
+    uint start = r & 0xFFFFu;
+    uint cnt = r >> 16;
+    for (uint q = 0u; q < cnt; q++) {
+      uint t = s_list_tid[start + q];
+      uint sl = s_suffix_len[t];
+      if (plen + m + sl < best_len) break;  // the rest are no longer
+      if (m + sl > rem) continue;
+      uint s0 = s_suffix_bytes[t * 2u];
+      uint s1 = s_suffix_bytes[t * 2u + 1u];
+      bool ok = true;
+      for (uint k = 1u; k < sl; k++) {  // byte 0 matched via its class
+        if (tile[s + m + k] != affix_byte(s0, s1, k)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        tid = t;
+        slen = sl;
+        break;
+      }
+    }
+  }
+  if (tid == 0xFFFFFFFFu) {
+    uint r0 = s_sub_range[lbase];
+    if ((r0 >> 16) == 0u) return;
+    tid = s_list_tid[r0 & 0xFFFFu];
+  }
+  uint len = plen + m + slen;
+  bool better = len > best_len ||
+                (len == best_len &&
+                 (tid < best_tid ||
+                  (tid == best_tid &&
+                   (wlen < best_wlen || (wlen == best_wlen && widx < best_widx)))));
+  if (better) {
+    best_len = len;
+    best_tid = tid;
+    best_wlen = wlen;
+    best_widx = widx;
+  }
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint base = pc.base + gl_WorkGroupID.x * uint(VBR_DM_WG);
+
+  {
+    DmBytes data = DmBytes(pc.data_addr);
+    for (uint t = lid; t < uint(VBR_DM_WG + VBR_DM_TILE_PAD); t += uint(VBR_DM_WG)) {
+      uint p = base + t;
+      tile[t] = (p < pc.n && p >= base) ? uint(data.b[p]) : 0u;
+    }
+  }
+  {
+    DmMetaBuf meta = DmMetaBuf(pc.meta_addr);
+    for (uint t = lid; t < uint(VBR_DM_MAX_PREFIXES * VBR_DM_OP_STRIDE); t += uint(VBR_DM_WG)) {
+      s_list_info[t] = meta.m.list_info[t];
+    }
+    for (uint t = lid; t < uint(VBR_DM_MAX_LISTS * VBR_DM_SUFFIX_CLASSES); t += uint(VBR_DM_WG)) {
+      s_sub_range[t] = meta.m.sub_range[t];
+    }
+    for (uint t = lid; t < 64u; t += uint(VBR_DM_WG)) s_suffix_class[t] = meta.m.suffix_class[t];
+    for (uint t = lid; t < 256u; t += uint(VBR_DM_WG)) {
+      s_list_tid[t] = meta.m.list_tid[t];
+      s_suffix_bytes[t] = meta.m.suffix_bytes[t];
+    }
+    for (uint t = lid; t < 128u; t += uint(VBR_DM_WG)) s_suffix_len[t] = meta.m.suffix_len[t];
+    for (uint t = lid; t < 32u; t += uint(VBR_DM_WG)) s_len_offset[t] = meta.m.len_offset[t];
+  }
+  barrier();
+
+  uint i = base + lid;
+  if (i >= pc.n || i < base) return;
+
+  DmMetaBuf meta = DmMetaBuf(pc.meta_addr);
+  DmSlots slots = DmSlots(pc.slots_addr);
+  DmU32 terms = DmU32(pc.terms_addr);
+  DmBytes dict = DmBytes(pc.dict_addr);
+
+  uint avail = min(pc.n - i, uint(VBR_DM_TILE_PAD));
+  uint mask = meta.m.slot_mask;
+  uint max_probe = meta.m.max_probe;
+  uint nprefix = min(meta.m.num_prefixes, uint(VBR_DM_MAX_PREFIXES));
+  uint empty_prefix = meta.m.empty_prefix;
+
+  for (uint j = 0u; j < nprefix; j++) {
+    uint plen = meta.m.prefix_len[j];
+    if (plen > avail) continue;
+    uint p0 = meta.m.prefix_bytes[j * 2u];
+    uint p1 = meta.m.prefix_bytes[j * 2u + 1u];
+    bool pok = true;
+    for (uint k = 0u; k < plen; k++) {
+      if (tile[lid + k] != affix_byte(p0, p1, k)) {
+        pok = false;
+        break;
+      }
+    }
+    if (!pok) continue;
+
+    uint s = lid + plen;
+    uint rem = avail - plen;
+    try_list(meta.m.empty_info[j], plen, s, 0u, rem, uint(VBR_DICT_MIN_LEN), 0u);
+
+    // Walk down the fold trie: node(m) = fold(input[s .. s + m)). The first absent node ends
+    // the walk (no terminal can lie beyond it).
+    uint h = VBR_DM_HASH_SEED;
+    uint fst = 0u;
+    uint mmax = min(uint(VBR_DICT_MAX_LEN), rem);
+    uint lr = j * uint(VBR_DM_OP_STRIDE);
+    for (uint m = 1u; m <= mmax; m++) {
+      h = vbr_dm_hash_step(h, vbr_dm_fold(tile[s + m - 1u], fst));
+      uint key = vbr_dm_hash_key(h, m);
+
+      uint home = key & mask;
+      uint info = 0u;
+      bool found = false;
+      for (uint p = 0u; p <= max_probe; p++) {
+        DictHashSlot sl = slots.s[(home + p) & mask];
+        if (sl.key == key) {
+          info = sl.info;
+          found = true;
+          break;
+        }
+        if (sl.key == 0u) break;
+      }
+      if (!found) break;
+
+      uint cnt = info & VBR_DM_INFO_COUNT_MASK;
+      uint off = info >> VBR_DM_INFO_OFF_SHIFT;
+      uint grp = 2u;  // current omit group: 0 = mismatch, 1 = match, 2 = not validated yet
+      for (uint t = 0u; t < cnt; t++) {
+        uint tw = terms.w[2u * (off + t)];
+        uint head = terms.w[2u * (off + t) + 1u];  // first 4 transformed bytes
+        uint op = (tw >> VBR_DM_TERM_OP_SHIFT) & 31u;
+        uint wlen = (tw >> VBR_DM_TERM_LEN_SHIFT) & 31u;
+        uint widx = tw & VBR_DM_TERM_IDX_MASK;
+        uint wbase = s_len_offset[wlen] + widx * wlen;
+        if (op == 0u) {
+          // Fold class: identity / uppercase-first / uppercase-all of the whole word.
+          if (wlen != m) continue;  // key collision with a different length
+          uint r_id = s_list_info[lr + 0u];
+          uint r_uf = s_list_info[lr + 10u];
+          uint r_ua = s_list_info[lr + 11u];
+          uint sm = max(r_id >> 24, max(r_uf >> 24, r_ua >> 24));
+          if (((r_id | r_uf | r_ua) & 0xFFFFu) == 0u || plen + m + sm < best_len) continue;
+          bool eq_id = true, eq_uf = true, eq_ua = true;
+          uint r = 0u, clr = 0u, chars = 0u;
+          for (uint q = 0u; q < m; q++) {
+            uint c = (q < 4u) ? ((head >> (8u * q)) & 0xFFu) : uint(dict.b[wbase + q]);
+            uint x = tile[s + q];
+            uint xa = 0u;  // XOR applied by uppercase at this byte (brotli ToUpperCase parse)
+            if (r == 0u) {
+              chars++;
+              if (c < 0xC0u) {
+                xa = (c >= 0x61u && c <= 0x7Au) ? 32u : 0u;
+              } else {
+                r = (c < 0xE0u) ? 1u : 2u;
+                clr = (c < 0xE0u) ? 32u : 5u;
+              }
+            } else {
+              r--;
+              if (r == 0u) xa = clr;
+            }
+            uint xf = (chars == 1u) ? xa : 0u;
+            eq_id = eq_id && (c == x);
+            eq_uf = eq_uf && ((c ^ xf) == x);
+            eq_ua = eq_ua && ((c ^ xa) == x);
+            if (!(eq_id || eq_uf || eq_ua)) break;
+          }
+          if (eq_id) try_list(r_id, plen, s, m, rem, wlen, widx);
+          if (eq_uf) try_list(r_uf, plen, s, m, rem, wlen, widx);
+          if (eq_ua) try_list(r_ua, plen, s, m, rem, wlen, widx);
+        } else {
+          // Omit-first / omit-last: the transformed word is a raw dictionary substring.
+          // Groups (same transformed bytes) are validated lazily, at most once.
+          if ((tw & VBR_DM_TERM_SAME_CONTENT) == 0u) grp = 2u;
+          bool plain = (tw & VBR_DM_TERM_PLAIN) != 0u;
+          uint linfo = plain ? 0u : s_list_info[lr + op];
+          bool want = plain ? (j == empty_prefix && m >= best_len)
+                            : ((linfo & 0xFFFFu) != 0u && plen + m + (linfo >> 24) >= best_len);
+          if (!want) continue;
+          if (grp == 2u) {
+            bool first = op >= 12u;
+            uint cut = first ? op - 11u : op;
+            bool eq = wlen == m + cut;  // false on a key collision with a different length
+            uint woff = wbase + (first ? cut : 0u);
+            for (uint q = 0u; q < min(m, 4u) && eq; q++) {
+              eq = ((head >> (8u * q)) & 0xFFu) == tile[s + q];
+            }
+            for (uint q = 4u; q < m && eq; q++) eq = uint(dict.b[woff + q]) == tile[s + q];
+            grp = eq ? 1u : 0u;
+          }
+          if (grp == 0u) continue;
+          if (plain) {
+            // Precomputed best of the group for the empty prefix and an empty suffix.
+            uint tid = (tw >> VBR_DM_TERM_TID_SHIFT) & 127u;
+            bool better = m > best_len ||
+                          (tid < best_tid ||
+                           (tid == best_tid &&
+                            (wlen < best_wlen || (wlen == best_wlen && widx < best_widx))));
+            if (better) {
+              best_len = m;
+              best_tid = tid;
+              best_wlen = wlen;
+              best_widx = widx;
+            }
+          } else {
+            try_list(linfo, plen, s, m, rem, wlen, widx);
+          }
+        }
+      }
+    }
+  }
+
+  DmOut outb = DmOut(pc.out_addr);
+  MatchCandidate c;
+  if (best_len != 0u) {
+    c.length_and_flags = best_len | (1u << 16) | (best_tid << 17);
+    c.distance_or_word = (best_wlen << 16) | best_widx;
+  } else {
+    c.length_and_flags = 0u;
+    c.distance_or_word = 0u;
+  }
+  outb.c[i] = c;
+}

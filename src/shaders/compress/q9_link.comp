@@ -1,0 +1,44 @@
+// q9 parallel lazy parser, walk: node graph. i in [0, n]; nidx = exclusive scan of the node
+// flags, node(i) <=> i == n || nidx[i + 1] != nidx[i]. For a node i with k = nidx[i]:
+//   succ[k] = nidx[exit[i]]  (exit[i] is a node: 0 / n / an exit target; exit[n] = n)
+//   rn[k]   = (i == 0)
+// Push constants (40 bytes): vbr::Q9LinkPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_parse_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Q9U32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Q9U32 {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer Q9U8 {
+  uint8_t v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t exit_;
+  uint64_t nidx;
+  uint64_t succ;
+  uint64_t rn;
+  uint n;
+  uint pad;
+} pc;
+
+layout(local_size_x = VBR_Q9_WG) in;
+
+void main() {
+  Q9U32RO ex = Q9U32RO(pc.exit_);
+  Q9U32RO ni = Q9U32RO(pc.nidx);
+  const uint stride = gl_NumWorkGroups.x * VBR_Q9_WG;
+  for (uint i = gl_GlobalInvocationID.x; i <= pc.n; i += stride) {
+    const uint k = ni.v[i];
+    if (i < pc.n && ni.v[i + 1u] == k) continue;  // not a node
+    Q9U32(pc.succ).v[k] = ni.v[min(ex.v[i], pc.n)];
+    Q9U8(pc.rn).v[k] = uint8_t(i == 0u ? 1u : 0u);
+  }
+}

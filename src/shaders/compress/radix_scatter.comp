@@ -1,0 +1,117 @@
+// LSD radix sort, phase 3 of a pass: stable scatter of one tile per workgroup.
+// Destination of an element with digit d in tile t:
+//   excl_scan(totals)[d] + hist[d * tiles + t] + (rank of the element among the tile's digit-d
+//   elements in index order).
+// Ranks: each subgroup owns a contiguous sub-tile (see radix_common.glsl); per round a
+// ballot multisplit gives the rank inside the round, a per-(subgroup, digit) running count in
+// shared memory gives the rank inside the sub-tile, and a per-digit scan over subgroups gives
+// the sub-tile's start inside the tile. All writes go to [0, n) (a permutation).
+//
+// Spec constant 0: MAX_SUBGROUPS = 256 / min subgroup size (sizes the shared count table).
+//
+// Push constants (64 bytes), mirrored by vbr::RadixScatterPush:
+//   0: keys_in   uint64     8: vals_in   uint64
+//  16: keys_out  uint64    24: vals_out  uint64
+//  32: hist      uint64  (scanned by radix_scan)
+//  40: totals    uint64  uint32 totals[256]
+//  48: n uint32  52: shift uint32  56: tiles uint32  60: pad uint32
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+#include "radix_common.glsl"
+
+layout(push_constant, std430) uniform Push {
+  uint64_t keys_in;
+  uint64_t vals_in;
+  uint64_t keys_out;
+  uint64_t vals_out;
+  uint64_t hist;
+  uint64_t totals;
+  uint n;
+  uint shift;
+  uint tiles;
+  uint pad;
+} pc;
+
+layout(local_size_x = VBR_RADIX_LOCAL_SIZE) in;
+layout(constant_id = 0) const uint MAX_SUBGROUPS = 32;
+
+// [subgroup][digit] counts, then start offsets. Row 0 doubles as scratch for the digit scan
+// (the only shared array: 32 KiB at subgroup size 8 fits a 32 KiB shared-memory limit).
+shared uint s_cnt[MAX_SUBGROUPS * 256];
+
+void main() {
+  const uint tile = vbr_radix_tile_index();
+  if (tile >= pc.tiles) return;  // uniform for the whole workgroup
+  const uint tid = gl_LocalInvocationID.x;
+  const uint nsg = gl_NumSubgroups;
+  const uint sg = gl_SubgroupID;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sgsize = gl_SubgroupSize;
+
+  // Global start of digit tid for this tile: exclusive scan of totals (Hillis-Steele in
+  // s_cnt[0..255]) + this tile's offset from radix_scan.
+  const uint total = VbrRadixU32(pc.totals).v[tid];
+  s_cnt[tid] = total;
+  barrier();
+  for (uint off = 1u; off < 256u; off <<= 1) {
+    const uint add = tid >= off ? s_cnt[tid - off] : 0u;
+    barrier();
+    s_cnt[tid] += add;
+    barrier();
+  }
+  const uint digit_base = s_cnt[tid] - total + VbrRadixU32(pc.hist).v[tid * pc.tiles + tile];
+  barrier();
+  for (uint k = tid; k < nsg * 256u; k += VBR_RADIX_LOCAL_SIZE) s_cnt[k] = 0u;
+  barrier();
+
+  // Pass A: load, rank inside the sub-tile.
+  VbrRadixU32 keys_in = VbrRadixU32(pc.keys_in);
+  VbrRadixU32 vals_in = VbrRadixU32(pc.vals_in);
+  const uint sub_base = tile * VBR_RADIX_TILE + sg * sgsize * VBR_RADIX_ITEMS;
+  uint key[VBR_RADIX_ITEMS];
+  uint val[VBR_RADIX_ITEMS];
+  uint rank[VBR_RADIX_ITEMS];  // bits 0..15 rank in sub-tile, bits 16..23 digit, bit 24 invalid
+  for (uint r = 0u; r < VBR_RADIX_ITEMS; ++r) {
+    const uint idx = sub_base + r * sgsize + lane;
+    const bool valid = idx < pc.n;
+    key[r] = valid ? keys_in.v[idx] : 0u;
+    val[r] = valid ? vals_in.v[idx] : 0u;
+    const uint d = (key[r] >> pc.shift) & 255u;
+    const uvec4 m = vbr_radix_match8(d, valid);
+    const uint prior = valid ? s_cnt[sg * 256u + d] : 0u;
+    const uint rk = subgroupBallotExclusiveBitCount(m);
+    subgroupBarrier();  // every lane has read its prior count before the leader updates it
+    if (valid && rk == 0u) s_cnt[sg * 256u + d] = prior + subgroupBallotBitCount(m);
+    subgroupBarrier();
+    rank[r] = valid ? ((prior + rk) | (d << 16)) : (1u << 24);
+  }
+  barrier();
+
+  // Per digit: start of each subgroup's sub-tile within the global output.
+  {
+    uint run = digit_base;
+    for (uint s = 0u; s < nsg; ++s) {
+      const uint c = s_cnt[s * 256u + tid];
+      s_cnt[s * 256u + tid] = run;
+      run += c;
+    }
+  }
+  barrier();
+
+  // Pass B: scatter.
+  VbrRadixU32 keys_out = VbrRadixU32(pc.keys_out);
+  VbrRadixU32 vals_out = VbrRadixU32(pc.vals_out);
+  for (uint r = 0u; r < VBR_RADIX_ITEMS; ++r) {
+    if ((rank[r] >> 24) != 0u) continue;
+    const uint d = (rank[r] >> 16) & 255u;
+    const uint dst = s_cnt[sg * 256u + d] + (rank[r] & 0xFFFFu);
+    if (dst < pc.n) {  // always true for a consistent histogram; guards against OOB writes
+      keys_out.v[dst] = key[r];
+      vals_out.v[dst] = val[r];
+    }
+  }
+}

@@ -1,0 +1,255 @@
+#version 460
+// Clustering: one greedy step per cluster group (one workgroup per group, grid-stride).
+//
+// Keeps, per alive row i, the best partner rbest[i] under the total order
+//   key(i, j) = (cmat[i][j], min(i, j), max(i, j))   (lexicographic, smaller is better),
+// selects the group's minimum pair (i < j) and merges j into i when
+//   delta < 0  or  alive_count > target.
+// Otherwise the group is done. Merging: hist[si] += hist[sj], cost[si] = delta + cost[si] +
+// cost[sj], parent[sj] = si, alive[j] = 0, gstate = (alive - 1, a = i, b = j).
+//
+// Push: p0 = clist selector, p1 = c, p2 = S | (target << 16).
+//   mode VBR_BS_CSELECT_FIRST: initialise alive/gstate and compute every row best by a full scan.
+// When the stage has a single group (G == 1) the kernel also writes BsState::cpairs_args for the
+// next indirect ROW dispatch (0 groups once the group is done).
+//   mode VBR_BS_CSELECT_NEXT:  incremental row-best update after block_split_cpairs (ROW mode)
+//                              refreshed row a: rows that pointed at a or b, and row a itself,
+//                              are rescanned; all others only compare against the new (i, a).
+#include "blocksplit_common.glsl"
+
+shared int64_t sh_bd[VBR_BS_WG];
+shared uint sh_lo[VBR_BS_WG];
+shared uint sh_hi[VBR_BS_WG];
+shared int64_t sh_bd2[32];
+shared uint sh_lo2[32];
+shared uint sh_hi2[32];
+shared uint sh_mi, sh_mj, sh_merge;
+shared int64_t sh_md;
+// Row bests of the current group, kept in shared memory for the whole dispatch
+// (S <= VBR_BS_FINAL_MAX), written back to rbest/rbestd at the end.
+shared uint sh_rb[VBR_BS_FINAL_MAX];
+shared int64_t sh_rd[VBR_BS_FINAL_MAX];
+shared uint sh_res[VBR_BS_FINAL_MAX];
+shared uint sh_alive[VBR_BS_FINAL_MAX];
+shared uint sh_nres;
+
+bool key_less(int64_t d0, uint lo0, uint hi0, int64_t d1, uint lo1, uint hi1) {
+  if (d0 != d1) return d0 < d1;
+  if (lo0 != lo1) return lo0 < lo1;
+  return hi0 < hi1;
+}
+
+// Workgroup argmin of the lanes' (d, lo, hi) keys (lo == NONE: no candidate). Result in
+// sh_bd2[0] / sh_lo2[0] / sh_hi2[0] after the call. Uniform control flow only.
+void wg_argmin(int64_t d, uint lo, uint hi) {
+  const uint lid = gl_LocalInvocationID.x;
+  barrier();
+  sh_bd[lid] = d;
+  sh_lo[lid] = lo;
+  sh_hi[lid] = hi;
+  barrier();
+  if (lid < 32u) {
+    int64_t bd = 0;
+    uint blo = VBR_BS_NONE, bhi = VBR_BS_NONE;
+    for (uint t = lid * (VBR_BS_WG / 32u); t < (lid + 1u) * (VBR_BS_WG / 32u); ++t) {
+      if (sh_lo[t] == VBR_BS_NONE) continue;
+      if (blo == VBR_BS_NONE || key_less(sh_bd[t], sh_lo[t], sh_hi[t], bd, blo, bhi)) {
+        bd = sh_bd[t];
+        blo = sh_lo[t];
+        bhi = sh_hi[t];
+      }
+    }
+    sh_bd2[lid] = bd;
+    sh_lo2[lid] = blo;
+    sh_hi2[lid] = bhi;
+  }
+  barrier();
+  if (lid == 0u) {
+    for (uint t = 1u; t < 32u; ++t) {
+      if (sh_lo2[t] == VBR_BS_NONE) continue;
+      if (sh_lo2[0] == VBR_BS_NONE || key_less(sh_bd2[t], sh_lo2[t], sh_hi2[t], sh_bd2[0], sh_lo2[0], sh_hi2[0])) {
+        sh_bd2[0] = sh_bd2[t];
+        sh_lo2[0] = sh_lo2[t];
+        sh_hi2[0] = sh_hi2[t];
+      }
+    }
+  }
+  barrier();
+}
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint c = pc.p1;
+  const uint S = pc.p2 & 0xFFFFu;
+  const uint target = pc.p2 >> 16u;
+  const uint G = (c + S - 1u) / S;
+  const uint alphabet = BS_D.alphabet;
+  U32Ref clist = U32Ref(pc.p0 == 0u ? BS_D.clist0 : BS_D.clist1);
+  U32Ref hist = U32Ref(BS_D.hist);
+  I64Ref cost = I64Ref(BS_D.cost);
+  I64Ref cmat = I64Ref(BS_D.cmat);
+  U32Ref alive = U32Ref(BS_D.alive);
+  U32Ref rbest = U32Ref(BS_D.rbest);
+  I64Ref rbestd = I64Ref(BS_D.rbestd);
+  U32Ref parent = U32Ref(BS_D.parent);
+  GroupRef gstate = GroupRef(BS_D.gstate);
+  const bool first = pc.mode == VBR_BS_CSELECT_FIRST;
+
+  for (uint g = gl_WorkGroupID.x; g < G; g += gl_NumWorkGroups.x) {
+    const uint base = g * S;
+    const uint sz = min(min(S, c - base), VBR_BS_FINAL_MAX);
+    const uint mbase = g * S * S;
+    uint alive_count = sz;
+    uint a = VBR_BS_NONE, b = VBR_BS_NONE;
+    if (!first) {
+      const BsGroupState gs = gstate.v[g];
+      if (gs.done != 0u) continue;
+      alive_count = gs.alive_count;
+      a = gs.a;
+      b = gs.b;
+    }
+
+    // ---- phase 1: incremental row-best update; collect rows that need a full rescan ----
+    barrier();
+    if (lid == 0u) sh_nres = 0u;
+    barrier();
+    for (uint i = lid; i < sz; i += VBR_BS_WG) {
+      uint rb = VBR_BS_NONE;
+      int64_t rd = 0;
+      if (first) {
+        alive.v[base + i] = 1u;
+        sh_alive[i] = 1u;
+        sh_res[atomicAdd(sh_nres, 1u)] = i;
+      } else {
+        // Issue all loads up front (independent), then decide.
+        const uint al = alive.v[base + i];
+        const uint orb = rbest.v[base + i];
+        const int64_t ord = rbestd.v[base + i];
+        const int64_t d = cmat.v[mbase + a * S + i];  // == cmat[i][a]
+        sh_alive[i] = al;
+        if (al != 0u) {
+          rb = orb;
+          rd = ord;
+          // Only cmat[i][a] changed and cmat[i][b] vanished. If the refreshed (i, a) key beats
+          // the old best key, it is the new best (every other key was already larger); a row
+          // whose old best was neither a nor b otherwise keeps it. Rescan only when the old
+          // best was a or b and the refreshed (i, a) does not beat it.
+          bool need_rescan = i == a || rb == VBR_BS_NONE;
+          if (!need_rescan) {
+            if (key_less(d, min(i, a), max(i, a), rd, min(i, rb), max(i, rb)) || (rb == a && d == rd)) {
+              rb = a;
+              rd = d;
+            } else if (rb == a || rb == b) {
+              need_rescan = true;
+            }
+          }
+          if (need_rescan) sh_res[atomicAdd(sh_nres, 1u)] = i;
+        }
+      }
+      sh_rb[i] = rb;
+      sh_rd[i] = rd;
+    }
+    barrier();
+    const uint nres = sh_nres;
+
+    // ---- phase 2: cooperative full rescans, 8 rows per pass, 32 lanes per row ----
+    const uint seg = lid / 32u, lane = lid % 32u;
+    for (uint t0 = 0u; t0 < nres; t0 += VBR_BS_WG / 32u) {
+      const uint t = t0 + seg;
+      const uint r = t < nres ? sh_res[t] : VBR_BS_NONE;
+      int64_t bd = 0;
+      uint bj = VBR_BS_NONE;
+      if (r != VBR_BS_NONE) {
+        for (uint j = lane; j < sz; j += 32u) {
+          const int64_t d = cmat.v[mbase + r * S + j];
+          if (j == r || sh_alive[j] == 0u) continue;
+          // Fixed row r: key order (d, min(r, j), max(r, j)) == order by (d, j).
+          if (bj == VBR_BS_NONE || d < bd || (d == bd && j < bj)) {
+            bd = d;
+            bj = j;
+          }
+        }
+      }
+      barrier();
+      sh_bd[lid] = bd;
+      sh_lo[lid] = bj;
+      barrier();
+      if (lane == 0u && r != VBR_BS_NONE) {
+        for (uint u = lid + 1u; u < lid + 32u; ++u) {
+          const uint j = sh_lo[u];
+          if (j == VBR_BS_NONE) continue;
+          if (bj == VBR_BS_NONE || sh_bd[u] < bd || (sh_bd[u] == bd && j < bj)) {
+            bd = sh_bd[u];
+            bj = j;
+          }
+        }
+        sh_rb[r] = bj;
+        sh_rd[r] = bd;
+      }
+    }
+    barrier();
+
+    // ---- phase 3: group minimum over the row bests; write row bests back ----
+    int64_t lbd = 0;
+    uint llo = VBR_BS_NONE, lhi = VBR_BS_NONE;
+    for (uint i = lid; i < sz; i += VBR_BS_WG) {
+      const uint rb = sh_rb[i];
+      if (rb == VBR_BS_NONE) continue;  // dead row or no partner
+      const int64_t rd = sh_rd[i];
+      rbest.v[base + i] = rb;
+      rbestd.v[base + i] = rd;
+      const uint lo = min(i, rb), hi = max(i, rb);
+      if (llo == VBR_BS_NONE || key_less(rd, lo, hi, lbd, llo, lhi)) {
+        lbd = rd;
+        llo = lo;
+        lhi = hi;
+      }
+    }
+    wg_argmin(lbd, llo, lhi);
+    if (lid == 0u) {
+      const int64_t bd = sh_bd2[0];
+      const uint blo = sh_lo2[0];
+      const bool do_merge = blo != VBR_BS_NONE && (bd < 0 || alive_count > target);
+      sh_merge = do_merge ? 1u : 0u;
+      sh_mi = blo;
+      sh_mj = sh_hi2[0];
+      sh_md = bd;
+    }
+    barrier();
+    if (G == 1u && lid == 0u) {
+      BsStateRef st = BsStateRef(BS_D.state);
+      st.s.cpairs_args[0] = sh_merge != 0u ? min(sz, VBR_BS_MAX_GROUPS_X) : 0u;
+      st.s.cpairs_args[1] = 1u;
+      st.s.cpairs_args[2] = 1u;
+    }
+    if (sh_merge == 0u) {
+      if (lid == 0u) {
+        BsGroupState gs;
+        gs.alive_count = alive_count;
+        gs.a = VBR_BS_NONE;
+        gs.b = VBR_BS_NONE;
+        gs.done = 1u;
+        gstate.v[g] = gs;
+      }
+    } else {
+      const uint i = sh_mi, j = sh_mj;
+      const uint si = clist.v[base + i];
+      const uint sj = clist.v[base + j];
+      for (uint x = lid; x < alphabet; x += VBR_BS_WG) {
+        hist.v[si * alphabet + x] += hist.v[sj * alphabet + x];
+      }
+      if (lid == 0u) {
+        cost.v[si] = sh_md + cost.v[si] + cost.v[sj];
+        parent.v[sj] = si;
+        alive.v[base + j] = 0u;
+        BsGroupState gs;
+        gs.alive_count = alive_count - 1u;
+        gs.a = i;
+        gs.b = j;
+        gs.done = 0u;
+        gstate.v[g] = gs;
+      }
+    }
+    barrier();
+  }
+}

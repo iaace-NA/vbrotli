@@ -1,0 +1,47 @@
+// q9 parallel lazy parser: per-copy slot arrays. i in [0, n) is a copy start iff
+// toff[i + 1] != toff[i] (toff = exclusive scan of the copy flags); then for t = toff[i]:
+//   slot_pos[t] = i, slot_len[t] = best_len[i], slot_key[t] = best_key[i],
+//   slot_li[t] = litidx[i]
+// Coalesced per-position reads; each slot is written by exactly one thread.
+// Push constants (72 bytes): vbr::Q9TokPosPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_parse_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Q9U32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Q9U32 {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t toff;
+  uint64_t litidx;
+  uint64_t best_len;
+  uint64_t best_key;
+  uint64_t slot_pos;
+  uint64_t slot_len;
+  uint64_t slot_key;
+  uint64_t slot_li;
+  uint n;
+  uint pad;
+} pc;
+
+layout(local_size_x = VBR_Q9_WG) in;
+
+void main() {
+  Q9U32RO tf = Q9U32RO(pc.toff);
+  const uint slots = (pc.n >> 2u) + 2u;
+  const uint stride = gl_NumWorkGroups.x * VBR_Q9_WG;
+  for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+    const uint t = tf.v[i];
+    if (tf.v[i + 1u] == t || t >= slots) continue;
+    Q9U32(pc.slot_pos).v[t] = i;
+    Q9U32(pc.slot_len).v[t] = Q9U32RO(pc.best_len).v[i];
+    Q9U32(pc.slot_key).v[t] = Q9U32RO(pc.best_key).v[i];
+    Q9U32(pc.slot_li).v[t] = Q9U32RO(pc.litidx).v[i];
+  }
+}

@@ -52,6 +52,7 @@ target_include_directories(vbr_brotli INTERFACE
   ${brotli_SOURCE_DIR}/c/include
   ${brotli_SOURCE_DIR}/c)
 
+set(VBR_BROTLI_TESTDATA_DIR "${brotli_SOURCE_DIR}/tests/testdata" CACHE PATH "libbrotli official test vectors")
 set(VBR_SILESIA_DIR "${PROJECT_SOURCE_DIR}/tests/vectors/silesia" CACHE PATH "Unpacked Silesia corpus")
 set(VBR_SHADER_OUT_DIR "${CMAKE_BINARY_DIR}/shaders")
 
@@ -62,6 +63,18 @@ include(cmake/VbrShaders.cmake OPTIONAL)   # defines vbr_add_shaders(); owned by
 add_subdirectory(src/host)
 add_subdirectory(src/common)
 add_subdirectory(src/shaders)
+add_subdirectory(src/refdec)
 add_subdirectory(tests/host)
 add_subdirectory(tests/oracle)
 add_subdirectory(tests/gpu)
+add_subdirectory(tests/refdec)
+add_subdirectory(tests/decode)
+add_subdirectory(tests/materialize)
+add_subdirectory(tests/entropy)
+add_subdirectory(tests/match)
+add_subdirectory(tests/dictmatch)
+add_subdirectory(tests/blocksplit)
+add_subdirectory(tests/treeser)
+add_subdirectory(tests/cmdenc)
+add_subdirectory(tests/q9parse)
+add_subdirectory(tools)

@@ -1,0 +1,46 @@
+// q9 parallel lazy parser: tokens per slot. t in [0, slots], T = toff[n]:
+//   t <  T : copy t at p = slot_pos[t], literal run [lit, p), lit = end of copy t-1 (0 if t = 0)
+//   t == T : trailing literal run [lit, n) — a slot only if lit < n
+//   cnt[t] = max(1, ceil(litlen / 65535)) for a slot, else 0 (and cnt[slots] = 0)
+// Copy ends of the parse are strictly increasing, so the previous slot's end is the run start.
+// Push constants (40 bytes): vbr::Q9SlotPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_parse_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Q9U32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Q9U32 {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t toff;
+  uint64_t slot_pos;
+  uint64_t slot_len;
+  uint64_t cnt;
+  uint n;
+  uint slots;
+} pc;
+
+layout(local_size_x = VBR_Q9_WG) in;
+
+void main() {
+  Q9U32RO sp = Q9U32RO(pc.slot_pos);
+  Q9U32RO sl = Q9U32RO(pc.slot_len);
+  Q9U32 cn = Q9U32(pc.cnt);
+  const uint T = min(Q9U32RO(pc.toff).v[pc.n], pc.slots - 1u);  // T <= n / 4 < slots - 1
+  const uint stride = gl_NumWorkGroups.x * VBR_Q9_WG;
+  for (uint t = gl_GlobalInvocationID.x; t <= pc.slots; t += stride) {
+    uint c = 0u;
+    if (t <= T) {
+      const uint lit = (t > 0u) ? sp.v[t - 1u] + sl.v[t - 1u] : 0u;
+      const uint p = (t < T) ? sp.v[t] : pc.n;
+      if (t < T || lit < p) c = max(1u, (p - lit + (VBR_Q9_MAX_RUN - 1u)) / VBR_Q9_MAX_RUN);
+    }
+    cn.v[t] = c;
+  }
+}

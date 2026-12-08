@@ -1,0 +1,95 @@
+// q9 parallel lazy parser, pass 1: per-position candidate scoring (see vbr_parse_abi.h).
+// One thread per position i in [begin, end): scores the counts[i - begin] (<= K) backward
+// candidates and, if VBR_Q9_F_DICT, the dictionary candidate dcands[i]; keeps the best
+// (score desc, len desc, key asc) among those with score > VBR_Q9_MIN_SCORE.
+// Push constants (72 bytes): vbr::Q9ScorePush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_shared.h"
+#include "vbr_parse_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Q9Cand {
+  uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer Q9U8 {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Q9I32 {
+  int v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Q9U32 {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t cands;
+  uint64_t counts;
+  uint64_t dcands;
+  uint64_t best_score;
+  uint64_t best_len;
+  uint64_t best_key;
+  uint n;
+  uint K;
+  uint begin;
+  uint end;
+  uint window;
+  uint flags;
+} pc;
+
+layout(local_size_x = VBR_Q9_WG) in;
+
+void main() {
+  Q9Cand cands = Q9Cand(pc.cands);
+  Q9U8 counts = Q9U8(pc.counts);
+  Q9Cand dcands = Q9Cand(pc.dcands);
+  Q9I32 bs = Q9I32(pc.best_score);
+  Q9U32 bl = Q9U32(pc.best_len);
+  Q9U32 bk = Q9U32(pc.best_key);
+  const uint stride = gl_NumWorkGroups.x * VBR_Q9_WG;
+  const uint cnt_cap = min(pc.K, 8u);
+  for (uint i = pc.begin + gl_GlobalInvocationID.x; i < pc.end; i += stride) {
+    const uint room = pc.n - i;  // longest reference that stays inside the input
+    int best = VBR_Q9_NO_SCORE;
+    uint best_len = 0u;
+    uint best_key = 0u;
+
+    const uint r = i - pc.begin;
+    const uint cnt = min(uint(counts.v[r]), cnt_cap);
+    for (uint k = 0u; k < cnt; ++k) {
+      const uvec2 c = cands.v[r * pc.K + k];
+      const uint len = c.x & 0xFFFFu;
+      const uint dist = c.y;
+      if (len >= VBR_Q9_MIN_BACKWARD_LEN && len <= room && dist != 0u && dist <= i &&
+          dist <= pc.window) {
+        const int s = vbr_q9_score(len, dist);
+        if (s > VBR_Q9_MIN_SCORE && vbr_q9_better(s, len, dist, best, best_len, best_key)) {
+          best = s;
+          best_len = len;
+          best_key = dist;
+        }
+      }
+    }
+
+    if ((pc.flags & VBR_Q9_F_DICT) != 0u) {
+      const uvec2 d = dcands.v[i];
+      const uint len = d.x & 0xFFFFu;
+      const uint wl = d.y >> 16u;
+      if (((d.x >> 16u) & 1u) != 0u && len >= VBR_Q9_MIN_DICT_LEN && len <= room &&
+          wl >= VBR_DICT_MIN_LEN && wl <= VBR_DICT_MAX_LEN) {
+        const uint key = (1u << 31u) | (((d.x >> 17u) & 0x7Fu) << 24u) | d.y;
+        const int s = vbr_q9_score(len, vbr_q9_dict_distance(key, i, pc.window));
+        if (s > VBR_Q9_MIN_SCORE && vbr_q9_better(s, len, key, best, best_len, best_key)) {
+          best = s;
+          best_len = len;
+          best_key = key;
+        }
+      }
+    }
+    bs.v[i] = best;
+    bl.v[i] = best_len;
+    bk.v[i] = best_key;
+  }
+}

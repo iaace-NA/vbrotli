@@ -1,0 +1,448 @@
+// lz77_materialize_tile.comp — Pass 2 steps 2+3 (PLAN.md §4): ONE dispatch
+// that materializes every LZ77 byte. Persistent workgroups of 256
+// invocations each process a sequence of 4 KiB output tiles; an invocation
+// owns 16 consecutive bytes of a tile. Runs after token_scan (out_offset,
+// tile_first, epoch) and lz77_materialize_dict (dictionary bytes are final in
+// out).
+//
+// Tiles are claimed IN ORDER with an atomic ticket (status[TICKET]), so every
+// tile before a claimed one belongs to a workgroup that is already running
+// or finished; a tile only ever waits for bytes of EARLIER tiles, and steps
+// 1-3 below never wait at all, which makes the cross-tile waits deadlock-free
+// (same argument as the decoupled look-back scan in prefix_sum.glsl).
+//
+// Per tile:
+// 1. Classify every byte p of the tile. Tokens are streamed through shared
+//    memory in batches of 256; an invocation binary-searches the token of its
+//    first byte and walks forward (fast path when all 16 bytes lie in one
+//    literal run / copy / RLE run):
+//      literal  -> FINAL, value from LiteralBuf
+//      dict     -> FINAL, value already in out[p]
+//      copy     -> source s(p). Overlapping (RLE) copies are normalized: byte
+//                  kc >= dist of a copy with dist < copy_len reads its
+//                  "representative" cs + kc % dist in the copy's first period
+//                  instead of p - dist. Every pointer goes strictly backwards
+//                  (no cycles) and an RLE run never forms a chain of its own.
+//                  s inside the tile -> LOCAL pointer; s before the tile ->
+//                  GLOBAL(s).
+// 2. Tile-local pointer jumping in shared memory, barrier-separated rounds
+//    (<= 13 = log2(4096) + 1 needed, early exit when nothing is pending):
+//    every LOCAL pointer ends at a FINAL byte (ROOT: value known) or adopts
+//    the GLOBAL(q) pointer of the first byte on its chain that left the tile
+//    (out[p] == out[q], q in an earlier tile).
+// 3. Publish: the tile writes ALL its uint32 map entries (FINAL | tag | value
+//    for known bytes, PENDING | q for GLOBAL ones, see
+//    lz77_materialize_common.glsl), then tile_state[tile] = 1.
+// 4. Resolve (finish_tile; software-pipelined: a workgroup finishes tile i
+//    only after it has published tile i+1, so the waits overlap the next
+//    tile's classification): each invocation polls map[q] of its GLOBAL bytes
+//    until they are FINAL. A PENDING q2 entry is followed at once (pointer
+//    jumping while waiting), so long chains resolve in O(log depth) rounds.
+//    After every round the invocation stores its changed entries (resolved
+//    values and shortcuts) as 16-byte groups, so chains across tiles advance
+//    byte by byte with no tile-wide barrier on the critical path. No
+//    invocation ever waits for another invocation of its own workgroup (q is
+//    always in an earlier tile), so this is also safe on implementations that
+//    run a workgroup's subgroups one after another between barriers.
+// 5. The invocation's 16 out bytes are written once they are all final.
+//
+// Safety valve: an invocation gives up after VBR_MAT_SPIN_LIMIT poll rounds
+// (never expected), publishes FINAL 0 for the bytes it could not resolve (so
+// later tiles still terminate) and counts them in status[UNRESOLVED].
+//
+// Push constants (std430, 80 bytes; mirror: TilePush in materializer.cpp):
+//   0 tokens_addr  8 literals_addr  16 out_addr  24 map_addr (uint32 entries)
+//   32 tile_first_addr  40 tile_state_addr  48 status_addr  56 epoch_addr
+//   64 n  68 out_size  72 literals_size  76 num_tiles   (uint32)
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "lz77_materialize_common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer VbrTileBytes {
+  uint8_t b[];
+};
+// Cross-workgroup communication: coherent (bypass non-coherent caches) and
+// volatile (every poll is a real load).
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent volatile buffer VbrMap {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent volatile buffer VbrState {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer VbrMapX4 {
+  uvec4 v[];
+};
+
+layout(push_constant) uniform VbrTilePush {
+  uint64_t tokens_addr;
+  uint64_t literals_addr;
+  uint64_t out_addr;
+  uint64_t map_addr;
+  uint64_t tile_first_addr;
+  uint64_t tile_state_addr;
+  uint64_t status_addr;
+  uint64_t epoch_addr;
+  uint n;
+  uint out_size;
+  uint literals_size;
+  uint num_tiles;
+} pc;
+
+layout(local_size_x = VBR_MAT_LOCAL_SIZE) in;
+
+// Local entry encoding (s_entry, one per tile byte):
+//   bit 31 set: GLOBAL pointer q = bits 0..29
+//   bit 31 clear: kind in bits 28..29, local index j in bits 0..15
+#define E_GLOBAL 0x80000000u
+#define E_LOCAL 0u
+#define E_FINAL (1u << 28)
+#define E_ROOT (2u << 28)
+#define E_KIND(e) ((e) & 0x30000000u)
+#define E_IDX(e) ((e) & 0xFFFFu)
+#define E_QMASK 0x3FFFFFFFu
+#define MAX_ROUNDS 14u
+#define VBR_MAT_SPIN_LIMIT (1u << 22)
+
+// s_entry is XOR-swizzled (SW) so the 16 consecutive entries of each
+// invocation spread over the LDS banks.
+#define SW(i) ((i) ^ (((i) >> 4) & 15u))
+
+shared uint s_entry[VBR_MAT_TILE];
+shared uint s_val[VBR_MAT_TILE / 4u];  // FINAL byte values, 4 per word
+shared uint s_o[VBR_MAT_LOCAL_SIZE];   // token batch: out_offset
+shared uint s_lo[VBR_MAT_LOCAL_SIZE];  // lit_offset
+shared uint s_lc[VBR_MAT_LOCAL_SIZE];  // lit_len | copy_len << 16
+shared uint s_d[VBR_MAT_LOCAL_SIZE];   // dist_or_dict
+shared uint s_round[MAX_ROUNDS];
+shared uint s_err;
+shared uint s_tile;
+
+// Step 4+5 for one tile (see the header): waits for the GLOBAL bytes in
+// `pend`, then writes the invocation's 16 out bytes at p0. No barriers.
+void finish_tile(uint p0, uint tend, uint key, uint tgt[16], uint pend, uint word[4]) {
+  VbrMap map = VbrMap(pc.map_addr);
+  VbrState state_poll = VbrState(pc.tile_state_addr);
+  uint seen = 0u;              // bit k: tile_state of tgt[k]'s tile seen != 0
+  uint ok_tile = 0xFFFFFFFFu;  // last tile seen published (saves most state loads)
+  uint spins = 0u;
+  VbrMapX4 map4 = VbrMapX4(pc.map_addr);
+  while (pend != 0u && spins < VBR_MAT_SPIN_LIMIT) {
+    spins++;
+    uint dirty = 0u;  // bit k: entry k changed this round (resolved or shortcut)
+    [[unroll]] for (uint k = 0u; k < 16u; k++) {
+      uint bit = 1u << k;
+      if ((pend & bit) != 0u) {
+        // The state and the entry are loaded together. A FINAL entry with this
+        // run's tag is accepted as soon as the state is seen (the tag guards
+        // against a stale entry); a PENDING pointer only once the state was
+        // seen in an EARLIER round, i.e. before the entry load was issued.
+        bool was_seen = (seen & bit) != 0u;
+        uint u = tgt[k] >> VBR_MAT_TILE_SHIFT;
+        uint e = map.v[tgt[k]];
+        if (!was_seen && (u == ok_tile || state_poll.v[u] != 0u)) {
+          seen |= bit;
+          ok_tile = u;
+        }
+        if ((seen & bit) != 0u) {
+          if ((e & VBR_MAP_KEY_MASK) == key) {
+            word[k >> 2] |= (e & 0xFFu) << (8u * (k & 3u));
+            pend &= ~bit;
+            dirty |= bit;
+          } else if (was_seen && (e & VBR_MAP_PENDING) != 0u) {
+            // Pointer jumping while waiting: out[tgt] == out[q2], q2 < tgt.
+            uint q2 = e & VBR_MAP_VALUE_MASK;
+            if (q2 < tgt[k]) {
+              tgt[k] = q2;
+              seen &= ~bit;
+              dirty |= bit;
+            }
+          }
+        }
+      }
+    }
+    // Publish this round's progress (resolved values for later readers,
+    // shortcuts for pointer jumping), one 16-byte store per changed group.
+    [[unroll]] for (uint w = 0u; w < 4u; w++) {
+      if (((dirty >> (4u * w)) & 0xFu) != 0u) {
+        uint m[4];
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+          uint k = 4u * w + i;
+          m[i] = (pend & (1u << k)) != 0u ? (VBR_MAP_PENDING | tgt[k])
+                                          : (key | ((word[w] >> (8u * i)) & 0xFFu));
+        }
+        map4.v[(p0 >> 2) + w] = uvec4(m[0], m[1], m[2], m[3]);
+      }
+    }
+  }
+  if (pend != 0u) {  // spin limit: never expected; keep later tiles terminating
+    [[unroll]] for (uint k = 0u; k < 16u; k++) {
+      if ((pend & (1u << k)) != 0u) map.v[p0 + k] = key;
+    }
+    atomicAdd(VbrMatU32(pc.status_addr).v[VBR_MAT_ST_UNRESOLVED], bitCount(pend));
+  }
+  if (p0 < tend) {
+    VbrMatU32 outw = VbrMatU32(pc.out_addr);
+    if (p0 + 16u <= pc.out_size) {
+      [[unroll]] for (uint w = 0u; w < 4u; w++) outw.v[(p0 >> 2) + w] = word[w];
+    } else {
+      VbrTileBytes outb = VbrTileBytes(pc.out_addr);
+      for (uint k = 0u; k < 16u; k++) {
+        if (p0 + k < pc.out_size) outb.b[p0 + k] = uint8_t((word[k >> 2] >> (8u * (k & 3u))) & 0xFFu);
+      }
+    }
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  VbrMatU32 status = VbrMatU32(pc.status_addr);
+  uint key = VBR_MAP_FINAL | VBR_MAT_EPOCH_TAG(VbrMatU32(pc.epoch_addr).v[0]);
+  uint err = 0u;
+  // The previous tile of this workgroup, still waiting (software pipeline:
+  // its waits overlap the classification of the next tile).
+  bool has_prev = false;
+  uint prev_p0 = 0u, prev_tend = 0u, prev_pend = 0u;
+  uint prev_tgt[16];
+  uint prev_word[4];
+  [[unroll]] for (uint k = 0u; k < 16u; k++) prev_tgt[k] = 0u;
+  [[unroll]] for (uint w = 0u; w < 4u; w++) prev_word[w] = 0u;
+
+  for (;;) {
+    barrier();  // s_tile / s_round of the previous iteration fully consumed
+    if (tid == 0u) s_tile = atomicAdd(status.v[VBR_MAT_ST_TICKET], 1u);
+    if (tid < MAX_ROUNDS) s_round[tid] = 0u;
+    barrier();
+    uint tile = s_tile;
+    if (tile >= pc.num_tiles) break;  // uniform
+    uint tb = tile << VBR_MAT_TILE_SHIFT;
+    uint tend = min(tb + VBR_MAT_TILE, pc.out_size);
+
+    // This invocation owns the 16 consecutive tile bytes i0 + k (k = 0..15).
+    // All per-byte loops are fully unrolled so the arrays stay in registers.
+    // Unclassified bytes (past out_size) stay FINAL 0.
+    uint i0 = tid * 16u;
+    uint p0 = tb + i0;
+    uint ent[16];
+    uint soff[16];       // byte offset to load: LiteralBuf (literal) or out (dict)
+    uint loadmask = 0u;  // bit k: byte k is loaded after classification
+    uint outmask = 0u;   // bit k: ... from out (dictionary byte), else LiteralBuf
+    [[unroll]] for (uint k = 0u; k < 16u; k++) {
+      ent[k] = E_FINAL;
+      soff[k] = 0u;
+    }
+
+    // --- 1. classification, token batches of 256 ------------------------------------------
+    uint t0 = min(VbrMatU32(pc.tile_first_addr).v[tile], pc.n - 1u);
+    for (uint bstart = t0; bstart < pc.n; bstart += VBR_MAT_LOCAL_SIZE) {
+      barrier();  // previous batch fully consumed
+      uint ti = bstart + tid;
+      if (ti < pc.n) {
+        uvec4 tok = VbrMatTokens(pc.tokens_addr).t[ti];
+        s_o[tid] = tok.x;
+        s_lo[tid] = tok.y;
+        s_lc[tid] = tok.z;
+        s_d[tid] = tok.w;
+      }
+      barrier();
+      uint cnt = min(VBR_MAT_LOCAL_SIZE, pc.n - bstart);
+
+      if (p0 < tend) {
+        // Largest j with s_o[j] <= p0 (out_offsets are non-decreasing).
+        uint lo = 0u, hi = cnt;
+        while (lo < hi) {
+          uint mid = (lo + hi) >> 1;
+          if (s_o[mid] <= p0) lo = mid + 1u; else hi = mid;
+        }
+        int j = int(lo) - 1;
+        // Current token fields (j = -1: none; o = end = 0 forces an advance).
+        uint o = 0u, ll = 0u, cl = 0u, lit = 0u, d = 0u, end = 0u;
+        if (j >= 0) {
+          o = s_o[j];
+          ll = s_lc[j] & 0xFFFFu;
+          cl = s_lc[j] >> 16;
+          lit = s_lo[j];
+          d = s_d[j];
+          end = o + ll + cl;
+        }
+        // Fast path: all 16 bytes in one part of one token (long literal runs,
+        // long copies, RLE runs). Same results as the general path below.
+        bool fast = j >= 0 && p0 >= o && p0 + 16u <= end && p0 + 16u <= tend;
+        if (fast) {
+          uint kk0 = p0 - o;
+          uint kc0 = kk0 - ll;  // only meaningful when kk0 >= ll
+          bool copy_ok = kk0 >= ll && (d & 0x80000000u) == 0u && d != 0u && d <= p0;
+          if (kk0 + 16u <= ll && lit + kk0 + 16u <= pc.literals_size) {
+            [[unroll]] for (uint k = 0u; k < 16u; k++) soff[k] = lit + kk0 + k;
+            loadmask = 0xFFFFu;
+          } else if (copy_ok && (d >= cl || kc0 + 16u <= d)) {
+            uint s0 = p0 - d;  // plain copy (no byte is an RLE representative)
+            [[unroll]] for (uint k = 0u; k < 16u; k++) {
+              uint s = s0 + k;
+              ent[k] = s >= tb ? (E_LOCAL | (s - tb)) : (E_GLOBAL | s);
+            }
+          } else if (copy_ok && d < cl && kc0 >= d) {
+            uint r = kc0 % d;  // RLE: representatives o + ll + (kc % d)
+            [[unroll]] for (uint k = 0u; k < 16u; k++) {
+              uint s = o + ll + r;
+              ent[k] = s >= tb ? (E_LOCAL | (s - tb)) : (E_GLOBAL | s);
+              r = r + 1u == d ? 0u : r + 1u;
+            }
+          } else {
+            fast = false;
+          }
+        }
+        uint rmod = 0u;      // (kc % d) of the previous byte of this token
+        bool rvalid = false;
+        if (!fast) [[unroll]] for (uint k = 0u; k < 16u; k++) {
+          uint p = p0 + k;
+          if (p < tend && p >= end && j + 1 < int(cnt)) {
+            // Next token (ranges are contiguous); skip empty tokens.
+            j++;
+            while (j + 1 < int(cnt) && s_o[j + 1] <= p) j++;  // <= 255 steps
+            o = s_o[j];
+            ll = s_lc[j] & 0xFFFFu;
+            cl = s_lc[j] >> 16;
+            lit = s_lo[j];
+            d = s_d[j];
+            end = o + ll + cl;
+            rvalid = false;
+          }
+          if (p < tend && j >= 0 && p >= o && p < end) {  // else: a later batch
+            uint kk = p - o;
+            if (kk < ll) {
+              uint li = lit + kk;
+              if (li < pc.literals_size) {
+                soff[k] = li;
+                loadmask |= 1u << k;
+              } else {
+                err |= VBR_MAT_ERR_LITERALS;
+              }
+            } else {
+              uint kc = kk - ll;
+              if ((d & 0x80000000u) != 0u) {
+                soff[k] = p;  // dictionary byte, written by lz77_materialize_dict
+                loadmask |= 1u << k;
+                outmask |= 1u << k;
+              } else if (d == 0u || d > p) {
+                err |= VBR_MAT_ERR_DIST;
+              } else if (d < cl && kc >= d) {
+                // RLE: representative cs + kc % d in the first period.
+                uint r = rvalid ? (rmod + 1u == d ? 0u : rmod + 1u) : kc % d;
+                rmod = r;
+                rvalid = true;
+                uint s = o + ll + r;
+                ent[k] = s >= tb ? (E_LOCAL | (s - tb)) : (E_GLOBAL | s);
+              } else {
+                uint s = p - d;
+                ent[k] = s >= tb ? (E_LOCAL | (s - tb)) : (E_GLOBAL | s);
+              }
+            }
+          }
+        }
+      }
+      uint last = cnt - 1u;
+      uint last_end = s_o[last] + (s_lc[last] & 0xFFFFu) + (s_lc[last] >> 16);
+      if (last_end >= tend) break;  // uniform: shared values
+    }
+
+    // Independent byte loads (all issued before any is consumed).
+    uint vals[4] = uint[4](0u, 0u, 0u, 0u);
+    [[unroll]] for (uint k = 0u; k < 16u; k++) {
+      bool ld = ((loadmask >> k) & 1u) != 0u;
+      bool from_out = ((outmask >> k) & 1u) != 0u;
+      uint64_t addr = ld ? ((from_out ? pc.out_addr : pc.literals_addr) + uint64_t(soff[k]))
+                         : (pc.out_addr + uint64_t(tb));
+      uint v = uint(VbrTileBytes(addr).b[0]);
+      vals[k >> 2] |= (ld ? v : 0u) << (8u * (k & 3u));
+    }
+
+    // --- 2. tile-local pointer jumping ----------------------------------------------------------
+    [[unroll]] for (uint w = 0u; w < 4u; w++) s_val[tid * 4u + w] = vals[w];
+    [[unroll]] for (uint k = 0u; k < 16u; k++) s_entry[SW(i0 + k)] = ent[k];
+    barrier();
+    bool converged = false;
+    for (uint r = 0u; r < MAX_ROUNDS; r++) {
+      bool pending = false;
+      [[unroll]] for (uint k = 0u; k < 16u; k++) {
+        uint e = s_entry[SW(i0 + k)];
+        if ((e & E_GLOBAL) == 0u && E_KIND(e) == E_LOCAL) {
+          uint jj = E_IDX(e);
+          uint f = s_entry[SW(jj)];
+          uint ne;
+          if ((f & E_GLOBAL) != 0u) {
+            ne = f;  // adopt the global pointer: out[p] == out[jj] == out[q]
+          } else if (E_KIND(f) == E_FINAL) {
+            ne = E_ROOT | jj;
+          } else {
+            ne = f;  // ROOT: terminal; LOCAL: one more hop (pending)
+            pending = pending || (E_KIND(f) == E_LOCAL);
+          }
+          s_entry[SW(i0 + k)] = ne;
+        }
+      }
+      if (subgroupAny(pending) && subgroupElect()) s_round[r] = 1u;
+      barrier();
+      if (s_round[r] == 0u) {
+        converged = true;
+        break;
+      }
+    }
+    if (!converged) err |= VBR_MAT_ERR_LOCAL;
+
+    // --- 3. publish the known bytes -------------------------------------------------------------
+    uint word[4] = uint[4](0u, 0u, 0u, 0u);
+    uint tgt[16];
+    uint pend = 0u;  // bit k: byte k waits for map[tgt[k]]
+    uint mapv[16];   // map entries
+    [[unroll]] for (uint k = 0u; k < 16u; k++) {
+      uint e = s_entry[SW(i0 + k)];
+      tgt[k] = e & E_QMASK;
+      uint src = 0xFFFFFFFFu;  // local index whose value this byte takes
+      if ((e & E_GLOBAL) != 0u) {
+        pend |= 1u << k;
+      } else if (E_KIND(e) == E_FINAL) {
+        src = i0 + k;
+      } else if (E_KIND(e) == E_ROOT) {
+        src = E_IDX(e);
+      }  // E_LOCAL (only if not converged): FINAL 0, error already flagged
+      uint v = 0u;
+      if (src != 0xFFFFFFFFu) v = (s_val[src >> 2] >> (8u * (src & 3u))) & 0xFFu;
+      word[k >> 2] |= v << (8u * (k & 3u));
+      mapv[k] = (pend & (1u << k)) != 0u ? (VBR_MAP_PENDING | tgt[k]) : (key | v);
+    }
+    VbrMapX4 map4 = VbrMapX4(pc.map_addr);  // the map holds whole tiles
+    [[unroll]] for (uint w = 0u; w < 4u; w++) {
+      map4.v[(p0 >> 2) + w] = uvec4(mapv[4u * w], mapv[4u * w + 1u], mapv[4u * w + 2u], mapv[4u * w + 3u]);
+    }
+    uint npend = bitCount(pend);
+    uint sum_pend = subgroupAdd(npend);
+    if (sum_pend > 0u && subgroupElect()) atomicAdd(status.v[VBR_MAT_ST_PRIMARIES], sum_pend);
+    memoryBarrierBuffer();
+    barrier();
+    if (tid == 0u) atomicExchange(VbrMatU32(pc.tile_state_addr).v[tile], 1u);
+
+    if (has_prev) finish_tile(prev_p0, prev_tend, key, prev_tgt, prev_pend, prev_word);
+    has_prev = true;
+    prev_p0 = p0;
+    prev_tend = tend;
+    prev_pend = pend;
+    prev_tgt = tgt;
+    prev_word = word;
+  }
+  if (has_prev) finish_tile(prev_p0, prev_tend, key, prev_tgt, prev_pend, prev_word);
+
+  if (tid == 0u) s_err = 0u;
+  barrier();
+  if (err != 0u) atomicOr(s_err, err);
+  barrier();
+  if (tid == 0u && s_err != 0u) atomicOr(status.v[VBR_MAT_ST_ERROR], s_err);
+}

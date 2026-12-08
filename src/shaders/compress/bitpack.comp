@@ -1,0 +1,82 @@
+// Bit packer pass 3 (PLAN.md §5 stage 5): scatter every entry's bits into the output words.
+//
+// One workgroup per tile of VBR_BITPACK_TILE entries (2D grid). Each subgroup owns a contiguous
+// segment of gl_SubgroupSize * VBR_BITPACK_PER_THREAD entries, loaded row by row (coalesced);
+// subgroup inclusive scans give in-segment bit offsets, a workgroup scan of the segment totals
+// gives segment offsets. The tile's bit range [tile_offsets[tile], +tile_bits) is assembled in a
+// shared-memory word window with shared atomicOr (each entry touches <= 2 words). The window is
+// then written out: interior words with plain coalesced stores (no other tile touches them), the
+// first and last word with global atomicOr (shared with neighbouring tiles / the caller's header
+// bits below initial_bit_offset). Words at index >= out_capacity_words are dropped (overflow is
+// reported by bitpack_scan.comp). Bit offsets are uint64: outputs > 2^32 bits are supported.
+// Push: BitpackPush.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "bitpack_common.glsl"
+
+layout(local_size_x = VBR_BITPACK_WG_SIZE) in;
+
+#define WIN_WORDS (VBR_BITPACK_TILE + 1)  // 31 + 4096 * 32 bits span at most 4097 words
+shared uint s_win[WIN_WORDS];
+
+void main() {
+  const uint tile = bp_group_id();
+  if (tile >= pc.num_tiles) return;  // uniform per workgroup
+  const uint t = gl_LocalInvocationID.x;
+  for (uint w = t; w < WIN_WORDS; w += VBR_BITPACK_WG_SIZE) s_win[w] = 0u;
+
+  BpEntries ent = BpEntries(pc.entries_addr);
+  const uint sgs = gl_SubgroupSize;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint seg = tile * VBR_BITPACK_TILE + gl_SubgroupID * sgs * VBR_BITPACK_PER_THREAD;
+
+  uint bits[VBR_BITPACK_PER_THREAD];
+  uint nb[VBR_BITPACK_PER_THREAD];
+  uint loc[VBR_BITPACK_PER_THREAD];
+  uint run = 0u;  // subgroup-uniform running bit count of the segment
+  for (uint k = 0u; k < VBR_BITPACK_PER_THREAD; ++k) {
+    const uint idx = seg + k * sgs + lane;
+    uvec2 e = uvec2(0u);
+    if (idx < pc.num_entries) e = ent.e[idx];
+    nb[k] = bp_clamp_nbits(e.y);
+    bits[k] = bp_mask_bits(e.x, nb[k]);
+    loc[k] = run + subgroupInclusiveAdd(nb[k]) - nb[k];
+    run += subgroupAdd(nb[k]);
+  }
+
+  // Exclusive scan of segment totals: only lane 0 of each subgroup contributes.
+  uint tile_bits;
+  const uint excl = bp_wg_exclusive_scan(lane == 0u ? run : 0u, tile_bits);
+  const uint seg_off = lane == 0u ? excl : excl - run;  // s_win zeroing is ordered by its barriers
+
+  const uint64_t start = BpU64(pc.tile_offsets_addr).v[tile];
+  const uint sb = uint(start & 31ul);
+  for (uint k = 0u; k < VBR_BITPACK_PER_THREAD; ++k) {
+    if (nb[k] == 0u) continue;
+    const uint lb = sb + seg_off + loc[k];
+    const uint w = lb >> 5;
+    const uint sh = lb & 31u;
+    atomicOr(s_win[w], bits[k] << sh);
+    if (sh + nb[k] > 32u) atomicOr(s_win[w + 1u], bits[k] >> (32u - sh));
+  }
+  barrier();
+
+  const uint nw = (sb + tile_bits + 31u) >> 5;
+  const uint64_t start_word = start >> 5;
+  for (uint w = t; w < nw && w < WIN_WORDS; w += VBR_BITPACK_WG_SIZE) {
+    const uint64_t gw = start_word + uint64_t(w);
+    if (gw >= pc.out_capacity_words) continue;
+    const uint val = s_win[w];
+    BpU32 dst = BpU32(pc.out_addr + gw * 4ul);  // 64-bit word index
+    if (w == 0u || w == nw - 1u) {
+      if (val != 0u) atomicOr(dst.v[0], val);
+    } else {
+      dst.v[0] = val;
+    }
+  }
+}

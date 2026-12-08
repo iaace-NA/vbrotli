@@ -1,0 +1,269 @@
+// PLAN.md §5 stage 5: optimal length-limited canonical Huffman codes, one workgroup per histogram.
+//
+// Algorithm (exact; see vbr_entropy_abi.h for the I/O contract):
+//  1. Keys (count << 10 | symbol) for used symbols, ~0 for unused, bitonic-sorted in shared memory
+//     (size = next pow2 >= alphabet); the first n keys (the used symbols by ascending count) are
+//     kept as the leaves.
+//  2. Package-merge (coin collector) with L = min(max_bits, n - 1) levels. List A_L = the n leaves;
+//     A_j = stable merge(leaves, P_j) with P_j = packages of A_{j+1} (package k = A_{j+1}[2k] +
+//     A_{j+1}[2k+1], sorted because A_{j+1} is). Only the package arrays are stored (ping-pong):
+//     every element of A_j finds its merged position by binary search in the other sorted sequence
+//     (leaf before package on equal weight), sets a leaf bit in the level's position bitmask, and
+//     contributes to package pos/2 of P_{j-1} (even positions store, odd positions add).
+//  3. The optimum takes the first m_1 = 2n - 2 items of A_1. The chosen items of every level form a
+//     prefix: q_j = #leaves among the first m_j items of A_j (popcount of the bitmask),
+//     m_{j+1} = 2 * (m_j - q_j). The leaf of sorted rank r gets depth #{j : r < q_j}.
+//  4. Canonical codes as libbrotli BrotliConvertBitDepthsToSymbols: next_code[] from the length
+//     histogram, code(s) = next_code[len] + #{s' < s : len(s') == len} (popcounts of per-length
+//     symbol bitmasks), stored bit-reversed.
+// Shared memory ~24 KB. Subgroup ops only in step 3 (uint32 subgroupAdd within subgroup 0; any
+// subgroup size works). Every loop is bounded by compile-time constants.
+// Push constants: HuffmanBuildPush (48 bytes). Dispatch: 2D grid, job = x + y * num_groups_x.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "vbr_entropy_abi.h"
+
+#define WG VBR_HUFF_WG_SIZE
+#define AMAX VBR_HUFF_MAX_ALPHABET
+#define SORT_MAX 1024                        // next pow2 >= AMAX (<= 2 * AMAX: fits in s_pk)
+#define PER_THREAD ((AMAX + WG - 1) / WG)    // leaves (or packages) per invocation
+#define MASK_WORDS ((2 * AMAX + 31) / 32)    // |A_j| <= 2n - 1
+#define SYM_WORDS ((AMAX + 31) / 32)
+#define KEY_UNUSED 0xFFFFFFFFFFFFFFFFul
+
+layout(local_size_x = WG) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer HbU32 { uint32_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer HbJobs { HuffmanJob j[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer HbU8 { uint8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer HbU16 { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer HbRes { HuffmanResult r[]; };
+
+layout(push_constant) uniform HbPush { HuffmanBuildPush pc; };
+
+shared uint64_t s_leaf[AMAX];      // sorted leaf keys: weight = key >> 10, symbol = key & 1023
+shared uint64_t s_pk[2 * AMAX];    // sort buffer, then package arrays P (2 x AMAX), then reduction
+shared uint s_leafmask[VBR_HUFF_MAX_BITS + 1][MASK_WORDS];
+shared uint s_q[VBR_HUFF_MAX_BITS + 1];
+shared uint s_depth[AMAX];
+shared uint s_lenmask[VBR_HUFF_MAX_BITS + 1][SYM_WORDS];
+shared uint s_bl_count[VBR_HUFF_MAX_BITS + 1];
+shared uint s_next_code[VBR_HUFF_MAX_BITS + 1];
+shared uint s_num_used;
+shared uint s_single;
+
+void write_result(uint job, uint num_used, uint flags, uint single_sym, uint max_depth, uint64_t cost) {
+  HuffmanResult r;
+  r.num_used = num_used;
+  r.flags = flags;
+  r.single_symbol = single_sym;
+  r.max_depth = max_depth;
+  r.cost = cost;
+  HbRes(pc.results_addr).r[job] = r;
+}
+
+void main() {
+  const uint job = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+  if (job >= pc.num_jobs) return;  // uniform per workgroup
+  const uint t = gl_LocalInvocationID.x;
+  const HuffmanJob J = HbJobs(pc.jobs_addr).j[job];
+  const uint A = J.alphabet_size;
+  const uint max_bits = J.max_bits;
+  if (A == 0u || A > AMAX || max_bits == 0u || max_bits > VBR_HUFF_MAX_BITS) {
+    if (t == 0u) write_result(job, 0u, VBR_HUFF_FLAG_ERROR, 0u, 0u, 0ul);
+    return;
+  }
+  HbU32 counts = HbU32(pc.counts_addr);
+  HbU8 depths = HbU8(pc.depths_addr);
+  HbU16 codes = HbU16(pc.codes_addr);
+
+  uint sort_n = 2u;
+  while (sort_n < A) sort_n <<= 1;  // <= SORT_MAX
+
+  if (t == 0u) { s_num_used = 0u; s_single = 0u; }
+  if (t <= VBR_HUFF_MAX_BITS) { s_bl_count[t] = 0u; s_q[t] = 0u; }
+  for (uint i = t; i < (VBR_HUFF_MAX_BITS + 1) * SYM_WORDS; i += WG) s_lenmask[i / SYM_WORDS][i % SYM_WORDS] = 0u;
+  for (uint i = t; i < (VBR_HUFF_MAX_BITS + 1) * MASK_WORDS; i += WG) s_leafmask[i / MASK_WORDS][i % MASK_WORDS] = 0u;
+  barrier();
+
+  // ---- 1. keys + bitonic sort (ascending) in s_pk ---------------------------------------------
+  for (uint s = t; s < sort_n; s += WG) {
+    uint64_t key = KEY_UNUSED;
+    if (s < A) {
+      const uint c = counts.v[J.counts_offset + s];
+      s_depth[s] = 0u;
+      if (c != 0u) {
+        key = (uint64_t(c) << 10) | uint64_t(s);
+        atomicAdd(s_num_used, 1u);
+        s_single = s;  // only meaningful when exactly one symbol is used
+      }
+    }
+    s_pk[s] = key;
+  }
+  barrier();
+  const uint n = s_num_used;
+
+  if (n <= 1u || n > (1u << max_bits)) {
+    const bool err = n > (1u << max_bits);
+    if (!err) {
+      for (uint s = t; s < A; s += WG) {
+        depths.v[J.out_offset + s] = uint8_t(0);
+        codes.v[J.out_offset + s] = uint16_t(0);
+      }
+    }
+    if (t == 0u) {
+      const uint flags = err ? VBR_HUFF_FLAG_ERROR : (n == 1u ? VBR_HUFF_FLAG_SINGLE : 0u);
+      write_result(job, n, flags, n == 1u ? s_single : 0u, 0u, 0ul);
+    }
+    return;
+  }
+
+  for (uint k = 2u; k <= sort_n; k <<= 1) {
+    for (uint j = k >> 1; j > 0u; j >>= 1) {
+      for (uint i = t; i < (sort_n >> 1); i += WG) {
+        const uint a = 2u * j * (i / j) + (i % j);
+        const uint b = a + j;
+        const uint64_t x = s_pk[a];
+        const uint64_t y = s_pk[b];
+        if ((x > y) == ((a & k) == 0u)) { s_pk[a] = y; s_pk[b] = x; }
+      }
+      barrier();
+    }
+  }
+  for (uint i = t; i < n; i += WG) s_leaf[i] = s_pk[i];
+  barrier();
+
+  // ---- 2. package-merge levels ----------------------------------------------------------------
+  const uint L = min(max_bits, n - 1u);
+  // P for level L - 1 = pairs of the leaves (A_L).
+  uint np = n >> 1;
+  for (uint k = t; k < np; k += WG) s_pk[k] = (s_leaf[2u * k] >> 10) + (s_leaf[2u * k + 1u] >> 10);
+  barrier();
+  uint pin = 0u;  // s_pk offset of the current P
+  for (uint lvl = L - 1u; lvl >= 1u && lvl < VBR_HUFF_MAX_BITS; --lvl) {
+    const uint pout = AMAX - pin;
+    uint lpos[PER_THREAD];
+    uint64_t lw[PER_THREAD];
+    uint ppos[PER_THREAD];
+    uint64_t pw[PER_THREAD];
+    for (uint e = 0u; e < PER_THREAD; ++e) {
+      // Leaf i: position = i + #{packages with weight < w_i}.
+      const uint i = t + e * WG;
+      lpos[e] = 0xFFFFFFFFu;
+      if (i < n) {
+        const uint64_t w = s_leaf[i] >> 10;
+        uint lo = 0u, hi = np;
+        for (uint it = 0u; it < 12u && lo < hi; ++it) {
+          const uint mid = (lo + hi) >> 1;
+          if (s_pk[pin + mid] < w) lo = mid + 1u; else hi = mid;
+        }
+        lpos[e] = i + lo;
+        lw[e] = w;
+        atomicOr(s_leafmask[lvl][lpos[e] >> 5], 1u << (lpos[e] & 31u));
+      }
+      // Package k: position = k + #{leaves with weight <= p_k}.
+      const uint k = t + e * WG;
+      ppos[e] = 0xFFFFFFFFu;
+      if (k < np) {
+        const uint64_t p = s_pk[pin + k];
+        uint lo = 0u, hi = n;
+        for (uint it = 0u; it < 12u && lo < hi; ++it) {
+          const uint mid = (lo + hi) >> 1;
+          if ((s_leaf[mid] >> 10) <= p) lo = mid + 1u; else hi = mid;
+        }
+        ppos[e] = k + lo;
+        pw[e] = p;
+      }
+    }
+    if (lvl == 1u) break;  // A_1 needs no packages; the bitmask is all step 3 uses
+    // Packages of A_lvl: even positions store, odd positions add (pairs (2k, 2k + 1)).
+    const uint np_out = (n + np) >> 1;
+    for (uint e = 0u; e < PER_THREAD; ++e) {
+      if (lpos[e] < 2u * np_out && (lpos[e] & 1u) == 0u) s_pk[pout + (lpos[e] >> 1)] = lw[e];
+      if (ppos[e] < 2u * np_out && (ppos[e] & 1u) == 0u) s_pk[pout + (ppos[e] >> 1)] = pw[e];
+    }
+    barrier();
+    for (uint e = 0u; e < PER_THREAD; ++e) {
+      if (lpos[e] < 2u * np_out && (lpos[e] & 1u) == 1u) s_pk[pout + (lpos[e] >> 1)] += lw[e];
+      if (ppos[e] < 2u * np_out && (ppos[e] & 1u) == 1u) s_pk[pout + (ppos[e] >> 1)] += pw[e];
+    }
+    barrier();
+    np = np_out;
+    pin = pout;
+  }
+  barrier();
+
+  // ---- 3. selected prefix per level (subgroup 0: popcounts of the leaf masks in parallel) ----
+  if (gl_SubgroupID == 0u) {
+    const uint lane = gl_SubgroupInvocationID;
+    uint m = 2u * n - 2u;  // subgroup-uniform
+    for (uint lvl = 1u; lvl <= L; ++lvl) {
+      uint q = m;
+      if (lvl < L) {
+        uint part = 0u;
+        for (uint w = lane; w < MASK_WORDS && w * 32u < m; w += gl_SubgroupSize) {
+          const uint bits_here = min(m - w * 32u, 32u);
+          const uint mask = bits_here == 32u ? 0xFFFFFFFFu : ((1u << bits_here) - 1u);
+          part += bitCount(s_leafmask[lvl][w] & mask);
+        }
+        q = subgroupAdd(part);
+      }
+      if (lane == 0u) s_q[lvl] = q;
+      m = 2u * (m - q);
+    }
+  }
+  barrier();
+
+  uint64_t cost = 0ul;
+  for (uint r = t; r < n; r += WG) {
+    uint len = 0u;
+    for (uint lvl = 1u; lvl <= L; ++lvl) len += (r < s_q[lvl]) ? 1u : 0u;
+    const uint64_t key = s_leaf[r];
+    const uint sym = uint(key & 1023ul);
+    s_depth[sym] = len;
+    cost += (key >> 10) * uint64_t(len);
+    atomicAdd(s_bl_count[len], 1u);
+    atomicOr(s_lenmask[len][sym >> 5], 1u << (sym & 31u));
+  }
+  s_pk[t] = cost;  // reduction scratch (packages are dead)
+  barrier();
+
+  // ---- 4. canonical codes ---------------------------------------------------------------------
+  if (t == 0u) {
+    uint code = 0u;
+    s_next_code[0] = 0u;
+    for (uint i = 1u; i <= VBR_HUFF_MAX_BITS; ++i) {
+      code = (code + (i == 1u ? 0u : s_bl_count[i - 1u])) << 1;
+      s_next_code[i] = code;
+    }
+  }
+  for (uint stride = WG / 2u; stride > 0u; stride >>= 1) {
+    if (t < stride) s_pk[t] += s_pk[t + stride];
+    barrier();
+  }
+  for (uint s = t; s < A; s += WG) {
+    const uint len = s_depth[s];
+    uint rev = 0u;
+    if (len != 0u) {
+      const uint wi = s >> 5;
+      uint rank = bitCount(s_lenmask[len][wi] & ((1u << (s & 31u)) - 1u));
+      for (uint w = 0u; w < wi; ++w) rank += bitCount(s_lenmask[len][w]);
+      rev = bitfieldReverse(s_next_code[len] + rank) >> (32u - len);
+    }
+    depths.v[J.out_offset + s] = uint8_t(len);
+    codes.v[J.out_offset + s] = uint16_t(rev);
+  }
+  if (t == 0u) {
+    uint max_depth = 0u;
+    for (uint i = 1u; i <= VBR_HUFF_MAX_BITS; ++i)
+      if (s_bl_count[i] != 0u) max_depth = i;
+    write_result(job, n, 0u, 0u, max_depth, s_pk[0]);
+  }
+}

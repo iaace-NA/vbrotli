@@ -1,0 +1,99 @@
+// Plumbing stub for the Milestone 1 batch decoder (tests/decode).
+//
+// Implements the REAL parse_subgroup.comp contract — same push-constant block
+// (vbr_decode_abi.h::DecodePush), same job/result layout, same persistent
+// worker loop — but "decodes" every stream as STORED bytes: it copies
+// min(in_size, out_capacity) input bytes to the output with all lanes of the
+// subgroup cooperatively. Used by test_batch_plumbing to exercise BatchDecoder
+// (buffer packing, dispatch, download, reuse) without the real bitstream parser.
+//
+// The static tables (tables_addr) and the per-worker scratch arena
+// (scratch_addr) are ignored by this stub.
+//
+// local_size_x is specialization constant id 0 (default 32): BatchDecoder
+// overrides it (and sets requiredSubgroupSize) when a specific subgroup size
+// is requested; with 0 the device runs the declared default.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// DecodeJob / DecodeResult / status codes (VBR_DEC_*).
+#include "vbr_decode_abi.h"
+
+layout(local_size_x_id = 0, local_size_x = 32) in;
+
+layout(buffer_reference) buffer U32Buf {
+  uint data[];
+};
+layout(buffer_reference) buffer JobBuf {
+  DecodeJob jobs[];
+};
+layout(buffer_reference) buffer OrderBuf {
+  uint indices[];
+};
+layout(buffer_reference) buffer ResultBuf {
+  DecodeResult results[];
+};
+layout(buffer_reference) buffer U8Buf {
+  uint8_t bytes[];
+};
+
+// Mirrors vbr::DecodePush (src/common/vbr_decode_abi.h), 56 bytes.
+layout(push_constant) uniform Push {
+  uint64_t jobs_addr;
+  uint64_t results_addr;
+  uint64_t order_addr;
+  uint64_t scratch_addr;
+  uint64_t tables_addr;
+  uint64_t counter_addr;
+  uint job_count;
+  uint worker_count;
+} push;
+
+void main() {
+  JobBuf jobs = JobBuf(push.jobs_addr);
+  OrderBuf order = OrderBuf(push.order_addr);
+  ResultBuf results = ResultBuf(push.results_addr);
+  U32Buf counter = U32Buf(push.counter_addr);
+
+  const uint lane = gl_SubgroupInvocationID;
+  const uint lanes = gl_SubgroupSize;
+
+  // Persistent worker loop: lane 0 takes the next index, the subgroup agrees
+  // on it via subgroupBroadcastFirst; all lanes break together (uniform index).
+  for (;;) {
+    uint taken = 0xFFFFFFFFu;
+    if (lane == 0u) taken = atomicAdd(counter.data[0], 1u);
+    const uint i = subgroupBroadcastFirst(taken);
+    if (i >= push.job_count) break;
+
+    // Clamped (no-op on executed paths): llvmpipe runs the rest of the loop body with an
+    // all-off lane mask after the uniform break, and its scalarised uniform loads ignore the
+    // mask (see parse_subgroup.comp).
+    const uint last = max(push.job_count, 1u) - 1u;
+    const uint job_idx = min(order.indices[min(i, last)], last);
+    const DecodeJob job = jobs.jobs[job_idx];
+
+    U8Buf src_buf = U8Buf(job.in_addr);
+    U8Buf dst_buf = U8Buf(job.out_addr);
+
+    // "Decode" = stored-bytes copy, cooperative across all lanes.
+    const uint n = min(job.in_size, job.out_capacity);
+    for (uint k = lane; k < n; k += lanes) dst_buf.bytes[k] = src_buf.bytes[k];
+
+    if (lane == 0u) {
+      DecodeResult r;
+      r.status = (job.in_size > job.out_capacity) ? VBR_DEC_ERR_OUTPUT_OVERFLOW : VBR_DEC_OK;
+      r.out_size = n;
+      r.in_consumed = job.in_size;
+      r.detail = 0u;
+      results.results[job_idx] = r;
+    }
+    // Subgroup-internal visibility of the copies is irrelevant here: the host
+    // only reads the output buffer after the dispatch completes.
+  }
+}

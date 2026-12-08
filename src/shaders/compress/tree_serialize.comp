@@ -1,0 +1,474 @@
+// PLAN.md §5 stage 5 (Milestone 3 component): RFC 7932 §3.4 / §3.5 prefix-code serializer.
+// One workgroup per TreeSerJob; I/O contract in vbr_treeser_abi.h. Bit-identical to libbrotli
+// (c/enc/brotli_bit_stream.c BuildAndStoreHuffmanTree / StoreSimpleHuffmanTree /
+// BrotliStoreHuffmanTree, c/enc/entropy_encode.c BrotliWriteHuffmanTree / BrotliCreateHuffmanTree /
+// BrotliConvertBitDepthsToSymbols).
+//
+// Passes (WG = 64 invocations, invocation t owns the contiguous length chunk [t*CH, t*CH + CH)):
+//  P0  load lengths into shared memory; count used symbols, new_length = last used + 1, validate.
+//  simple codes (<= 4 used): invocation 0 writes <= 7 entries.
+//  P1  maximal runs of equal lengths below new_length: run length at every run start, and the
+//      DecideOverRleUse statistics (only when alphabet_size > 50, as libbrotli).
+//  P2  RLE "units" (libbrotli loop iterations: a whole run when RLE is on for its value class,
+//      else a single length) -> number of RLE symbols per chunk. A nonzero unit depends on the
+//      previous nonzero length (BrotliWriteHuffmanTreeRepetitions' previous_value), which is the
+//      last nonzero length before the unit: chunk carry-in = max over earlier chunks.
+//  P3  exclusive offsets over chunks; every unit writes its RLE symbols (+ extra bits) to shared
+//      memory and counts them in the 18-bin histogram.
+//  P4  invocation 0: code-length code (package-merge with libbrotli's exact tie-breaking, limit 5),
+//      canonical codes, HSKIP + code-length code lengths (<= 19 header entries), capacity check.
+//  P5  all invocations write the RLE-symbol entries (code bits | extra bits << depth, one entry).
+// Every loop is bounded by constants; all control flow around barriers is workgroup-uniform.
+// Push constants: TreeSerPush (40 bytes). Dispatch: 2D grid, job = x + y * num_groups_x.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_treeser_abi.h"
+
+#define WG VBR_TREESER_WG_SIZE
+#define AMAX VBR_TREESER_MAX_ALPHABET
+#define CH ((AMAX + WG - 1) / WG)  // lengths per invocation chunk (11)
+
+// libbrotli constants (c/common/constants.h).
+#define CL_CODES 18u      // BROTLI_CODE_LENGTH_CODES
+#define REP_PREV 16u      // BROTLI_REPEAT_PREVIOUS_CODE_LENGTH
+#define REP_ZERO 17u      // BROTLI_REPEAT_ZERO_CODE_LENGTH
+#define INIT_REP_LEN 8u   // BROTLI_INITIAL_REPEATED_CODE_LENGTH
+#define CL_MAX_DEPTH 5    // tree_limit of the code-length code
+
+layout(local_size_x = WG) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer TsU8 { uint8_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer TsJobs { TreeSerJob j[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer TsEntries { BitpackEntry e[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer TsRes { TreeSerResult r[]; };
+
+layout(push_constant) uniform TsPush { TreeSerPush pc; };
+
+// kStorageOrder (BrotliStoreHuffmanTreeOfHuffmanTreeToBitMask) == RFC 7932 code-length order.
+const uint STORAGE_ORDER[18] = uint[18](1u, 2u, 3u, 4u, 0u, 5u, 17u, 6u, 16u, 7u, 8u, 9u, 10u, 11u,
+                                        12u, 13u, 14u, 15u);
+// Static code for the code-length code lengths 0..5 (kHuffmanBitLengthHuffmanCode*).
+const uint BLH_SYM[6] = uint[6](0u, 7u, 3u, 2u, 1u, 15u);
+const uint BLH_LEN[6] = uint[6](2u, 4u, 3u, 2u, 2u, 4u);
+const uint SHELL_GAPS[6] = uint[6](132u, 57u, 23u, 10u, 4u, 1u);  // kBrotliShellGaps
+
+shared uint s_len[AMAX];       // code lengths
+shared uint s_run[AMAX];       // run length at run starts (P1)
+shared uint s_tree[AMAX];      // RLE symbols: symbol | extra_bits << 8 (tree_size <= new_length)
+shared uint s_chunk[WG];       // P1: last nonzero index + 1 in chunk; P2/P3: RLE symbols in chunk
+shared uint s_hist[CL_CODES];  // histogram of RLE symbols
+shared uint s_cl_depth[CL_CODES];
+shared uint s_cl_code[CL_CODES];
+shared uint s_hdr_bits[19];    // header entries (HSKIP + code-length code lengths)
+shared uint s_hdr_nbits[19];
+shared uint s_used, s_new_length, s_bad;
+shared uint s_reps_zero, s_reps_nz, s_cnt_zero, s_cnt_nz;  // DecideOverRleUse statistics
+shared uint s_hdr_count, s_status, s_bits;
+
+// ---- RLE (BrotliWriteHuffmanTreeRepetitions[Zeros]) ---------------------------------------------
+void put_sym(bool write, uint pos, uint sym, uint extra) {
+  if (write) {
+    s_tree[pos] = sym | (extra << 8);
+    atomicAdd(s_hist[sym], 1u);
+  }
+}
+
+// Emits the RLE symbols of one unit (`reps` copies of `value`; `prev` = previous nonzero length)
+// at s_tree[pos..] when `write`, and returns how many there are.
+uint emit_unit(uint value, uint prev, uint reps, bool write, uint pos) {
+  const uint p0 = pos;
+  if (value == 0u) {
+    if (reps == 11u) {
+      put_sym(write, pos++, 0u, 0u);
+      --reps;
+    }
+    if (reps < 3u) {
+      for (uint r = 0u; r < 2u; ++r)
+        if (r < reps) put_sym(write, pos++, 0u, 0u);
+      return pos - p0;
+    }
+  } else {
+    if (prev != value) {
+      put_sym(write, pos++, value, 0u);
+      --reps;
+    }
+    if (reps == 7u) {
+      put_sym(write, pos++, value, 0u);
+      --reps;
+    }
+    if (reps < 3u) {
+      for (uint r = 0u; r < 2u; ++r)
+        if (r < reps) put_sym(write, pos++, value, 0u);
+      return pos - p0;
+    }
+  }
+  // reps >= 3: repeat codes, little-endian digit generation then Reverse() -> most significant
+  // digit first. Base 8 / 3 extra bits for zeros (17), base 4 / 2 extra bits otherwise (16).
+  const uint sym = value == 0u ? REP_ZERO : REP_PREV;
+  const uint shift = value == 0u ? 3u : 2u;
+  const uint mask = (1u << shift) - 1u;
+  uint digits[8];
+  uint nd = 0u;
+  reps -= 3u;
+  for (uint g = 0u; g < 8u; ++g) {  // reps < 704 needs <= 5 base-4 digits
+    digits[g] = reps & mask;
+    nd = g + 1u;
+    reps >>= shift;
+    if (reps == 0u) break;
+    --reps;
+  }
+  for (uint g = 0u; g < 8u; ++g)
+    if (g < nd) put_sym(write, pos++, sym, digits[nd - 1u - g]);
+  return pos - p0;
+}
+
+// One pass over this invocation's chunk of RLE units (P2 counts, P3 writes).
+uint rle_chunk(uint t, uint new_length, bool rle_nz, bool rle_z, uint prev, bool write, uint pos) {
+  const uint p0 = pos;
+  for (uint k = 0u; k < CH; ++k) {
+    const uint i = t * CH + k;
+    if (i >= new_length) break;
+    const uint v = s_len[i];
+    const bool rle = v != 0u ? rle_nz : rle_z;
+    const bool run_start = i == 0u || s_len[i - 1u] != v;
+    if (!rle || run_start) pos += emit_unit(v, prev, rle ? s_run[i] : 1u, write, pos);
+    if (v != 0u) prev = v;
+  }
+  return pos - p0;
+}
+
+// ---- code-length code (BrotliCreateHuffmanTree(hist, 18, 5), invocation 0 only) ------------------
+struct Node {
+  uint total;   // total_count_
+  int left;     // index_left_
+  int right;    // index_right_or_value_
+};
+
+bool node_less(Node a, Node b) {  // SortHuffmanTree
+  if (a.total != b.total) return a.total < b.total;
+  return a.right > b.right;
+}
+
+void create_cl_tree(inout uint depth[18]) {
+  Node pool[2 * 18 + 1];
+  const Node sentinel = Node(0xFFFFFFFFu, -1, -1);
+  uint count_limit = 1u;
+  // libbrotli doubles count_limit until the depth fits; with <= 18 leaves and counts <= 704 it
+  // converges by count_limit = 1024 (all weights equal -> depth <= 5). Bounded for GPU safety.
+  for (uint attempt = 0u; attempt < 16u; ++attempt, count_limit *= 2u) {
+    uint n = 0u;
+    for (int i = 17; i >= 0; --i) {
+      if (s_hist[i] != 0u) pool[n++] = Node(max(s_hist[i], count_limit), -1, i);
+    }
+    if (n == 1u) {
+      depth[pool[0].right] = 1u;
+      return;
+    }
+    // SortHuffmanTreeItems: insertion sort for n < 13, else Shell sort (same gaps, same order).
+    if (n < 13u) {
+      for (uint i = 1u; i < n; ++i) {
+        const Node tmp = pool[i];
+        uint k = i;
+        uint j = i - 1u;
+        for (uint guard = 0u; guard < 18u && node_less(tmp, pool[j]); ++guard) {
+          pool[k] = pool[j];
+          k = j;
+          if (j == 0u) break;
+          --j;
+        }
+        pool[k] = tmp;
+      }
+    } else {
+      for (uint g = (n < 57u ? 2u : 0u); g < 6u; ++g) {
+        const uint gap = SHELL_GAPS[g];
+        for (uint i = gap; i < n; ++i) {
+          const Node tmp = pool[i];
+          uint j = i;
+          for (uint guard = 0u; guard < 18u && j >= gap && node_less(tmp, pool[j - gap]); ++guard) {
+            pool[j] = pool[j - gap];
+            j -= gap;
+          }
+          pool[j] = tmp;
+        }
+      }
+    }
+    pool[n] = sentinel;
+    pool[n + 1u] = sentinel;
+    uint i = 0u;
+    uint j = n + 1u;
+    for (uint k = n - 1u; k != 0u; --k) {
+      uint left, right;
+      if (pool[i].total <= pool[j].total) { left = i; ++i; } else { left = j; ++j; }
+      if (pool[i].total <= pool[j].total) { right = i; ++i; } else { right = j; ++j; }
+      const uint j_end = 2u * n - k;
+      pool[j_end] = Node(pool[left].total + pool[right].total, int(left), int(right));
+      pool[j_end + 1u] = sentinel;
+    }
+    // BrotliSetDepth(2n - 1, pool, depth, 5).
+    int stack[16];
+    int level = 0;
+    int p = int(2u * n - 1u);
+    stack[0] = -1;
+    bool ok = true;
+    for (uint step = 0u; step < 2u * 37u; ++step) {  // each node is visited once
+      if (pool[p].left >= 0) {
+        level++;
+        if (level > CL_MAX_DEPTH) { ok = false; break; }
+        stack[level] = pool[p].right;
+        p = pool[p].left;
+        continue;
+      }
+      depth[pool[p].right] = uint(level);
+      while (level >= 0 && stack[level] == -1) level--;
+      if (level < 0) break;
+      p = stack[level];
+      stack[level] = -1;
+    }
+    if (ok) return;
+  }
+}
+
+// BrotliConvertBitDepthsToSymbols + BrotliReverseBits for the 18 code-length code symbols.
+void canonical_cl_codes(uint depth[18]) {
+  uint bl_count[16];
+  uint next_code[16];
+  for (uint i = 0u; i < 16u; ++i) bl_count[i] = 0u;
+  for (uint i = 0u; i < 18u; ++i) ++bl_count[depth[i]];
+  bl_count[0] = 0u;
+  next_code[0] = 0u;
+  uint code = 0u;
+  for (uint i = 1u; i < 16u; ++i) {
+    code = (code + bl_count[i - 1u]) << 1u;
+    next_code[i] = code;
+  }
+  for (uint i = 0u; i < 18u; ++i) {
+    uint c = 0u;
+    if (depth[i] != 0u) {
+      c = bitfieldReverse(next_code[depth[i]]) >> (32u - depth[i]);
+      ++next_code[depth[i]];
+    }
+    s_cl_code[i] = c;
+  }
+}
+
+void write_result(uint job, uint num_entries, uint num_bits, uint flags) {
+  TreeSerResult r;
+  r.num_entries = num_entries;
+  r.num_bits = num_bits;
+  r.flags = flags;
+  r.pad0 = 0u;
+  TsRes(pc.results_addr).r[job] = r;
+}
+
+void main() {
+  const uint job = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+  if (job >= pc.num_jobs) return;  // uniform per workgroup
+  const uint t = gl_LocalInvocationID.x;
+  const TreeSerJob J = TsJobs(pc.jobs_addr).j[job];
+  const uint A = J.alphabet_size;
+  if (A == 0u || A > AMAX || J.alphabet_bits > 15u) {
+    if (t == 0u) write_result(job, 0u, 0u, VBR_TREESER_FLAG_ERROR);
+    return;
+  }
+  TsEntries out_e = TsEntries(pc.entries_addr);
+
+  // ---- P0: load + count ---------------------------------------------------------------------
+  if (t == 0u) {
+    s_used = 0u;
+    s_new_length = 0u;
+    s_bad = 0u;
+    s_reps_zero = 0u;
+    s_reps_nz = 0u;
+    s_cnt_zero = 1u;
+    s_cnt_nz = 1u;
+    s_bits = 0u;
+  }
+  if (t < CL_CODES) s_hist[t] = 0u;
+  barrier();
+  {
+    TsU8 lens = TsU8(pc.lengths_addr);
+    uint used = 0u, last = 0u, bad = 0u;
+    for (uint k = 0u; k < CH; ++k) {
+      const uint i = k * WG + t;  // coalesced
+      if (i >= A) break;
+      const uint v = uint(lens.v[J.lengths_offset + i]);
+      s_len[i] = v;
+      if (v != 0u) { ++used; last = i + 1u; }
+      if (v > 15u) bad = 1u;
+    }
+    if (used != 0u) {
+      atomicAdd(s_used, used);
+      atomicMax(s_new_length, last);
+    }
+    if (bad != 0u) atomicOr(s_bad, 1u);
+  }
+  barrier();
+  const uint used = s_used;
+  const uint new_length = s_new_length;
+  if (s_bad != 0u || (used == 0u && J.single_symbol >= A)) {
+    if (t == 0u) write_result(job, 0u, 0u, VBR_TREESER_FLAG_ERROR);
+    return;
+  }
+
+  // ---- simple prefix codes (<= 4 used symbols), invocation 0 ------------------------------------
+  if (used <= 4u) {
+    if (t != 0u) return;
+    const uint ab = J.alphabet_bits;
+    uint s4[4] = uint[4](J.single_symbol, 0u, 0u, 0u);
+    uint n = 0u;
+    for (uint i = 0u; i < AMAX; ++i) {
+      if (i >= new_length) break;
+      if (s_len[i] != 0u) s4[n++] = i;
+    }
+    const uint need = used <= 1u ? 2u : 2u + used + (used == 4u ? 1u : 0u);
+    const uint nbits = used <= 1u ? 4u + ab : 4u + used * ab + (used == 4u ? 1u : 0u);
+    if (J.out_capacity < need) {
+      write_result(job, need, nbits, VBR_TREESER_FLAG_OVERFLOW);
+      return;
+    }
+    const uint o = J.out_offset;
+    if (used <= 1u) {
+      out_e.e[o] = BitpackEntry(1u, 4u);  // HSKIP = 1 (simple), NSYM - 1 = 0
+      out_e.e[o + 1u] = BitpackEntry(s4[0], ab);
+    } else {
+      // StoreSimpleHuffmanTree's selection sort by length (not stable; replicated exactly).
+      for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = i + 1u; j < 4u; ++j) {
+          if (j < used && s_len[s4[j]] < s_len[s4[i]]) {
+            const uint tmp = s4[i];
+            s4[i] = s4[j];
+            s4[j] = tmp;
+          }
+        }
+      }
+      out_e.e[o] = BitpackEntry(1u, 2u);
+      out_e.e[o + 1u] = BitpackEntry(used - 1u, 2u);
+      for (uint i = 0u; i < 4u; ++i)
+        if (i < used) out_e.e[o + 2u + i] = BitpackEntry(s4[i], ab);
+      if (used == 4u) out_e.e[o + 6u] = BitpackEntry(s_len[s4[0]] == 1u ? 1u : 0u, 1u);
+    }
+    write_result(job, need, nbits, 0u);
+    return;
+  }
+
+  // ---- P1: runs + DecideOverRleUse ----------------------------------------------------------------
+  {
+    const bool decide = A > 50u;
+    uint rz = 0u, rnz = 0u, cz = 0u, cnz = 0u, last_nz = 0u;
+    for (uint k = 0u; k < CH; ++k) {
+      const uint i = t * CH + k;
+      if (i >= new_length) break;
+      const uint v = s_len[i];
+      if (v != 0u) last_nz = i + 1u;
+      if (i != 0u && s_len[i - 1u] == v) continue;
+      uint e = i + 1u;
+      for (uint g = 0u; g < AMAX; ++g) {
+        if (e >= new_length || s_len[e] != v) break;
+        ++e;
+      }
+      const uint reps = e - i;
+      s_run[i] = reps;
+      if (decide) {
+        if (reps >= 3u && v == 0u) { rz += reps; ++cz; }
+        if (reps >= 4u && v != 0u) { rnz += reps; ++cnz; }
+      }
+    }
+    s_chunk[t] = last_nz;
+    if (rz != 0u) { atomicAdd(s_reps_zero, rz); atomicAdd(s_cnt_zero, cz); }
+    if (rnz != 0u) { atomicAdd(s_reps_nz, rnz); atomicAdd(s_cnt_nz, cnz); }
+  }
+  barrier();
+  const bool rle_nz = s_reps_nz > s_cnt_nz * 2u;
+  const bool rle_z = s_reps_zero > s_cnt_zero * 2u;
+  uint carry = 0u;  // index + 1 of the last nonzero length before this chunk
+  for (uint u = 0u; u < WG; ++u)
+    if (u < t) carry = max(carry, s_chunk[u]);
+  const uint prev = carry != 0u ? s_len[carry - 1u] : INIT_REP_LEN;
+  barrier();  // s_chunk is reused below
+
+  // ---- P2: RLE symbols per chunk ------------------------------------------------------------------
+  s_chunk[t] = rle_chunk(t, new_length, rle_nz, rle_z, prev, false, 0u);
+  barrier();
+  uint pos = 0u, tree_size = 0u;
+  for (uint u = 0u; u < WG; ++u) {
+    const uint c = s_chunk[u];
+    if (u < t) pos += c;
+    tree_size += c;
+  }
+
+  // ---- P3: write RLE symbols + histogram ----------------------------------------------------------
+  rle_chunk(t, new_length, rle_nz, rle_z, prev, true, pos);
+  barrier();
+
+  // ---- P4: code-length code + header (invocation 0) -----------------------------------------------
+  if (t == 0u) {
+    uint num_codes = 0u, code = 0u;
+    for (uint i = 0u; i < CL_CODES; ++i) {
+      if (s_hist[i] != 0u) {
+        if (num_codes == 0u) { code = i; num_codes = 1u; }
+        else { num_codes = 2u; break; }
+      }
+    }
+    uint depth[18];
+    for (uint i = 0u; i < 18u; ++i) depth[i] = 0u;
+    create_cl_tree(depth);
+    canonical_cl_codes(depth);
+    // BrotliStoreHuffmanTreeOfHuffmanTreeToBitMask.
+    uint codes_to_store = CL_CODES;
+    if (num_codes > 1u) {
+      for (; codes_to_store > 0u; --codes_to_store)
+        if (depth[STORAGE_ORDER[codes_to_store - 1u]] != 0u) break;
+    }
+    uint skip_some = 0u;
+    if (depth[STORAGE_ORDER[0]] == 0u && depth[STORAGE_ORDER[1]] == 0u) {
+      skip_some = 2u;
+      if (depth[STORAGE_ORDER[2]] == 0u) skip_some = 3u;
+    }
+    uint h = 0u, hbits = 2u;
+    s_hdr_bits[h] = skip_some;
+    s_hdr_nbits[h++] = 2u;
+    for (uint i = skip_some; i < codes_to_store; ++i) {
+      const uint l = depth[STORAGE_ORDER[i]];
+      s_hdr_bits[h] = BLH_SYM[l];
+      s_hdr_nbits[h++] = BLH_LEN[l];
+      hbits += BLH_LEN[l];
+    }
+    if (num_codes == 1u) depth[code] = 0u;  // the single symbol is then sent with 0 bits
+    for (uint i = 0u; i < 18u; ++i) s_cl_depth[i] = depth[i];
+    s_hdr_count = h;
+    s_bits = hbits;
+    s_status = J.out_capacity < h + tree_size ? VBR_TREESER_FLAG_OVERFLOW : 0u;
+  }
+  barrier();
+
+  // ---- P5: entries ----------------------------------------------------------------------------------
+  const uint h = s_hdr_count;
+  const bool overflow = s_status != 0u;
+  uint my_bits = 0u;
+  for (uint k = 0u; k < CH; ++k) {
+    const uint r = k * WG + t;
+    if (r >= tree_size) break;
+    const uint ts = s_tree[r];
+    const uint sym = ts & 0xFFu;
+    const uint extra = ts >> 8;
+    const uint l = s_cl_depth[sym];
+    const uint xb = sym == REP_PREV ? 2u : (sym == REP_ZERO ? 3u : 0u);
+    const uint nb = l + xb;
+    my_bits += nb;
+    if (!overflow) {
+      const uint bits = (l != 0u ? s_cl_code[sym] : 0u) | (extra << l);
+      out_e.e[J.out_offset + h + r] = BitpackEntry(bits, nb);
+    }
+  }
+  if (!overflow && t < h) out_e.e[J.out_offset + t] = BitpackEntry(s_hdr_bits[t], s_hdr_nbits[t]);
+  if (my_bits != 0u) atomicAdd(s_bits, my_bits);
+  barrier();
+  if (t == 0u) {
+    write_result(job, h + tree_size, s_bits,
+                 VBR_TREESER_FLAG_COMPLEX | (overflow ? VBR_TREESER_FLAG_OVERFLOW : 0u));
+  }
+}

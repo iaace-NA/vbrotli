@@ -1,0 +1,42 @@
+// q9 parallel lazy parser, pass 4: scan inputs. i in [0, n]:
+//   copyf[i] = i < n && reached[i] && take[i]     (exclusive scan -> toff: copy rank)
+//   litf[i]  = i < n && reached[i] && !take[i]    (exclusive scan -> litidx: LiteralBuf index)
+// Push constants (40 bytes): vbr::Q9FlagsPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_parse_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer Q9U8 {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Q9U32 {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t reached;
+  uint64_t take;
+  uint64_t copyf;
+  uint64_t litf;
+  uint n;
+  uint pad;
+} pc;
+
+layout(local_size_x = VBR_Q9_WG) in;
+
+void main() {
+  Q9U8 rc = Q9U8(pc.reached);
+  Q9U8 tk = Q9U8(pc.take);
+  Q9U32 cf = Q9U32(pc.copyf);
+  Q9U32 lf = Q9U32(pc.litf);
+  const uint stride = gl_NumWorkGroups.x * VBR_Q9_WG;
+  for (uint i = gl_GlobalInvocationID.x; i <= pc.n; i += stride) {
+    const bool r = i < pc.n && rc.v[i] != uint8_t(0u);
+    const bool t = r && tk.v[i] != uint8_t(0u);
+    cf.v[i] = t ? 1u : 0u;
+    lf.v[i] = (r && !t) ? 1u : 0u;
+  }
+}

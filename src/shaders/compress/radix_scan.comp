@@ -1,0 +1,69 @@
+// LSD radix sort, phase 2 of a pass: one workgroup per digit d (256 workgroups).
+// Exclusive scan of row hist[d * tiles + 0 .. tiles) in place (offset of tile t's digit-d
+// elements among all digit-d elements) and totals[d] = sum of the row.
+// radix_scatter adds the exclusive scan of totals[] (the global start of digit d).
+//
+// Push constants (24 bytes), mirrored by vbr::RadixScanPush:
+//   0: hist    uint64  uint32 hist[256 * tiles] (in/out)
+//   8: totals  uint64  uint32 totals[256] (out)
+//  16: tiles   uint32
+//  20: pad     uint32
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "radix_common.glsl"
+
+layout(push_constant, std430) uniform Push {
+  uint64_t hist;
+  uint64_t totals;
+  uint tiles;
+  uint pad;
+} pc;
+
+layout(local_size_x = VBR_RADIX_LOCAL_SIZE) in;
+
+#define SCAN_ITEMS 4u
+#define SCAN_CHUNK (VBR_RADIX_LOCAL_SIZE * SCAN_ITEMS)
+
+shared uint s_sg_sum[VBR_RADIX_LOCAL_SIZE];  // per-subgroup sums (<= 256 subgroups)
+shared uint s_carry;
+
+void main() {
+  const uint d = gl_WorkGroupID.x;
+  const uint tid = gl_LocalInvocationID.x;
+  VbrRadixU32 hist = VbrRadixU32(pc.hist);
+  const uint row = d * pc.tiles;
+  if (tid == 0u) s_carry = 0u;
+  barrier();
+
+  for (uint c = 0u; c < pc.tiles; c += SCAN_CHUNK) {
+    // Thread tid owns elements c + tid*SCAN_ITEMS .. +SCAN_ITEMS (contiguous).
+    uint v[SCAN_ITEMS];
+    uint local_sum = 0u;
+    for (uint k = 0u; k < SCAN_ITEMS; ++k) {
+      const uint idx = c + tid * SCAN_ITEMS + k;
+      v[k] = idx < pc.tiles ? hist.v[row + idx] : 0u;
+      local_sum += v[k];
+    }
+    const uint incl = subgroupInclusiveAdd(local_sum);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) s_sg_sum[gl_SubgroupID] = incl;
+    barrier();
+    uint sg_off = s_carry;
+    for (uint s = 0u; s < gl_SubgroupID; ++s) sg_off += s_sg_sum[s];
+    uint run = sg_off + incl - local_sum;
+    for (uint k = 0u; k < SCAN_ITEMS; ++k) {
+      const uint idx = c + tid * SCAN_ITEMS + k;
+      if (idx < pc.tiles) hist.v[row + idx] = run;
+      run += v[k];
+    }
+    barrier();  // everyone has read s_carry / s_sg_sum
+    if (tid == VBR_RADIX_LOCAL_SIZE - 1u) s_carry = run;  // last thread's inclusive end
+    barrier();
+  }
+
+  if (tid == 0u) VbrRadixU32(pc.totals).v[d] = s_carry;
+}

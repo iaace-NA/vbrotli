@@ -1,0 +1,20 @@
+#version 460
+// Block split stage 2c (one round): hist[left] += hist[right] for every merge selected by
+// block_split_select. One workgroup per merge (grid-stride, indirect from merge_args).
+#include "blocksplit_common.glsl"
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  BsStateRef st = BsStateRef(BS_D.state);
+  const uint nm = st.s.num_merges;
+  const uint alphabet = BS_D.alphabet;
+  U32Ref hist = U32Ref(BS_D.hist);
+  U32Ref merges = U32Ref(BS_D.merges);
+  for (uint t = gl_WorkGroupID.x; t < nm; t += gl_NumWorkGroups.x) {
+    const uint l = min(merges.v[2u * t], BS_D.num_micro - 1u);  // clamp: see block_split_pairs
+    const uint r = min(merges.v[2u * t + 1u], BS_D.num_micro - 1u);
+    for (uint i = lid; i < alphabet; i += VBR_BS_WG) {
+      hist.v[l * alphabet + i] += hist.v[r * alphabet + i];
+    }
+  }
+}
