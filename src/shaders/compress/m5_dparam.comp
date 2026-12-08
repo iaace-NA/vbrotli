@@ -4,7 +4,7 @@
 // command encoder with NPOSTFIX = NDIRECT = 0) is turned back into its intermediate code and
 // re-encoded (vbr_ce_prefix_encode); the estimate is the Shannon cost of the symbol histogram
 // + 2 bits per used symbol (code-length estimate) + the extra bits:
-//   dcost[g] (float bits).
+//   dcost[g] (uint64, bits in 32.32 fixed point; exact integer math, device independent).
 // Needs dscan already scanned (exclusive). Push: M5Push (b, cap).
 #version 460
 #include "m5_common.glsl"
@@ -12,7 +12,9 @@ layout(local_size_x = 256) in;
 
 shared uint sh_hist[520];
 shared uint sh_extra;
-shared float sh_part[256];
+shared uint64_t sh_part[256];
+shared uint sh_used[256];
+shared uint sh_tot[256];
 
 void main() {
   const uint g = gl_WorkGroupID.x;
@@ -39,23 +41,31 @@ void main() {
   }
   atomicAdd(sh_extra, extra);
   barrier();
-  float part = 0.0;
-  uint tot = 0u;
+  // Shannon cost + 2 bits per used symbol, in 32.32 fixed point:
+  //   2 * used + total * log2(total) - sum c * log2(c)  (integer: identical on every device).
+  uint64_t part = 0ul;
+  uint used = 0u, tot = 0u;
   for (uint i = lid; i < alpha; i += 256u) {
     const uint c = sh_hist[i];
     if (c != 0u) {
-      part += 2.0 - float(c) * log2(float(c));
+      part += m5_clogc_q32(c);
+      ++used;
       tot += c;
     }
   }
   sh_part[lid] = part;
+  sh_used[lid] = used;
+  sh_tot[lid] = tot;
   barrier();
   if (lid == 0u) {
-    float s = 0.0;
-    for (uint i = 0u; i < 256u; ++i) s += sh_part[i];
-    float total = 0.0;
-    for (uint i = 0u; i < alpha; ++i) total += float(sh_hist[i]);
-    if (total > 0.0) s += total * log2(total);
-    M5F32(BUFS.dcost).v[g] = s + float(sh_extra);
+    uint64_t clogc = 0ul;
+    uint nused = 0u, total = 0u;
+    for (uint i = 0u; i < 256u; ++i) {
+      clogc += sh_part[i];
+      nused += sh_used[i];
+      total += sh_tot[i];
+    }
+    // total * log2(total) >= sum c * log2(c) (m5_log2_q32 is monotone).
+    M5U64(BUFS.dcost).v[g] = m5_clogc_q32(total) - clogc + (uint64_t(2u * nused + sh_extra) << 32u);
   }
 }

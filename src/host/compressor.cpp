@@ -810,7 +810,7 @@ struct Compressor::Impl {
     mk("enc_scan_status", s ? s->enc_status : dummy, GpuScan::status_bytes(uint64_t(cap) + 1));
     mk("m5_scan_status", s ? s->m5_status : dummy, GpuScan::status_bytes(uint64_t(cap) + 1));
     mk("mode_hist", s ? s->mode_hist : dummy, 4 * 64 * 256 * 4);
-    mk("dcost", s ? s->dcost : dummy, VBR_M5_NUM_DPARAMS * 4);
+    mk("dcost", s ? s->dcost : dummy, VBR_M5_NUM_DPARAMS * 8);
     mk("ainfo", s ? s->ainfo : dummy, sizeof(M5AInfo));
     mk("ctot", s ? s->ctot : dummy, 256 * 64 * 4);
     mk("counts", s ? s->counts : dummy, VkDeviceSize(VBR_M5_MAX_SYMS) * 4);

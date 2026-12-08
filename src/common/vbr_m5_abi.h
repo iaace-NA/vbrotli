@@ -79,7 +79,7 @@ struct M5Bufs {
   uint64_t lsym;       // uint16[len]   literal symbols
   uint64_t lpp;        // uint16[len]   p1 | p2 << 8 per literal
   uint64_t mode_hist;  // uint32[4 * 64 * 256] context-mode histograms
-  uint64_t dcost;      // float[64]     distance-parameter cost estimates (bits)
+  uint64_t dcost;      // uint64[64]    distance-parameter cost estimates (bits, 32.32 fixed point)
   uint64_t ainfo;      // M5AInfo
   uint64_t ctx_lut;    // uint8[2048]   RFC 7932 context lookup (PrefixCodeLUT::context_lut)
   uint64_t blen_tab;   // uint32[52]    block-count code offsets [26] + extra bits [26]
