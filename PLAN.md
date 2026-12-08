@@ -151,6 +151,16 @@ Execute strictly in order. Do not advance until the current milestone's Gate pas
 ### Priority (2026-12-07): compression only
 The primary goal is GPU-accelerated RFC 7932 compression at q9/q10/q11 matching `libbrotli` ratios at high throughput. Order: finish M5 -> wire M4 (q10/q11 optimal parser + static dictionary matcher) into `vbrotli -z -9/-10/-11` -> close the M3 gate -> full Silesia + web-corpus benchmark table (size % vs `libbrotli` per file, end-to-end MB/s, per-stage GPU timing, 100% `libbrotli` decode) -> report and pause. A compression-focused M7 is planned from those numbers.
 
+### Production workload profile & Milestone 7 directives (2026-12-07, supersedes the original M7 scope)
+- **Workload:** batches of hundreds to thousands of JSON files, each 150–800 KiB uncompressed (representative corpus: the match-v4 / match-v5 packed `{s,t}` streams, read-only). **Metric:** total batch throughput (uncompressed MB/s) at q9, q10 and q11 while matching `libbrotli` ratios. **Not priorities:** single-file latency, single large-file (> 10 MiB) sequential speed; add no complexity (intra-file DP tiling / seam-stitching, multi-meta-block streaming) that costs batched 150–800 KiB throughput or ratio.
+- **M7 targets (compression only; decompression frozen):**
+  1. Batch-first, GPU-resident pipeline with zero CPU↔GPU stalls: `vkCmdDispatchIndirect` with `(0,0,0)` convergence writes, worst-case scratch pre-allocated and reused, single-workgroup cluster-merge / Huffman / header passes; W files per wave in one submission (one file per workgroup/subgroup across all CUs). Portable barriers (COMPUTE_SHADER -> DRAW_INDIRECT / INDIRECT_COMMAND_READ) and `coherent` where needed.
+  2. Memory/transfer: each wave's inputs packed into one contiguous DEVICE_LOCAL buffer; 2-slot ping-pong so upload of wave N+1 and readback of wave N-1 overlap compute on wave N (or pre-stage the whole batch when it fits); W sized automatically from peak per-file scratch within the active VRAM budget (4 GiB dev cap, full VRAM in production).
+  3. Size-sorted wave scheduling (similar sizes per wave).
+  4. 150–800 KiB single-meta-block specialization: lgwin sized to the file (<= 1 MiB window), one meta-block per file, scratch sized to the wave's max file.
+  5. Regression lock: the pre-M7 committed q9/q10/q11 output (tag `pre-m7-baseline`) stays bit-exact through the stall-removal and batching refactor (golden hashes), unless a ratio change is separately approved.
+  6. Benchmark: JSON batch throughput test (150–800 KiB match streams) — wall-clock batch MB/s vs `libbrotli -9/-10/-11` at 8 and 16 threads, with transfer vs compute vs sync-overhead breakdown.
+
 ### Milestone 7: Cross-Vendor Hardening & Adversarial Fuzzing
 - **Tasks:** Tune `subgroupSize` paths (32 NVIDIA vs. 64 AMD), clamp all GPU buffer writes against malformed bitstreams (out-of-bounds distance, truncated streams, over-subscribed Huffman trees), and run 24h differential fuzzing (`libbrotli` <-> Vulkan).
 - **Gate:** Zero GPU device lost (`VK_ERROR_DEVICE_LOST`) or OOB validation errors on mutated/corrupted inputs; final throughput (MB/s) and ratio (%) benchmark report against CPU `brotli -9/-10/-11`.
