@@ -1,0 +1,105 @@
+// Milestone 3 compressor glue: per-position candidate scoring for ONE meta-block, replacing
+// Q9Parser::record_score so the parse can run in the meta-block's own frame while references
+// still reach data before the block (non-self-contained streams).
+//
+// Same rule as q9_score.comp (vbr_parse_abi.h: libbrotli BackwardReferenceScore, kMinScore,
+// tie-break score desc / len desc / key asc), with three differences:
+//   - positions are block-relative (i in [0, n), n = meta-block length); a backward candidate is
+//     allowed iff dist <= i + back_base (back_base = block start for normal streams, 0 for
+//     self-contained blocks) and dist <= window;
+//   - a backward candidate longer than the room left in the block (n - i) is CLIPPED to the room
+//     (q9_score rejects it): with one match index over the whole input, candidates near the end
+//     of a block extend past it and would otherwise all be lost;
+//   - the dictionary distance is computed at the ABSOLUTE position abs_base + i, which is what
+//     the command encoder emits and the decoder uses (max_distance = min(pos, window)).
+// Outputs go to the Q9Parser's best_score / best_len / best_key buffers.
+// Push constants (72 bytes): vbr::M3ScorePush (compressor.cpp).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_shared.h"
+#include "vbr_parse_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer M3Cand {
+  uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer M3U8 {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer M3I32 {
+  int v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer M3U32 {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t cands;       // MatchCandidate[n * K], block-relative positions
+  uint64_t counts;      // uint8[n]
+  uint64_t dcands;      // MatchCandidate[n] (dictionary), block-relative
+  uint64_t best_score;  // int32[n]
+  uint64_t best_len;    // uint32[n]
+  uint64_t best_key;    // uint32[n]
+  uint n;
+  uint K;
+  uint back_base;
+  uint abs_base;
+  uint window;
+  uint flags;  // bit 0: dcands valid
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  M3Cand cands = M3Cand(pc.cands);
+  M3U8 counts = M3U8(pc.counts);
+  M3Cand dcands = M3Cand(pc.dcands);
+  M3I32 bs = M3I32(pc.best_score);
+  M3U32 bl = M3U32(pc.best_len);
+  M3U32 bk = M3U32(pc.best_key);
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  const uint cnt_cap = min(pc.K, 8u);
+  for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+    const uint room = pc.n - i;
+    int best = VBR_Q9_NO_SCORE;
+    uint best_len = 0u;
+    uint best_key = 0u;
+
+    const uint cnt = min(uint(counts.v[i]), cnt_cap);
+    for (uint k = 0u; k < cnt; ++k) {
+      const uvec2 c = cands.v[i * pc.K + k];
+      const uint len = min(c.x & 0xFFFFu, room);
+      const uint dist = c.y;
+      if (len >= VBR_Q9_MIN_BACKWARD_LEN && dist != 0u && dist <= i + pc.back_base &&
+          dist <= pc.window) {
+        const int s = vbr_q9_score(len, dist);
+        if (s > VBR_Q9_MIN_SCORE && vbr_q9_better(s, len, dist, best, best_len, best_key)) {
+          best = s;
+          best_len = len;
+          best_key = dist;
+        }
+      }
+    }
+
+    if ((pc.flags & 1u) != 0u) {
+      const uvec2 d = dcands.v[i];
+      const uint len = d.x & 0xFFFFu;
+      const uint wl = d.y >> 16u;
+      if (((d.x >> 16u) & 1u) != 0u && len >= VBR_Q9_MIN_DICT_LEN && len <= room &&
+          wl >= VBR_DICT_MIN_LEN && wl <= VBR_DICT_MAX_LEN) {
+        const uint key = (1u << 31u) | (((d.x >> 17u) & 0x7Fu) << 24u) | d.y;
+        const int s = vbr_q9_score(len, vbr_q9_dict_distance(key, pc.abs_base + i, pc.window));
+        if (s > VBR_Q9_MIN_SCORE && vbr_q9_better(s, len, key, best, best_len, best_key)) {
+          best = s;
+          best_len = len;
+          best_key = key;
+        }
+      }
+    }
+    bs.v[i] = best;
+    bl.v[i] = best_len;
+    bk.v[i] = best_key;
+  }
+}

@@ -1,0 +1,105 @@
+// Milestone 3 compressor glue: BitpackEntry emission for every command of one meta-block.
+//
+// Entry layout of a meta-block (fixed, no scan needed; unused slots stay {0, 0} = no bits):
+//   [0, H)                     header (m3_header) + the three prefix codes (tree_serialize)
+//   command token t (non-SKIP) inserting L literals that start at LiteralBuf index E(t):
+//     H + 5t + E(t) + 0         command symbol code
+//                   + 1         insert-length extra bits
+//                   + 2         copy-length extra bits
+//                   + 3 .. 3+L  the L literal codes (m3_emit_lit)
+//                   + 3 + L     distance symbol code   (VBR_CE_F_HAS_DIST)
+//                   + 4 + L     distance extra bits    (VBR_CE_F_HAS_DIST)
+// E(t) = literals emitted by commands before t; LiteralBuf is in stream order and every literal
+// is inserted by exactly one command, so E(t) = lit_offset + lit_len - L for a command token
+// (its inserted literals end with its own). Regions of successive commands are disjoint and
+// increasing (5t + E(t) grows by >= 5 + L), and everything fits in H + 5 * cap + len entries.
+// L comes from the command symbol (RFC 7932 §5 cell table) + insert extra bits.
+//
+// Also scatters ci[CR[t]] = t for command tokens, CR = the command encoder's exclusive
+// command-rank scan (scratch array VBR_CE_SCR_CR, vbr_cmdenc_abi.h), so m3_emit_lit can map a
+// literal's owner token u to the command that inserts it: ci[CR[u]] (first command >= u).
+// Push constants (72 bytes): vbr::M3EmitPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "vbr_cmdenc_abi.h"
+#include "vbr_entropy_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer M3Tokens {
+  uvec4 t[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer M3Res {
+  CmdEncResult r[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer M3Meta {
+  CmdEncMeta m;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer M3U32 {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer M3U16 {
+  uint16_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer M3U8 {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer M3Entries {
+  BitpackEntry e[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t tokens;
+  uint64_t results;
+  uint64_t meta;
+  uint64_t scratch;  // command-encoder scratch (CR array first)
+  uint64_t ci;       // uint32[cap + 1]
+  uint64_t codes;    // uint16[1024] (literal 0, command 256, distance 960)
+  uint64_t depths;   // uint8[1024]
+  uint64_t entries;
+  uint cap;
+  uint hdr;  // H
+} pc;
+
+layout(local_size_x = 256) in;
+
+// RFC 7932 §5: insert code of a command symbol.
+uint insert_code(uint sym) {
+  const uint cell = sym >> 6u;
+  // cells 0..10 insert-code offsets: 0,0,0,0,8,8,0,16,8,16,16
+  const uint off = (cell == 4u || cell == 5u || cell == 8u) ? 8u
+                 : ((cell == 7u || cell == 9u || cell == 10u) ? 16u : 0u);
+  return off + ((sym >> 3u) & 7u);
+}
+
+void main() {
+  M3Tokens tok = M3Tokens(pc.tokens);
+  M3Res res = M3Res(pc.results);
+  M3Meta meta = M3Meta(pc.meta);
+  M3U32 scr = M3U32(pc.scratch);
+  M3U32 ci = M3U32(pc.ci);
+  M3U16 codes = M3U16(pc.codes);
+  M3U8 depths = M3U8(pc.depths);
+  M3Entries ent = M3Entries(pc.entries);
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint t = gl_GlobalInvocationID.x; t < pc.cap; t += stride) {
+    const CmdEncResult r = res.r[t];
+    if ((r.cmd & (VBR_CE_F_SKIP | VBR_CE_F_ERROR)) != 0u) continue;
+    const uint sym = r.cmd & VBR_CE_CMD_MASK;
+    const uint L = meta.m.ins_base[insert_code(sym)] + r.ins_extra;
+    const uvec4 k = tok.t[t];
+    const uint E = k.y + (k.z & 0xFFFFu) - L;
+    ci.v[scr.v[VBR_CE_SCR_CR * (pc.cap + 1u) + t]] = t;
+    const uint b = pc.hdr + 5u * t + E;
+    ent.e[b] = BitpackEntry(uint(codes.v[256u + sym]), uint(depths.v[256u + sym]));
+    ent.e[b + 1u] = BitpackEntry(r.ins_extra, r.nbits & 0xFFu);
+    ent.e[b + 2u] = BitpackEntry(r.copy_extra, (r.nbits >> 8u) & 0xFFu);
+    if ((r.cmd & VBR_CE_F_HAS_DIST) != 0u) {
+      const uint ds = r.dist_sym & 63u;
+      ent.e[b + 3u + L] = BitpackEntry(uint(codes.v[960u + ds]), uint(depths.v[960u + ds]));
+      ent.e[b + 4u + L] = BitpackEntry(r.dist_extra, (r.nbits >> 16u) & 0xFFu);
+    }
+  }
+}

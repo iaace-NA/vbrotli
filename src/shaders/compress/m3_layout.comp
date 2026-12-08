@@ -1,0 +1,186 @@
+// Milestone 3 compressor glue: stream layout, ONE thread, sequential over the meta-blocks (their
+// count is small; every bulk byte is moved by m3_concat). Writes the small stream fields
+// directly (atomicOr into the zeroed output) and one "run" per meta-block for m3_concat:
+//   1. stream header: WBITS (libbrotli EncodeWindowBits, lgwin 10..24);
+//   2. self-contained only: metadata block (MNIBBLES code 3) carrying the block index
+//      (vbr_index_abi.h), byte-aligned; entries are written in step 3, the header in step 5;
+//   3. per meta-block b:
+//      - self-contained: if not byte-aligned, an empty metadata block (MSKIPBYTES = 0, 6 bits)
+//        + zero padding to the byte boundary (RFC 7932 §9.2), so every block starts on a byte;
+//      - compressed (info[b].w == 0): run {bits region of b, total_bits of b};
+//      - uncompressed: ISLAST = 0, MNIBBLES, MLEN - 1, ISUNCOMPRESSED = 1, pad to byte, then the
+//        run {input + block start, 8 * len};
+//   4. (self-contained: empty metadata block + padding again if needed, so each block's byte
+//      range ends where the next begins)
+//      final meta-block ISLAST = 1, ISLASTEMPTY = 1, pad to byte;
+//   5. self-contained: the index header.
+// result[0] = total stream bytes, [1] = total bits (low 32), [2] = index byte offset,
+// [3] = byte offset of the final meta-block.
+// Push constants (72 bytes): vbr::M3LayoutPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_entropy_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer M3Info {
+  uvec4 b[];  // x block start, y length, z bit-region word offset, w mode (1 = uncompressed)
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer M3Status {
+  BitpackStatus s[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer M3Runs {
+  uint64_t v[];  // per block: src address, dst bit offset, nbits
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer M3Out {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer M3Result {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t info;
+  uint64_t status;
+  uint64_t runs;
+  uint64_t out_words;
+  uint64_t result;
+  uint64_t bits;   // bit-region buffer (block b at word info[b].z)
+  uint64_t in_bytes;  // input bytes (block b at byte info[b].x)
+  uint lgwin;
+  uint flags;  // bit 0: self-contained
+  uint nblocks;
+  uint pad;
+} pc;
+
+layout(local_size_x = 1) in;
+
+M3Out g_out;
+uint64_t g_pos;
+
+void put(uint bits, uint n) {
+  if (n == 0u) return;
+  if (n < 32u) bits &= (1u << n) - 1u;
+  const uint w = uint(g_pos >> 5u);
+  const uint s = uint(g_pos) & 31u;
+  atomicOr(g_out.v[w], bits << s);
+  if (s != 0u && s + n > 32u) atomicOr(g_out.v[w + 1u], bits >> (32u - s));
+  g_pos += uint64_t(n);
+}
+
+// 32-bit little-endian value at a byte position (index bytes; does not move g_pos).
+void put_at(uint byte_pos, uint v) {
+  const uint64_t save = g_pos;
+  g_pos = uint64_t(byte_pos) * 8u;
+  put(v, 32u);
+  g_pos = save;
+}
+
+void align8() { g_pos = (g_pos + 7u) & ~uint64_t(7u); }
+
+uint nibbles(uint m) { return m < (1u << 16) ? 4u : (m < (1u << 20) ? 5u : 6u); }
+
+void main() {
+  g_out = M3Out(pc.out_words);
+  g_pos = 0u;
+  M3Info info = M3Info(pc.info);
+  M3Status st = M3Status(pc.status);
+  M3Runs runs = M3Runs(pc.runs);
+  const bool sc = (pc.flags & 1u) != 0u;
+
+  // 1. WBITS
+  if (pc.lgwin == 16u) {
+    put(0u, 1u);
+  } else if (pc.lgwin == 17u) {
+    put(1u, 7u);
+  } else if (pc.lgwin > 17u) {
+    put(((pc.lgwin - 17u) << 1u) | 1u, 4u);
+  } else {
+    put(((pc.lgwin - 8u) << 4u) | 1u, 7u);
+  }
+
+  // 2. index metadata block header
+  uint idx_byte = 0u;
+  const uint idx_len = 16u + 16u * pc.nblocks;
+  if (sc) {
+    const uint m = idx_len - 1u;
+    const uint nb = m < (1u << 8) ? 1u : (m < (1u << 16) ? 2u : 3u);
+    put(0u, 1u);   // ISLAST
+    put(3u, 2u);   // MNIBBLES code 3 -> metadata
+    put(0u, 1u);   // reserved
+    put(nb, 2u);   // MSKIPBYTES
+    put(m, 8u * nb);
+    align8();
+    idx_byte = uint(g_pos >> 3u);
+    g_pos += uint64_t(idx_len) * 8u;
+  }
+
+  // 3. blocks
+  uint prev_start = 0u;
+  for (uint b = 0u; b < pc.nblocks; ++b) {
+    if (sc && (g_pos & 7u) != 0u) {
+      put(0u, 1u);
+      put(3u, 2u);
+      put(0u, 1u);
+      put(0u, 2u);
+      align8();
+    }
+    const uvec4 bi = info.b[b];
+    if (sc) {
+      const uint start = uint(g_pos >> 3u);
+      const uint e = idx_byte + 16u + 16u * b;
+      put_at(e, start);
+      put_at(e + 8u, bi.x);
+      put_at(e + 12u, bi.y);
+      if (b > 0u) put_at(e - 12u, start - prev_start);
+      prev_start = start;
+    }
+    if (bi.w == 0u) {
+      const uint64_t nbits = st.s[b].total_bits;
+      runs.v[3u * b + 0u] = pc.bits + uint64_t(bi.z) * 4u;
+      runs.v[3u * b + 1u] = g_pos;
+      runs.v[3u * b + 2u] = nbits;
+      g_pos += nbits;
+    } else {
+      const uint m = bi.y - 1u;
+      const uint nib = nibbles(m);
+      put(0u, 1u);
+      put(nib - 4u, 2u);
+      put(m, 4u * nib);
+      put(1u, 1u);  // ISUNCOMPRESSED
+      align8();
+      runs.v[3u * b + 0u] = pc.in_bytes + uint64_t(bi.x);
+      runs.v[3u * b + 1u] = g_pos;
+      runs.v[3u * b + 2u] = uint64_t(bi.y) * 8u;
+      g_pos += uint64_t(bi.y) * 8u;
+    }
+  }
+
+  // 4. final empty last meta-block
+  if (sc && (g_pos & 7u) != 0u) {
+    put(0u, 1u);
+    put(3u, 2u);
+    put(0u, 1u);
+    put(0u, 2u);
+    align8();
+  }
+  const uint end_byte = uint(g_pos >> 3u);
+  if (sc && pc.nblocks > 0u) put_at(idx_byte + 16u + 16u * (pc.nblocks - 1u) + 4u, end_byte - prev_start);
+  put(1u, 1u);  // ISLAST
+  put(1u, 1u);  // ISLASTEMPTY
+  align8();
+  const uint64_t total = g_pos;
+
+  // 5. index header (the entries were written in step 3)
+  if (sc) {
+    put_at(idx_byte, 0x49524256u);  // "VBRI"
+    put_at(idx_byte + 4u, 1u);      // version
+    put_at(idx_byte + 8u, pc.nblocks);
+    put_at(idx_byte + 12u, pc.lgwin);
+  }
+  M3Result res = M3Result(pc.result);
+  res.v[0] = uint(total >> 3u);
+  res.v[1] = uint(total);
+  res.v[2] = idx_byte;
+  res.v[3] = end_byte;
+}

@@ -1,0 +1,61 @@
+// Milestone 3 compressor glue: per-meta-block finish, one thread, after the block's bit pack.
+//   - Decides compressed vs. uncompressed (RFC 7932 ISUNCOMPRESSED) for block b: uncompressed
+//     iff the packer overflowed its capacity or the compressed bits are not smaller than the
+//     uncompressed form's worst case (header 4 + 4 * MNIBBLES bits + 7 alignment bits + 8 * len).
+//     info[b].mode = 1 for uncompressed, 0 for compressed.
+//   - Distance-ring chaining (normal streams): the command encoder of block b + 1 starts from
+//     the ring the DECODER will have: state[b].ring_out if block b is emitted compressed, else
+//     (uncompressed meta-blocks leave the ring alone) block b's own ring_init.
+//     Self-contained streams (flags bit 0) keep their fixed per-block ring_init.
+// Push constants (48 bytes): vbr::M3BlockFinPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_entropy_abi.h"
+#include "vbr_cmdenc_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer M3Status {
+  BitpackStatus s[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer M3State {
+  CmdEncState s[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer M3Meta {
+  CmdEncMeta m[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer M3Info {
+  uvec4 b[];  // x block start, y length, z bit-region word offset, w mode
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t status;
+  uint64_t state;
+  uint64_t meta;
+  uint64_t info;
+  uint b;
+  uint nblocks;
+  uint flags;
+  uint pad;
+} pc;
+
+layout(local_size_x = 1) in;
+
+void main() {
+  M3Info info = M3Info(pc.info);
+  const BitpackStatus st = M3Status(pc.status).s[pc.b];
+  const uint len = info.b[pc.b].y;
+  const uint m = len - 1u;
+  const uint nib = m < (1u << 16) ? 4u : (m < (1u << 20) ? 5u : 6u);
+  const uint64_t unc_bits = uint64_t(4u + 4u * nib + 7u) + uint64_t(len) * 8u;
+  const bool unc = st.overflow != 0u || st.total_bits >= unc_bits;
+  info.b[pc.b].w = unc ? 1u : 0u;
+  if ((pc.flags & 1u) == 0u && pc.b + 1u < pc.nblocks) {
+    M3Meta meta = M3Meta(pc.meta);
+    if (unc) {
+      meta.m[pc.b + 1u].ring_init = meta.m[pc.b].ring_init;
+    } else {
+      meta.m[pc.b + 1u].ring_init = M3State(pc.state).s[pc.b].ring_out;
+    }
+  }
+}

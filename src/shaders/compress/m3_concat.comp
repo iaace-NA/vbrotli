@@ -1,0 +1,53 @@
+// Milestone 3 compressor glue: final stream assembly. Copies every meta-block's bit run (from
+// m3_layout: source address, destination bit offset, bit count) into the output at its bit
+// offset: one thread per 32-bit source word, shifted, ORed into the <= 2 destination words it
+// straddles (atomicOr; the output was zeroed and m3_layout's own fields use other bits).
+// 2-D grid: y = meta-block, x = grid-stride over the block's source words. Source runs are
+// 4-byte aligned (bit regions, or input + block start with block starts multiples of 4).
+// Push constants (24 bytes): vbr::M3ConcatPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer M3Runs {
+  uint64_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer M3Src {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer M3Out {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t runs;
+  uint64_t out_words;
+  uint nblocks;
+  uint pad;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  const uint b = gl_WorkGroupID.y;
+  if (b >= pc.nblocks) return;
+  M3Runs runs = M3Runs(pc.runs);
+  const uint64_t src_addr = runs.v[3u * b + 0u];
+  const uint64_t dst_bit = runs.v[3u * b + 1u];
+  const uint64_t nbits = runs.v[3u * b + 2u];
+  M3Src src = M3Src(src_addr);
+  M3Out out_w = M3Out(pc.out_words);
+  const uint nwords = uint((nbits + 31u) >> 5u);
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint w = gl_GlobalInvocationID.x; w < nwords; w += stride) {
+    uint v = src.v[w];
+    const uint64_t left = nbits - uint64_t(w) * 32u;
+    if (left < 32u) v &= (1u << uint(left)) - 1u;
+    const uint64_t d = dst_bit + uint64_t(w) * 32u;
+    const uint dw = uint(d >> 5u);
+    const uint s = uint(d) & 31u;
+    if (v == 0u) continue;
+    atomicOr(out_w.v[dw], v << s);
+    if (s != 0u) atomicOr(out_w.v[dw + 1u], v >> (32u - s));
+  }
+}

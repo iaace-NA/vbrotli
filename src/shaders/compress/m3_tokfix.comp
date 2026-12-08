@@ -1,0 +1,49 @@
+// Milestone 3 compressor glue: turns one meta-block's q9 token list into the fixed-size token
+// array the command encoder runs on (its n is a host-side bound, the real count is GPU-side).
+// t in [0, cap):
+//   t <  num_tokens : out_offset += abs_base (block-relative -> absolute stream position, which
+//                     the command encoder needs for max_distance = min(pos, window));
+//   t >= num_tokens : padding token {out_offset = abs_base + len, lit_offset = num_literals,
+//                     lit_len = copy_len = 0, dist = 0}. Padding tokens are literal-only, so the
+//                     encoder merges the trailing literal run into the LAST token (the final
+//                     insert-only command) or skips it; cap >= num_tokens + 2 always.
+// Push constants (32 bytes): vbr::M3TokFixPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer M3Tokens {
+  uvec4 t[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer M3Q9Counts {
+  uint num_tokens;
+  uint num_literals;
+  uint num_copies;
+  uint walk_nodes;
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t tokens;
+  uint64_t qcounts;
+  uint cap;
+  uint abs_base;
+  uint len;
+  uint pad;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  M3Tokens tok = M3Tokens(pc.tokens);
+  M3Q9Counts qc = M3Q9Counts(pc.qcounts);
+  const uint nt = qc.num_tokens;
+  const uint nl = qc.num_literals;
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint t = gl_GlobalInvocationID.x; t < pc.cap; t += stride) {
+    if (t < nt) {
+      tok.t[t].x += pc.abs_base;
+    } else {
+      tok.t[t] = uvec4(pc.abs_base + pc.len, nl, 0u, 0u);
+    }
+  }
+}

@@ -1,8 +1,12 @@
-// vbrotli command-line tool — decompression side (Milestone 1 GPU batch decoder).
+// vbrotli command-line tool: GPU decompression (Milestone 1 batch decoder) and GPU compression
+// (Milestone 3 quality-9 compressor, vbr::Compressor).
 //
 //   vbrotli -d [-o OUTDIR | -c] [--subgroup N] [--verify] [--stats] [-f]
 //            [--max-ratio R] [--max-out BYTES] FILE.br ...
-//   vbrotli -z FILE ...              -> "compression not implemented yet" (exit 2, M3 placeholder)
+//   vbrotli -z [-q 9] [--self-contained] [--lgwin N] [--block BYTES] [-o OUTDIR | -c]
+//            [--verify] [--stats] [-f] FILE ...
+//                                    -> FILE.br (next to FILE, or in OUTDIR; -c: stdout, one
+//                                       file). --verify decodes every result with libbrotli.
 //   vbrotli --selftest DIR           -> hidden: compress every regular file of DIR with libbrotli
 //                                       at random quality into a temp dir, decode through the GPU
 //                                       batch decoder and compare. Exit 77 when no Vulkan device.
@@ -14,6 +18,7 @@
 
 #include "batch_decoder.h"
 #include "brotli_oracle.h"
+#include "compressor.h"
 #include "gpu_tables.h"
 #include "rfc7932_consts.h"
 #include "rfc7932_tables.h"
@@ -50,6 +55,10 @@ struct Options {
   double max_ratio = 64.0;     // --max-ratio R
   uint64_t max_out = 1ull << 30;  // --max-out BYTES (default 1 GiB)
   std::string selftest_dir;    // --selftest DIR
+  int quality = 9;             // -q N (compression)
+  uint32_t lgwin = 22;         // --lgwin N (compression)
+  uint32_t block = 1u << 20;   // --block BYTES (compression meta-block size)
+  bool self_contained = false; // --self-contained (compression)
   std::vector<std::string> files;
 };
 
@@ -57,7 +66,8 @@ void usage() {
   std::fprintf(stderr,
                "usage: vbrotli -d [-o OUTDIR | -c] [--subgroup N] [--verify] [--stats] [-f]\n"
                "                 [--max-ratio R] [--max-out BYTES] FILE.br ...\n"
-               "       vbrotli -z FILE ...   (compression not implemented yet)\n"
+               "       vbrotli -z [-q 9] [--self-contained] [--lgwin N] [--block BYTES]\n"
+               "                 [-o OUTDIR | -c] [--verify] [--stats] [-f] FILE ...\n"
                "       vbrotli --selftest DIR\n");
 }
 
@@ -322,6 +332,120 @@ int run_decompress(vbr::Context& ctx, const Tables& tb, Options& opts) {
   return 0;
 }
 
+// ---- compression -------------------------------------------------------------------------------------
+
+int run_compress(vbr::Context& ctx, const Options& opts) {
+  if (opts.files.empty()) {
+    std::fprintf(stderr, "error: no input files\n");
+    usage();
+    return 2;
+  }
+  if (opts.to_stdout && opts.files.size() != 1) {
+    std::fprintf(stderr, "error: -c writes to stdout and supports exactly one file\n");
+    return 2;
+  }
+  if (opts.to_stdout && !opts.outdir.empty()) {
+    std::fprintf(stderr, "error: -c and -o are mutually exclusive\n");
+    return 2;
+  }
+  std::vector<fs::path> targets(opts.files.size());
+  if (!opts.to_stdout) {
+    if (!opts.outdir.empty()) {
+      std::error_code ec;
+      fs::create_directories(opts.outdir, ec);
+      if (ec) {
+        std::fprintf(stderr, "error: cannot create output directory %s: %s\n", opts.outdir.c_str(),
+                     ec.message().c_str());
+        return 1;
+      }
+    }
+    for (size_t i = 0; i < opts.files.size(); ++i) {
+      const std::string name = fs::path(opts.files[i]).filename().string() + ".br";
+      targets[i] = opts.outdir.empty() ? fs::path(opts.files[i]).parent_path() / name
+                                       : fs::path(opts.outdir) / name;
+    }
+    if (!check_targets(targets, opts)) return 1;
+  }
+
+  vbr::Compressor comp(ctx);
+  vbr::Compressor::Options co;
+  co.quality = opts.quality;
+  co.lgwin = opts.lgwin;
+  co.block_size = opts.block;
+  co.self_contained = opts.self_contained;
+  FILE* diag = opts.to_stdout ? stderr : stdout;
+
+  int failures = 0;
+  uint64_t total_in = 0, total_out = 0;
+  double total_ms = 0.0;
+  for (size_t i = 0; i < opts.files.size(); ++i) {
+    const std::string& path = opts.files[i];
+    std::vector<uint8_t> in;
+    try {
+      in = vbr::oracle::read_file(path);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "error: cannot read %s: %s\n", path.c_str(), e.what());
+      ++failures;
+      continue;
+    }
+    vbr::Compressor::Stats st;
+    std::vector<uint8_t> br;
+    try {
+      br = comp.compress(in, co, &st);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "error: %s: %s\n", path.c_str(), e.what());
+      ++failures;
+      continue;
+    }
+    if (opts.verify) {
+      const auto d = vbr::oracle::decompress(br);
+      if (!d || *d != in) {
+        std::fprintf(stderr, "error: %s: libbrotli does not decode the result back to the input\n",
+                     path.c_str());
+        ++failures;
+        continue;
+      }
+    }
+    total_in += in.size();
+    total_out += br.size();
+    total_ms += st.total_ms;
+    if (opts.stats) {
+      std::fprintf(diag, "  %-24s %10zu -> %10zu  %6.2f%%  %8.1f ms  %8.1f MB/s  blocks %u (%u raw)%s\n",
+                   fs::path(path).filename().string().c_str(), in.size(), br.size(),
+                   in.empty() ? 0.0 : 100.0 * double(br.size()) / double(in.size()), st.total_ms,
+                   st.total_ms > 0 ? double(in.size()) / 1e3 / st.total_ms : 0.0, st.blocks,
+                   st.uncompressed_blocks, opts.verify ? "  verified" : "");
+    }
+    if (opts.to_stdout) {
+      if (!br.empty()) std::fwrite(br.data(), 1, br.size(), stdout);
+      std::fflush(stdout);
+    } else {
+      FILE* f = std::fopen(targets[i].c_str(), "wb");
+      if (f == nullptr) {
+        ++failures;
+        std::fprintf(stderr, "error: cannot write %s\n", targets[i].c_str());
+        continue;
+      }
+      const size_t n = br.empty() ? 0 : std::fwrite(br.data(), 1, br.size(), f);
+      std::fclose(f);
+      if (n != br.size()) {
+        ++failures;
+        std::fprintf(stderr, "error: short write to %s\n", targets[i].c_str());
+      }
+    }
+  }
+  if (opts.stats) {
+    std::fprintf(diag, "  %zu file(s), %.2f MiB -> %.2f MiB, %.1f MB/s\n", opts.files.size(),
+                 double(total_in) / 1048576.0, double(total_out) / 1048576.0,
+                 total_ms > 0 ? double(total_in) / 1e3 / total_ms : 0.0);
+  }
+  if (failures != 0) {
+    std::fprintf(stderr, "error: %d of %zu file(s) failed\n", failures, opts.files.size());
+    return 1;
+  }
+  return 0;
+}
+
 // ---- hidden --selftest -------------------------------------------------------------------------------
 
 // Compresses every regular file of DIR with libbrotli at a random quality into a temp dir,
@@ -431,6 +555,14 @@ int main(int argc, char** argv) {
       opts.max_ratio = std::strtod(argv[++i], nullptr);
     } else if (a == "--max-out" && i + 1 < argc) {
       opts.max_out = std::strtoull(argv[++i], nullptr, 10);
+    } else if (a == "-q" && i + 1 < argc) {
+      opts.quality = std::atoi(argv[++i]);
+    } else if (a == "--lgwin" && i + 1 < argc) {
+      opts.lgwin = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+    } else if (a == "--block" && i + 1 < argc) {
+      opts.block = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+    } else if (a == "--self-contained") {
+      opts.self_contained = true;
     } else if (a == "--selftest" && i + 1 < argc) {
       opts.mode = Mode::kSelftest;
       opts.selftest_dir = argv[++i];
@@ -444,8 +576,9 @@ int main(int argc, char** argv) {
   }
   opts.files = std::move(positional);
 
-  if (opts.mode == Mode::kCompress) {
-    std::printf("compression not implemented yet\n");
+  if (opts.mode == Mode::kCompress && opts.quality != 9) {
+    std::fprintf(stderr, "error: -q %d: only quality 9 is implemented (10/11: Milestone 4)\n",
+                 opts.quality);
     return 2;
   }
 
@@ -466,6 +599,8 @@ int main(int argc, char** argv) {
     Tables tb = make_tables(*ctx);
     if (opts.mode == Mode::kSelftest) {
       status = run_selftest(*ctx, tb, opts.selftest_dir);
+    } else if (opts.mode == Mode::kCompress) {
+      status = run_compress(*ctx, opts);
     } else {
       status = run_decompress(*ctx, tb, opts);
     }

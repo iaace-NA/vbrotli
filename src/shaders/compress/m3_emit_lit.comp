@@ -1,0 +1,75 @@
+// Milestone 3 compressor glue: literal-code entries of one meta-block (layout: m3_emit.comp).
+// j in [0, num_literals): owner token u = the last token in [0, num_tokens) with
+// lit_offset <= j (lit_offset is non-decreasing; binary search), inserting command
+// c = ci[CR[u]] (first command token >= u), entry H + 5c + j + 3 = literal code of LiteralBuf[j].
+// Push constants (72 bytes): vbr::M3EmitLitPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#include "vbr_cmdenc_abi.h"
+#include "vbr_entropy_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer M3Tokens {
+  uvec4 t[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer M3Q9Counts {
+  uint num_tokens;
+  uint num_literals;
+  uint num_copies;
+  uint walk_nodes;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer M3U32 {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer M3U16 {
+  uint16_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer M3U8 {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer M3Entries {
+  BitpackEntry e[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t tokens;
+  uint64_t qcounts;
+  uint64_t lits;
+  uint64_t scratch;
+  uint64_t ci;
+  uint64_t codes;
+  uint64_t depths;
+  uint64_t entries;
+  uint cap;
+  uint hdr;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  M3Tokens tok = M3Tokens(pc.tokens);
+  M3Q9Counts qc = M3Q9Counts(pc.qcounts);
+  M3U8 lits = M3U8(pc.lits);
+  M3U32 scr = M3U32(pc.scratch);
+  M3U32 ci = M3U32(pc.ci);
+  M3U16 codes = M3U16(pc.codes);
+  M3U8 depths = M3U8(pc.depths);
+  M3Entries ent = M3Entries(pc.entries);
+  const uint nt = qc.num_tokens;
+  const uint nl = qc.num_literals;
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint j = gl_GlobalInvocationID.x; j < nl; j += stride) {
+    // Largest u in [0, nt) with lit_offset[u] <= j (lit_offset[0] == 0 <= j).
+    uint lo = 0u, hi = nt;  // invariant: lit_offset[lo] <= j, answer in [lo, hi)
+    while (hi - lo > 1u) {
+      const uint mid = (lo + hi) >> 1u;
+      if (tok.t[mid].y <= j) lo = mid; else hi = mid;
+    }
+    const uint c = ci.v[scr.v[VBR_CE_SCR_CR * (pc.cap + 1u) + lo]];
+    const uint lit = uint(lits.v[j]);
+    ent.e[pc.hdr + 5u * c + j + 3u] = BitpackEntry(uint(codes.v[lit]), uint(depths.v[lit]));
+  }
+}
