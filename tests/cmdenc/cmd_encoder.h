@@ -41,6 +41,8 @@ class CmdEncoder {
 
   // Non-zero if any of the scans hit its look-back spin limit (results invalid).
   uint32_t scan_error() { return scan_.last_error(); }
+  // Diagnostics: bytes of the scan status buffer (the only device buffer the encoder owns).
+  uint64_t device_bytes() const { return scan_.device_bytes(); }
 
  private:
   void dispatch(VkCommandBuffer cmd, uint32_t pass, const CmdEncPush& pc, uint64_t threads) const;

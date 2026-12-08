@@ -18,6 +18,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace vbr {
 
@@ -202,6 +205,9 @@ class MatchFinder {
             uint64_t counts_addr);
 
   const RadixSortGpu& sorter() const { return sorter_; }
+
+  // Diagnostics: (name, bytes) of every device buffer the finder holds (reserve(n) sizing).
+  void memory_report(std::vector<std::pair<std::string, uint64_t>>& out, const std::string& prefix) const;
 
  private:
   void release();

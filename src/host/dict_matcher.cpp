@@ -41,6 +41,14 @@ VkDeviceSize DictMatcher::device_bytes() const {
   return dict_.size + meta_.size + slots_.size + terms_.size;
 }
 
+void DictMatcher::memory_report(std::vector<std::pair<std::string, uint64_t>>& out,
+                                const std::string& prefix) const {
+  out.emplace_back(prefix + "dict", dict_.size);
+  out.emplace_back(prefix + "meta", meta_.size);
+  out.emplace_back(prefix + "slots", slots_.size);
+  out.emplace_back(prefix + "terms", terms_.size);
+}
+
 void DictMatcher::record(VkCommandBuffer cmd, VkDeviceAddress data_addr, uint32_t n,
                          VkDeviceAddress out_addr) const {
   DictMatchPush pc{};

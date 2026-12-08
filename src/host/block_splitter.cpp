@@ -420,6 +420,19 @@ BlockSplitter::BlockSplitter(Context& ctx, uint32_t required_subgroup_size)
     : impl_(new Impl(ctx, required_subgroup_size)) {}
 BlockSplitter::~BlockSplitter() { delete impl_; }
 
+void BlockSplitter::memory_report(std::vector<std::pair<std::string, uint64_t>>& out,
+                                  const std::string& prefix) const {
+  out.emplace_back(prefix + "log2_table", impl_->log2_table.size);
+  out.emplace_back(prefix + "desc", impl_->desc_buf.size);
+  out.emplace_back(prefix + "state", impl_->state_buf.size);
+  static const char* names[] = {"hist", "cost", "dirty", "pdelta", "pcombo", "blist0", "blist1",
+                                "merges", "parent", "label", "clist0", "clist1", "cmat", "alive",
+                                "rbest", "rbestd", "gstate", "firstkey", "typeof", "runlabel",
+                                "outblocks", "outtypes", "outhist", "upload"};
+  const std::vector<Impl::Scratch*> sc = impl_->all_scratch();
+  for (size_t i = 0; i < sc.size(); ++i) out.emplace_back(prefix + names[i], sc[i]->buf.size);
+}
+
 BlockSplitResult BlockSplitter::run(const Buffer& symbols, uint32_t n, const BlockSplitOptions& opts) {
   if (n != 0 && symbols.size < VkDeviceSize(n) * 2) throw std::invalid_argument("block split: symbol buffer too small");
   return impl_->run(symbols.address, n, opts);

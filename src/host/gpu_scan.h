@@ -28,6 +28,8 @@ class GpuScan {
   GpuScan& operator=(const GpuScan&) = delete;
 
   uint64_t max_n() const { return max_n_; }
+  // Diagnostics: bytes of the look-back status buffer (2 + 2 * tiles(max_n) uint32).
+  uint64_t device_bytes() const { return status_.size; }
 
   // Records: fill(status, 0); barrier; scan dispatch. in_addr/out_addr are
   // device addresses of uint32[n] (4-byte aligned; may be equal for in-place).

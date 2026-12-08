@@ -64,6 +64,8 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace vbr {
@@ -137,6 +139,9 @@ class BlockSplitter {
   // context-map clustering (vbr::Compressor).
   HistClusterResult cluster(const Buffer& hists, std::span<const uint32_t> index,
                             uint32_t alphabet_size);
+
+  // Diagnostics: (name, bytes) of every device buffer (grow-only scratch: largest run so far).
+  void memory_report(std::vector<std::pair<std::string, uint64_t>>& out, const std::string& prefix) const;
 
  private:
   struct Impl;

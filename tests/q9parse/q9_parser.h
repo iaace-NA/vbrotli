@@ -16,6 +16,9 @@
 #include "vk_context.h"
 
 #include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace vbr {
 
@@ -54,6 +57,9 @@ class Q9Parser {
 
   // Non-zero if a scan of the last executed parse hit its look-back spin limit.
   uint32_t scan_error() { return scan_.last_error(); }
+
+  // Diagnostics: (name, bytes) of every device buffer (sized by max_n).
+  void memory_report(std::vector<std::pair<std::string, uint64_t>>& out, const std::string& prefix) const;
 
   // Per-position state after record_score / record_parse (diagnostics; device buffers).
   const Buffer& best_score() const { return best_score_; }

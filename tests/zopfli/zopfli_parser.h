@@ -19,6 +19,9 @@
 #include "vk_context.h"
 
 #include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace vbr {
 
@@ -91,6 +94,9 @@ class ZopfliParser {
   const Buffer& join_buf() const { return join_; }  // uvec4[tiles]
   const Buffer& hist_buf() const { return hist_; }  // uint32[tiles * VBR_ZP_TAB_SIZE]
   const Buffer& cost_buf() const { return costs_; }
+
+  // Diagnostics: (name, bytes) of every device buffer (sized by max_n).
+  void memory_report(std::vector<std::pair<std::string, uint64_t>>& out, const std::string& prefix) const;
 
  private:
   Context* ctx_;

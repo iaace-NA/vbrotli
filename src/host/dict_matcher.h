@@ -8,6 +8,8 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace vbr {
@@ -35,6 +37,8 @@ class DictMatcher {
   uint32_t subgroup_size() const { return subgroup_size_; }
   // Bytes of device memory held by the matcher's tables.
   VkDeviceSize device_bytes() const;
+  // Diagnostics: (name, bytes) per table buffer.
+  void memory_report(std::vector<std::pair<std::string, uint64_t>>& out, const std::string& prefix) const;
 
  private:
   Context& ctx_;

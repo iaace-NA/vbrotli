@@ -56,6 +56,20 @@ Q9Parser::~Q9Parser() {
   }
 }
 
+void Q9Parser::memory_report(std::vector<std::pair<std::string, uint64_t>>& out,
+                             const std::string& prefix) const {
+  const char* names[] = {"best_score", "best_len", "best_key", "take", "reached", "jump_a",
+                         "jump_b", "exit", "nodes", "rn", "slot_pos", "slot_len", "slot_key",
+                         "slot_li", "cnt"};
+  const Buffer* bufs[] = {&best_score_, &best_len_, &best_key_, &take_, &reached_, &jump_a_,
+                          &jump_b_, &exit_, &nodes_, &rn_, &slot_pos_, &slot_len_, &slot_key_,
+                          &slot_li_, &cnt_};
+  for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); ++i) {
+    out.emplace_back(prefix + names[i], bufs[i]->size);
+  }
+  out.emplace_back(prefix + "scan_status", scan_.device_bytes());
+}
+
 uint32_t Q9Parser::walk_rounds(uint32_t n) {
   const uint64_t tiles = (uint64_t(n) + VBR_Q9_TILE - 1) / VBR_Q9_TILE;
   uint32_t r = 0;

@@ -213,6 +213,7 @@ struct Compressor::Impl {
   std::unique_ptr<CmdEncoder> enc;
   std::unique_ptr<GpuScan> scan;
   uint32_t sized_block = 0;
+  uint32_t last_nb = 0;  // meta-blocks of the last compress() (diagnostics)
 
   Pipeline p_score, p_tokfix, p_blockfin, p_layout, p_concat;
   Pipeline p_prep, p_lit, p_dparam, p_achoose, p_drewrite, p_ctxhist, p_hist, p_cmap, p_header,
@@ -598,6 +599,7 @@ std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, con
   const uint32_t nb = (n + o.block_size - 1) / o.block_size;
   Stats st;
   st.blocks = nb;
+  last_nb = nb;
 
   // ---- buffers -------------------------------------------------------------------------------
   size_for_block(blk, zq);
@@ -1162,6 +1164,50 @@ std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, con
 }
 
 Compressor::Compressor(Context& ctx) : impl_(std::make_unique<Impl>(ctx)) {}
+
+std::vector<std::pair<std::string, uint64_t>> Compressor::memory_report() const {
+  std::vector<std::pair<std::string, uint64_t>> r;
+  const Impl& m = *impl_;
+  const std::pair<const char*, const Buffer*> own[] = {
+      {"lk_a", &m.lk_a},       {"lv_a", &m.lv_a},         {"lk_b", &m.lk_b},
+      {"lv_b", &m.lv_b},       {"lscr", &m.lscr},         {"input", &m.input},
+      {"cands", &m.cands},     {"ccounts", &m.ccounts},   {"dcands", &m.dcands},
+      {"tokens", &m.tokens},   {"lits", &m.lits},         {"ce_out", &m.ce_out},
+      {"ce_scratch", &m.ce_scratch}, {"entries", &m.entries}, {"bp_scratch", &m.bp_scratch},
+      {"csym", &m.csym},       {"ctok", &m.ctok},         {"dscan", &m.dscan},
+      {"dsym", &m.dsym},       {"dctx", &m.dctx},         {"lsym", &m.lsym},
+      {"lpp", &m.lpp},         {"mode_hist", &m.mode_hist}, {"dcost", &m.dcost},
+      {"ainfo", &m.ainfo},     {"ctx_lut", &m.ctx_lut},   {"blen_tab", &m.blen_tab},
+      {"chist", &m.chist},     {"ctot", &m.ctot},         {"desc", &m.desc},
+      {"counts", &m.counts},   {"depths", &m.depths},     {"codes", &m.codes},
+      {"hres", &m.hres},       {"hjobs", &m.hjobs},       {"tsjobs", &m.tsjobs},
+      {"bufs", &m.bufs},       {"qcounts", &m.qcounts},   {"metas", &m.metas},
+      {"states", &m.states},   {"status", &m.status},     {"info", &m.info},
+      {"runs", &m.runs},       {"tsres", &m.tsres},       {"bits", &m.bits},
+      {"out", &m.out},         {"result", &m.result}};
+  for (const auto& [name, b] : own) r.emplace_back(std::string("Compressor.") + name, b->size);
+  m.mf.memory_report(r, "MatchFinder.");
+  m.dm.memory_report(r, "DictMatcher.");
+  m.splitter.memory_report(r, "BlockSplitter.");
+  if (m.parser) m.parser->memory_report(r, "Q9Parser.");
+  if (m.zparser) m.zparser->memory_report(r, "ZopfliParser.");
+  if (m.enc) r.emplace_back("CmdEncoder.scan_status", m.enc->device_bytes());
+  if (m.scan) r.emplace_back("GpuScan(m5).status", m.scan->device_bytes());
+  return r;
+}
+
+void Compressor::last_parse_output(std::vector<uint8_t>& tokens, std::vector<uint8_t>& lits) const {
+  Impl& m = *impl_;
+  tokens.clear();
+  lits.clear();
+  if (m.last_nb == 0) return;
+  Q9Counts qc{};
+  m.ctx.download(m.qcounts, &qc, sizeof(qc), VkDeviceSize(m.last_nb - 1) * sizeof(Q9Counts));
+  tokens.resize(size_t(qc.num_tokens) * sizeof(BrotliToken));
+  lits.resize(qc.num_literals);
+  if (!tokens.empty()) m.ctx.download(m.tokens, tokens.data(), tokens.size());
+  if (!lits.empty()) m.ctx.download(m.lits, lits.data(), lits.size());
+}
 Compressor::~Compressor() = default;
 
 std::vector<uint8_t> Compressor::compress(std::span<const uint8_t> input, const Options& opts,

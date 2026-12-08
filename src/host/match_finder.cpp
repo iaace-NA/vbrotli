@@ -104,6 +104,15 @@ void MatchFinder::release() {
   capacity_ = 0;
 }
 
+void MatchFinder::memory_report(std::vector<std::pair<std::string, uint64_t>>& out,
+                                const std::string& prefix) const {
+  out.emplace_back(prefix + "keys_a", keys_a_.size);
+  out.emplace_back(prefix + "vals_a", vals_a_.size);
+  out.emplace_back(prefix + "keys_b", keys_b_.size);
+  out.emplace_back(prefix + "vals_b", vals_b_.size);
+  out.emplace_back(prefix + "sort_scratch", scratch_.size);
+}
+
 void MatchFinder::reserve(uint32_t n) {
   if (n > RadixSortGpu::kMaxN) throw std::invalid_argument("MatchFinder: n > 2^28");
   if (n <= capacity_ && keys_a_.buffer != VK_NULL_HANDLE) return;

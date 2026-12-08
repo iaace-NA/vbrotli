@@ -47,6 +47,16 @@ ZopfliParser::~ZopfliParser() {
   }
 }
 
+void ZopfliParser::memory_report(std::vector<std::pair<std::string, uint64_t>>& out,
+                                 const std::string& prefix) const {
+  const char* names[] = {"main", "warm", "join", "fin", "mark", "litf", "tokpos", "hist", "costs"};
+  const Buffer* bufs[] = {&main_, &warm_, &join_, &fin_, &mark_, &litf_, &tokpos_b_, &hist_, &costs_};
+  for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); ++i) {
+    out.emplace_back(prefix + names[i], bufs[i]->size);
+  }
+  out.emplace_back(prefix + "scan_status", scan_.device_bytes());
+}
+
 void ZopfliParser::record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a) const {
   if (a.n > max_n_) throw std::invalid_argument("ZopfliParser::record_dp: n > max_n");
   if (a.K < 1 || a.K > VBR_ZP_MAX_K || a.region_tiles == 0 || a.max_zopfli_len < 4 ||

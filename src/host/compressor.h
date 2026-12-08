@@ -65,6 +65,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace vbr {
@@ -149,6 +151,16 @@ class Compressor {
   std::vector<uint8_t> compress(std::span<const uint8_t> input) {
     return compress(input, Options{});
   }
+
+  // Diagnostics only (never change what compress() produces):
+  // (name, bytes) of every device buffer the compressor and its components hold right now
+  // (buffers are grow-only: after compress() they are sized for the largest input so far).
+  // The Context's staging ring is not included.
+  std::vector<std::pair<std::string, uint64_t>> memory_report() const;
+  // Parser output of the LAST meta-block of the last compress() call, as the command encoder
+  // consumed it: BrotliToken[num_tokens] (16 bytes each; out_offset already shifted by the
+  // block start, m3_tokfix) and the literal bytes. Synchronous downloads.
+  void last_parse_output(std::vector<uint8_t>& tokens, std::vector<uint8_t>& lits) const;
 
  private:
   struct Impl;
