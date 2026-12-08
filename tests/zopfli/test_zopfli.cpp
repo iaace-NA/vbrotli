@@ -40,12 +40,15 @@ struct Options {
   uint32_t seg_kib = 2048;  // candidate / DP segment per submission (GPU job timeout)
   uint32_t R = 64;
   uint64_t silesia_cap = 0;  // 0 = whole files
+  std::string dir = VBR_SILESIA_DIR;  // input files (--dir: any directory, e.g. JSON streams)
   bool silesia = true;
   std::string only;          // run only this Silesia file
   bool verbose = false;
   bool brotli = false;       // also report real libbrotli q9/q10/q11 sizes (slow)
   std::vector<uint32_t> bench_mib = {16, 64};
   int iters = 3;
+  bool check = true;         // --no-check: benchmark only (no synthetic / per-file checks)
+  bool prof = false;         // DP phase clocks (zopfli_dp.spv built with -DVBR_ZP_PROF)
 };
 
 struct Result {
@@ -205,7 +208,7 @@ class Runner {
 
   // GPU-only timed run (candidates recomputed per segment and pass, as in parse()); one
   // submission per stage / segment (keeps every submission well under the GPU job timeout).
-  Times bench(uint32_t n, int passes) {
+  Times bench(uint32_t n, int passes, double* prof = nullptr) {
     const uint32_t nt = ZopfliParser::tiles(n), seg_tiles = seg / VBR_ZP_TILE;
     test::GpuTimer tm(ctx, 3);
     auto timed = [&](const std::function<void(VkCommandBuffer)>& f0,
@@ -243,10 +246,24 @@ class Runner {
                                    mcounts.address);
             },
             [&](VkCommandBuffer cmd) {
-              zp.record_dp(cmd, dp_args(n, p, cb, cend, t0, t1, pass == 2));
+              ZopfliDpArgs da = dp_args(n, p, cb, cend, t0, t1, pass == 2);
+              if (prof) da.region_tiles |= 0x80000000u;
+              zp.record_dp(cmd, da);
             },
             t.cands, t.dp);
+        if (prof) {
+          std::vector<U2> gm(n);
+          ctx.download(zp.main_buf(), gm.data(), VkDeviceSize(n) * 8);
+          for (uint32_t t = t0; t < t1; ++t) {
+            for (uint32_t k = 0; k < 11 && t * VBR_ZP_TILE + k < n; ++k) {
+              const U2 v = gm[t * VBR_ZP_TILE + k];
+              prof[k] += double(v.x) + 4294967296.0 * double(v.y);
+            }
+            prof[11] += 1;
+          }
+        }
       }
+      if (prof) continue;  // main holds the clocks: no finish (pass 2 keeps the costs buffer)
       const bool hist = pass == 1 && passes == 2;
       timed([&](VkCommandBuffer cmd) { zp.record_finish(cmd, finish_args(n, p.region_tiles, hist)); },
             [&](VkCommandBuffer cmd) {
@@ -496,6 +513,9 @@ int main(int argc, char** argv) {
     else if (a == "--R") o.R = uint32_t(std::atoi(next()));
     else if (a == "--silesia-cap") o.silesia_cap = std::strtoull(next(), nullptr, 0);
     else if (a == "--no-silesia") o.silesia = false;
+    else if (a == "--dir") o.dir = next();
+    else if (a == "--prof") o.prof = true;
+    else if (a == "--no-check") o.check = false;
     else if (a == "--only") o.only = next();
     else if (a == "-v") o.verbose = g_verbose = true;
     else if (a == "--brotli") o.brotli = true;
@@ -524,9 +544,14 @@ int main(int argc, char** argv) {
   std::printf("device: %s (subgroup %u, validation %s)\n", ctx->info().name.c_str(),
               ctx->info().subgroup_size, ctx->validation_enabled() ? "on" : "off");
   bool ok = unit_checks();
+  {
+    const ZopfliParser probe(*ctx);
+    std::printf("zopfli_dp variant: %s\n", probe.dp_int64() ? "int64 shared atomics (zopfli_dp_i64)"
+                                                               : "portable 32-bit (zopfli_dp)");
+  }
   try {
     std::vector<std::filesystem::path> files;
-    const std::filesystem::path sdir(VBR_SILESIA_DIR);
+    const std::filesystem::path sdir(o.dir);
     if (o.silesia && std::filesystem::is_directory(sdir)) {
       for (auto& e : std::filesystem::directory_iterator(sdir)) {
         if (e.is_regular_file() && (o.only.empty() || e.path().filename() == o.only)) {
@@ -549,6 +574,7 @@ int main(int argc, char** argv) {
     const char* kinds[] = {"random", "zeros", "text", "mixed"};
     uint64_t seed = 1;
     for (const char* kind : kinds) {
+      if (!o.check) break;
       for (size_t n : sizes) {
         const std::vector<uint8_t> in = gen(kind, n, ++seed);
         for (int passes = 1; passes <= 2; ++passes) {
@@ -567,7 +593,7 @@ int main(int argc, char** argv) {
     }
     std::printf("  %s\n", ok ? "all synthetic cases ok" : "SOME SYNTHETIC CASES FAILED");
 
-    if (!files.empty()) {
+    if (!files.empty() && o.check) {
       std::printf("Silesia: estimated compressed BYTES per file (CPU reference checked).\n"
                   "  o0  = order-0 literal entropy per 256 KiB; ctx = literal entropy with RFC 7932\n"
                   "  context modeling (best of 4 modes per 256 KiB); both + command / distance\n"
@@ -658,8 +684,10 @@ int main(int argc, char** argv) {
       for (int passes = 1; passes <= 2; ++passes) {
         Times best;
         double best_total = 1e30;
+        double prof[12] = {};
+        if (o.prof) r.parse(in, 2, false, nullptr);  // leaves this input's pass-2 cost tables
         for (int it = 0; it < o.iters; ++it) {
-          const Times t = r.bench(n, passes);
+          const Times t = r.bench(n, passes, o.prof ? prof : nullptr);
           const double tot = t.index + t.cands + t.dp + t.finish + t.costs;
           if (tot < best_total) {
             best_total = tot;
@@ -671,6 +699,15 @@ int main(int argc, char** argv) {
                     "finish %.1f ms, costs %.2f ms | parse %.1f MB/s, end-to-end %.1f MB/s\n",
                     mib, passes == 1 ? 10 : 11, best.index, best.cands, best.dp, best.finish,
                     best.costs, n / 1e3 / parse_ms, n / 1e3 / best_total);
+        if (o.prof && prof[11] > 0) {
+          double tot = 0;
+          for (int k = 0; k < 11; ++k) tot += prof[k];
+          static const char* nm[] = {"setup", "X1", "X2res", "probes0", "B2wait", "ecount", "Aown", "Await", "B", "C", "out"};
+          std::printf("  prof q%d (%.0f tiles): ticks/tile %.0f |", passes == 1 ? 10 : 11, prof[11],
+                      tot / prof[11]);
+          for (int k = 0; k < 11; ++k) std::printf(" %s %.1f%%", nm[k], 100.0 * prof[k] / tot);
+          std::printf("\n");
+        }
       }
     }
   } catch (const std::exception& e) {
