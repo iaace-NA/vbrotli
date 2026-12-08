@@ -1,5 +1,5 @@
-// Milestones 3 + 5 gate: GPU quality-9 compressor (vbr::Compressor, with M5 block splitting,
-// literal context modeling and NPOSTFIX / NDIRECT selection) end to end.
+// Milestones 3 + 4 + 5 gate: GPU quality 9 / 10 / 11 compressor (vbr::Compressor, with M5 block
+// splitting, literal context modeling and NPOSTFIX / NDIRECT selection) end to end.
 //
 // For every input (edge cases, libbrotli testdata files, Silesia) and both stream kinds
 // (normal, --self-contained):
@@ -14,15 +14,19 @@
 //      static-dictionary distances resolve identically) + the block's bytes + ISLAST; any
 //      reference before the block start or any use of an inherited distance-ring entry shows
 //      up as a mismatch.
-// Reports per-file ratio vs libbrotli q9 (same lgwin) and GPU compression throughput.
+// Reports per-file ratio vs libbrotli at the same quality (same lgwin) and GPU compression
+// throughput.
 // Exit 0 = all pass, 1 = failure, 77 = no Vulkan device.
 //
-// Options: --quick (edge cases + testdata only), --no-silesia, --no-gpu-decode,
+// Options: --quality N (9, 10, 11; default 9), --quick (edge cases + testdata only),
+//          --dir DIR (extra corpus directory, repeatable), --no-silesia, --no-gpu-decode, --no-sc (skip the self-contained stream), --match-r N (match-finder neighbours, 0 = default),
+//          --long-r N (q10/q11 long-match index occurrences, 0 = default, 1 = off),
 //          --lgwin N, --block N, --only NAME (substring filter), --iters N (best-of-N timing of
 //          the normal-mode compression, also checks the output is deterministic), --profile
 //          (per-stage GPU timestamps), --verbose (M5 statistics per file), --q11 (also report
 //          libbrotli q10 / q11 sizes; slow), --max-bytes N (truncate inputs), --no-block-split /
-//          --no-context / --no-dist-params (disable one M5 feature, for comparisons).
+//          --no-context / --no-dist-params / --no-rle-opt (disable one M5 feature, for
+//          comparisons).
 #include "batch_decoder.h"
 #include "brotli_oracle.h"
 #include "brotli_refdec.h"
@@ -58,12 +62,22 @@ struct Opts {
   bool quick = false;
   bool silesia = true;
   bool gpu_decode = true;
+  bool sc = true;  // also the self-contained stream
   bool profile = false;
+  int quality = 9;
+  uint32_t match_r = 0;
+  uint32_t long_r = 0;  // 0 = default, 1 = long-match index off
+  uint32_t region_tiles = 0;
+  uint32_t short_mask = 0xFFFFFFFFu;
+  bool calibrate = true;
+  float mix = 0.5f;
+  float mix2 = 0.0f;
   int iters = 1;  // timing repetitions of the normal-mode compression (best time reported)
   uint32_t lgwin = 22;
   uint32_t block = 1u << 20;
   std::string only;
-  bool block_split = true, context_modeling = true, distance_params = true;
+  std::vector<std::string> dirs;  // --dir DIR (repeatable): extra corpus directories
+  bool block_split = true, context_modeling = true, distance_params = true, rle_opt = true;
   bool q10 = false;  // also report BrotliEncoderCompress q10 / q11 sizes
   bool verbose = false;
   size_t max_bytes = 0;  // > 0: truncate every input to this many bytes
@@ -228,14 +242,25 @@ int main(int argc, char** argv) {
     if (a == "--quick") o.quick = true;
     else if (a == "--no-silesia") o.silesia = false;
     else if (a == "--no-gpu-decode") o.gpu_decode = false;
+    else if (a == "--no-sc") o.sc = false;
     else if (a == "--profile") o.profile = true;
+    else if (a == "--quality" && i + 1 < argc) o.quality = std::atoi(argv[++i]);
+    else if (a == "--match-r" && i + 1 < argc) o.match_r = uint32_t(std::stoul(argv[++i]));
+    else if (a == "--long-r" && i + 1 < argc) o.long_r = uint32_t(std::stoul(argv[++i]));
+    else if (a == "--region-tiles" && i + 1 < argc) o.region_tiles = uint32_t(std::stoul(argv[++i]));
+    else if (a == "--no-calibrate") o.calibrate = false;
+    else if (a == "--mix" && i + 1 < argc) o.mix = std::stof(argv[++i]);
+    else if (a == "--mix2" && i + 1 < argc) o.mix2 = std::stof(argv[++i]);
+    else if (a == "--short-mask" && i + 1 < argc) o.short_mask = uint32_t(std::stoul(argv[++i], nullptr, 0));
     else if (a == "--iters" && i + 1 < argc) o.iters = std::max(1, std::atoi(argv[++i]));
     else if (a == "--lgwin" && i + 1 < argc) o.lgwin = uint32_t(std::stoul(argv[++i]));
     else if (a == "--block" && i + 1 < argc) o.block = uint32_t(std::stoul(argv[++i]));
     else if (a == "--only" && i + 1 < argc) o.only = argv[++i];
+    else if (a == "--dir" && i + 1 < argc) o.dirs.push_back(argv[++i]);
     else if (a == "--no-block-split") o.block_split = false;
     else if (a == "--no-context") o.context_modeling = false;
     else if (a == "--no-dist-params") o.distance_params = false;
+    else if (a == "--no-rle-opt") o.rle_opt = false;
     else if (a == "--q11") o.q10 = true;
     else if (a == "--verbose") o.verbose = true;
     else if (a == "--max-bytes" && i + 1 < argc) o.max_bytes = std::stoull(argv[++i]);
@@ -253,13 +278,16 @@ int main(int argc, char** argv) {
     return 77;
   }
   vbr::Context& ctx = *ctxp;
-  std::printf("device: %s, validation %s\n", ctx.info().name.c_str(),
-              ctx.validation_enabled() ? "enabled" : "disabled");
+  std::printf("device: %s, validation %s, quality %d\n", ctx.info().name.c_str(),
+              ctx.validation_enabled() ? "enabled" : "disabled", o.quality);
 
   std::vector<Case> cases = edge_cases();
   for (auto& c : dir_cases(VBR_BROTLI_TESTDATA_DIR, "testdata/")) cases.push_back(std::move(c));
   if (!o.quick && o.silesia) {
     for (auto& c : dir_cases(VBR_SILESIA_DIR, "silesia/")) cases.push_back(std::move(c));
+  }
+  for (const std::string& d : o.dirs) {
+    for (auto& c : dir_cases(d, fs::path(d).filename().string() + "/")) cases.push_back(std::move(c));
   }
   if (!o.only.empty()) {
     std::erase_if(cases, [&](const Case& c) { return c.name.find(o.only) == std::string::npos; });
@@ -277,6 +305,8 @@ int main(int argc, char** argv) {
     vbr::Compressor::Options wo;
     wo.lgwin = o.lgwin;
     wo.block_size = o.block;
+    wo.quality = o.quality;
+    wo.match_r = o.match_r;
     (void)comp.compress(w, wo);
   }
 
@@ -292,27 +322,39 @@ int main(int argc, char** argv) {
   double tot_ms = 0.0, tot_gpu_ms = 0.0;
   uint64_t iso_blocks = 0;
 
-  std::printf("\n%-28s %10s %10s %10s %8s %10s %8s %9s %6s\n", "file", "size", "libbrotli9",
-              "gpu-q9", "ratio%", "gpu-sc", "sc%", "MB/s", "unc");
+  const std::string lq = "libbrotli" + std::to_string(o.quality);
+  const std::string gq = "gpu-q" + std::to_string(o.quality);
+  std::printf("\n%-28s %10s %10s %10s %8s %10s %8s %9s %6s\n", "file", "size", lq.c_str(),
+              gq.c_str(), "ratio%", "gpu-sc", "sc%", "MB/s", "unc");
   for (const Case& c : cases) {
     const std::vector<uint8_t>& in = c.data;
     vbr::oracle::EncodeParams ep;
-    ep.quality = 9;
+    ep.quality = o.quality;
     ep.lgwin = int(o.lgwin);
     const std::vector<uint8_t> ref = vbr::oracle::compress(in, ep);
 
     uint64_t sizes[2] = {0, 0};
     double mbps = 0.0;
     uint32_t unc = 0;
-    for (int mode = 0; mode < 2; ++mode) {
+    for (int mode = 0; mode < (o.sc ? 2 : 1); ++mode) {
       vbr::Compressor::Options co;
       co.lgwin = o.lgwin;
       co.block_size = o.block;
+      co.quality = o.quality;
+      co.match_r = o.match_r;
+      co.long_matches = o.long_r != 1;
+      co.long_match_r = o.long_r;
+      co.zopfli_region_tiles = o.region_tiles;
+      co.short_mask = o.short_mask;
+      co.calibrate_costs = o.calibrate;
+      co.calibrate_mix = o.mix;
+      co.pass2_mix = o.mix2;
       co.self_contained = mode == 1;
       co.profile = o.profile;
       co.block_split = o.block_split;
       co.context_modeling = o.context_modeling;
       co.distance_params = o.distance_params;
+      co.optimize_histograms = o.rle_opt;
       vbr::Compressor::Stats st;
       std::vector<uint8_t> br;
       try {
@@ -424,17 +466,17 @@ int main(int argc, char** argv) {
       const size_t s11 = vbr::oracle::compress(in, e11).size();
       tot_q10 += s10;
       tot_q11 += s11;
-      std::printf("  %-26s libbrotli q10 %10zu (gpu-q9 = %.2f%%)  q11 %10zu (gpu-q9 = %.2f%%)\n",
-                  c.name.c_str(), s10, s10 ? 100.0 * double(sizes[0]) / double(s10) : 0.0, s11,
-                  s11 ? 100.0 * double(sizes[0]) / double(s11) : 0.0);
+      std::printf("  %-26s libbrotli q10 %10zu (%s = %.2f%%)  q11 %10zu (%s = %.2f%%)\n",
+                  c.name.c_str(), s10, gq.c_str(), s10 ? 100.0 * double(sizes[0]) / double(s10) : 0.0,
+                  s11, gq.c_str(), s11 ? 100.0 * double(sizes[0]) / double(s11) : 0.0);
     }
     std::fflush(stdout);
   }
   if (o.q10) {
-    std::printf("  %-26s libbrotli q10 %10llu (gpu-q9 = %.2f%%)  q11 %10llu (gpu-q9 = %.2f%%)\n",
-                "TOTAL", (unsigned long long)tot_q10,
+    std::printf("  %-26s libbrotli q10 %10llu (%s = %.2f%%)  q11 %10llu (%s = %.2f%%)\n",
+                "TOTAL", (unsigned long long)tot_q10, gq.c_str(),
                 100.0 * double(tot_gpu) / double(std::max<uint64_t>(tot_q10, 1)),
-                (unsigned long long)tot_q11,
+                (unsigned long long)tot_q11, gq.c_str(),
                 100.0 * double(tot_gpu) / double(std::max<uint64_t>(tot_q11, 1)));
   }
   std::printf("%-28s %10llu %10llu %10llu %8.2f %10llu %8.2f %9.1f\n", "TOTAL",

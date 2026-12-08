@@ -28,6 +28,7 @@ struct Params {
   uint32_t window = (1u << 22) - 16;
   uint32_t max_zopfli_len = VBR_ZP_MAXZ_Q10;
   uint32_t region_tiles = VBR_ZP_DEFAULT_REGION_TILES;
+  uint32_t short_mask = 0xFFFFFFFFu;
 };
 
 // Candidates for positions [base, end) (K slots each) + optional dictionary candidates

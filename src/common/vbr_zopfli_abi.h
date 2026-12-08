@@ -16,19 +16,25 @@
 //     ic  = insert code of ins(i) (the literal run length on the chosen path into i, saturated
 //           at 32767 - still exact for the insert code), cc = copy code of lc (lc = l for
 //           backward copies, word_len for dictionary words).
-//     Last distance: every node also carries ld(i) = distance of the last backward copy on the
-//     chosen path into i (0 at a tile root and after a dictionary word; literals keep it).
-//     A backward copy is classified like libbrotli ComputeDistanceCode restricted to ring[0]:
-//     d == ld -> short code 0: sym = CombineLengthCodes(ic, cc, true) and no distance when that
-//     is < 128 (ic < 8, cc < 16), else CombineLengthCodes(ic, cc, false) + dist[0];
-//     d == ld -1,+1,-2,+2,-3,+3 -> short code 4..9: CombineLengthCodes(ic, cc, false) +
-//     dist[code], no extra bits; otherwise CombineLengthCodes(ic, cc, false) + dist[dsym] +
-//     256 * dnb (prefix code + extra bits of the intermediate code d + 15, NPOSTFIX = NDIRECT =
-//     0). Codes 1..3 and 10..15 (older ring entries) are NOT modelled (vbr_zp_copy_syms).
-//     Ring probes: from node i with ld(i) != 0, the match lengths L_r at distances ld + off_r,
-//     off = 0, -1, +1, -2, +2, -3, +3 (r = 0..6, capped at min(D - i, max_zopfli_len)) add ring
-//     edges (cand 9 + r) of lengths prev+1..L_r, prev = max earlier L (from 3), like libbrotli's
-//     short-code loop in UpdateNodes (best_len carried across the codes).
+//     Distance ring: every node carries ring(i) = (r0, r1, r2, r3), the last four distances
+//     PUSHED on the chosen path into i (0 = no entry; all 0 at a tile root): a backward copy
+//     with distance d pushes d iff d != r0 (as the encoder: short code 0 does not push), a
+//     dictionary word never pushes, literals keep the ring. Stored per resolved node as
+//     L = r0 and a pointer P to the node whose ring continues it (ring = L(i), L(P(i)),
+//     L(P(P(i))), ...; copy from src with d != L(src): L = d, P = src; d == L(src) or a word:
+//     L, P of src; literal: L, P of i - 1).
+//     A backward copy is classified like libbrotli ComputeDistanceCode (vbr_zp_short_code,
+//     entries that are 0 never match): short code 0 -> sym = CombineLengthCodes(ic, cc, true)
+//     and no distance when that is < 128 (ic < 8, cc < 16), else CombineLengthCodes(ic, cc,
+//     false) + dist[0]; short code 1..15 -> CombineLengthCodes(ic, cc, false) + dist[code], no
+//     extra bits; otherwise CombineLengthCodes(ic, cc, false) + dist[dsym] + 256 * dnb (prefix
+//     code + extra bits of the intermediate code d + 15, NPOSTFIX = NDIRECT = 0).
+//     Ring probes: from node i with r0 != 0, for every short code r = 0..15 (libbrotli
+//     kDistanceCacheIndex / kDistanceCacheOffset: ring entry vbr_zp_ring_idx(r) + offset
+//     vbr_zp_ring_off(r), skipped when that entry is 0), the match length L_r at that distance
+//     (capped at min(D - i, max_zopfli_len)) adds ring edges (cand 9) of lengths prev+1..L_r,
+//     prev = max earlier L (from 3), like libbrotli's short-code loop in UpdateNodes (best_len
+//     carried across the codes).
 //   Tables per cost "region" (VBR_ZP_TAB_SIZE uints: lit[256] | cmd[704] | dist[64]):
 //   pass 1 (static, libbrotli ZopfliCostModelSetFromLiteralCosts): cmd[i] = log2(11 + i),
 //     dist[s] = log2(20 + s); lit[c] per TILE from the byte histogram h of the window
@@ -37,8 +43,8 @@
 //     tile instead of a per-byte sliding window, and no UTF-8 / prologue terms).
 //   pass 2 (q11, libbrotli ZopfliCostModelSetFromCommands / SetCost): histograms of the pass-1
 //     tokens per region of region_tiles tiles (literal bytes by position, command and distance
-//     symbols of copy tokens by copy position, vbr_zp_copy_syms with ld = distance of the
-//     nearest earlier copy token, 0 if that is a dictionary word or there is none); cost =
+//     symbols of copy tokens by copy position, vbr_zp_copy_syms with the ring of the earlier
+//     non-dictionary copy tokens, consecutive duplicates collapsed, VBR_ZP_EMIT_LOOKBACK); cost =
 //     log2(sum) - log2(h), at least 1 bit; an
 //     absent symbol costs log2(sum + #absent) + 2 bits (literals: log2(sum) + 2).
 //   log2 is vbr_zp_log2_q16: floor(log2(x) * 65536) by exact integer squaring.
@@ -49,7 +55,7 @@
 //   ins 0. Domain node j (position a_t + j), D = b_t - a_t:
 //     copyin(j) = lexicographic min over copy edges into j of (cost, key),
 //       key = ((0x7FFF - (src >> 2)) << 17) | (l << 4) | cand   (src = source node index;
-//       cand 0..7 = backward candidate slot, 8 = dictionary, 9..15 = ring probes): equal
+//       cand 0..7 = backward candidate slot, 8 = dictionary, 9 = ring probe): equal
 //       costs prefer the newest
 //       4-node chunk, then the shorter edge, then the lower slot;
 //     node(j) = copy edge if copyin.cost <= cost(j-1) + lit, else literal edge from j-1.
@@ -64,9 +70,18 @@
 //     cost (phase A) and, for edges that hit the minimum, atomicMin on the key (phase B).
 //     Older keys that lost on cost always carry a larger tag, so the result is exactly the
 //     lexicographic min; phase C: the edge that won (cost and key equal) stores its distance
-//     (dictionary token for words) for the target, giving ld of the resolved node and the
-//     output distance. Ring probe lengths are computed by the node's 64 lanes in parallel
-//     (first mismatch by shared atomicMin) before phase A: 4 barriers per chunk of 4 positions.
+//     (dictionary token for words) for the target, giving the ring state (L, P) of the
+//     resolved node and the output distance. Ring probe lengths are computed by the node's 64
+//     lanes in parallel (4 lanes per short code, first mismatch by shared atomicMin) before
+//     phase A: 5 barriers per chunk of 4 positions.
+//   SHORT COPIES (length 2 / 3, cand VBR_ZP_CAND_SHORT): from every node j with j + l <= D, one
+//     edge per length l: the cheapest (ties: lowest index) of the 32 candidates idx allowed by
+//     short_mask (vbr_zp_short_cand_dist: the 16 short codes of ring(j), explicit distances
+//     1..16) whose l bytes match. They break the "edges of >= 4" chunk rule, so the GPU splits
+//     phase X: X1 resolves nodes 4c, 4c + 1, the lanes of those two nodes evaluate their short
+//     copies (barrier), X2 resolves 4c + 2, 4c + 3 taking the lexicographic min of their
+//     relaxed copy-in and the short copies from 4c / 4c + 1; short copies into later chunks
+//     are ordinary edges of phases A..C (CPU reference: plain relaxation, identical result).
 //   Backtrack from D marks the tile's path. Output per domain position p (uvec2: info, dist):
 //     main[p] for p in [T*t, b_t), warm[t*W + p - (T*t - W)] for p in [T*t - W, T*t) (t >= 1);
 //     info = VBR_ZP_NODE | cand << 16 | len for path nodes (literal: cand 15 AND len 1, copies
@@ -118,9 +133,11 @@
 #endif
 
 #define VBR_ZP_WG 256u          // threads per workgroup of every zopfli_*.comp
-#define VBR_ZP_TILE 4096u       // tile size T
-#define VBR_ZP_WARM 256u        // warm-up prefix W
-#define VBR_ZP_DOMAIN 4352u     // T + W: largest DP domain (nodes 0..D)
+// Tile / warm-up sizes keep zopfli_dp.comp's shared memory under 32 KiB (portable Vulkan
+// limit; lavapipe): 3 x (DOMAIN + 4) node words + the domain bytes + a 16-bit cost table.
+#define VBR_ZP_TILE 2048u       // tile size T
+#define VBR_ZP_WARM 128u        // warm-up prefix W
+#define VBR_ZP_DOMAIN 2176u     // T + W: largest DP domain (nodes 0..D)
 #define VBR_ZP_MIN_LEN 4u       // shortest copy edge (= chunk size of the GPU DP)
 #define VBR_ZP_MAX_K 8u         // backward candidates per position
 #define VBR_ZP_LIT_MARGIN 2048u // pass-1 literal histogram window margin around a tile
@@ -130,7 +147,7 @@
 #define VBR_ZP_INF 0xFFFFFFFFu
 #define VBR_ZP_MAXZ_Q10 150u
 #define VBR_ZP_MAXZ_Q11 325u
-#define VBR_ZP_DEFAULT_REGION_TILES 64u  // 256 KiB cost regions (libbrotli lgblock 18)
+#define VBR_ZP_DEFAULT_REGION_TILES 128u  // 256 KiB cost regions (libbrotli lgblock 18)
 
 // cost table / histogram layout (per region, uint32)
 #define VBR_ZP_TAB_LIT 0u
@@ -143,8 +160,15 @@
 // path info word
 #define VBR_ZP_NODE 0x80000000u
 #define VBR_ZP_CAND_DICT 8u
-#define VBR_ZP_CAND_RING 9u   // 9..15: ring probes r = 0..6
-#define VBR_ZP_RING_PROBES 7u
+#define VBR_ZP_CAND_RING 9u   // every ring-probe edge (the probe is implied by the length)
+#define VBR_ZP_RING_PROBES 16u  // one per RFC 7932 short distance code
+#define VBR_ZP_CAND_SHORT 10u  // copy of 2 or 3 bytes (see SHORT COPIES)
+#define VBR_ZP_SHORT_DIST 16u  // explicit short-copy distances 1..16 (libbrotli q10)
+#define VBR_ZP_SHORT_CANDS 32u // short-copy candidates: 16 short codes + 16 explicit
+// Distance-ring pointer P of a resolved DP node (13 bits, packed into spare bits of the node's
+// final edge info while the DP runs: bits 20..30 = P & 0x7FF, bits 13..14 = P >> 11).
+#define VBR_ZP_PNONE 0x1FFFu
+#define VBR_ZP_INFO_MASK 0x800F1FFFu
 #define VBR_ZP_CAND_LIT 15u
 #define VBR_ZP_LIT_INFO (VBR_ZP_NODE | (VBR_ZP_CAND_LIT << 16) | 1u)
 #define VBR_ZP_KEY_TAG_SHIFT 17u
@@ -212,10 +236,34 @@ VBR_ZP_FN uint32_t vbr_zp_ndbits(uint32_t word_len) {
   return (w >> (4u * (k & 7u))) & 0xFu;
 }
 
-// Ring probe r = 0..6: distance offset from ld (0, -1, +1, -2, +2, -3, +3).
+// Ring probe r = short distance code 0..15 (libbrotli kDistanceCacheIndex /
+// kDistanceCacheOffset): ring entry vbr_zp_ring_idx(r) plus vbr_zp_ring_off(r).
+VBR_ZP_FN uint32_t vbr_zp_ring_idx(uint32_t r) {
+  return (0x555000E4u >> (2u * r)) & 3u;  // 0 1 2 3 0 0 0 0 0 0 1 1 1 1 1 1
+}
 VBR_ZP_FN int32_t vbr_zp_ring_off(uint32_t r) {
-  const int32_t m = int32_t((r + 1u) >> 1u);
-  return ((r & 1u) != 0u) ? -m : m;
+  if (r < 4u) return 0;
+  const uint32_t k = (r < 10u) ? r - 4u : r - 10u;  // 0..5: -1 +1 -2 +2 -3 +3
+  const int32_t m = int32_t((k >> 1u) + 1u);
+  return ((k & 1u) == 0u) ? -m : m;
+}
+// Short distance code of backward distance d against the ring (r0 = last distance; 0 = no
+// entry), libbrotli ComputeDistanceCode order; 16 = none (explicit distance).
+VBR_ZP_FN uint32_t vbr_zp_short_code(uint32_t d, uint32_t r0, uint32_t r1, uint32_t r2,
+                                     uint32_t r3) {
+  if (r0 != 0u && d == r0) return 0u;
+  if (r1 != 0u && d == r1) return 1u;
+  const uint32_t off0 = d + 3u - r0;
+  if (r0 != 0u && off0 < 7u) return (0x9750468u >> (4u * off0)) & 0xFu;
+  const uint32_t off1 = d + 3u - r1;
+  if (r1 != 0u && off1 < 7u) return (0xFDB1ACEu >> (4u * off1)) & 0xFu;
+  if (r2 != 0u && d == r2) return 2u;
+  if (r3 != 0u && d == r3) return 3u;
+  return 16u;
+}
+VBR_ZP_FN uint32_t vbr_zp_pack_p(uint32_t p) { return ((p & 0x7FFu) << 20u) | ((p >> 11u) << 13u); }
+VBR_ZP_FN uint32_t vbr_zp_unpack_p(uint32_t v) {
+  return ((v >> 20u) & 0x7FFu) | (((v >> 13u) & 3u) << 11u);
 }
 
 // Symbols of a copy (see COST MODEL). ld = last distance (0 = unknown); dict: dictionary word.
@@ -231,36 +279,39 @@ VBR_ZP_FN uint32_t vbr_zp_dist_code(uint32_t d) {
   return (e.sym < VBR_ZP_NUM_DIST ? e.sym : VBR_ZP_NUM_DIST - 1u) | (e.nbits << 8u);
 }
 // As vbr_zp_copy_syms with the explicit code of d precomputed (dcode = vbr_zp_dist_code(d)).
-VBR_ZP_FN ZpCopySyms vbr_zp_copy_syms_pre(uint32_t ins, uint32_t lc, uint32_t d, uint32_t ld,
-                                          bool dict, uint32_t dcode) {
+// r0..r3: distance ring of the source node (0 = no entry).
+VBR_ZP_FN ZpCopySyms vbr_zp_copy_syms_pre(uint32_t ins, uint32_t lc, uint32_t d, uint32_t r0,
+                                          uint32_t r1, uint32_t r2, uint32_t r3, bool dict,
+                                          uint32_t dcode) {
   ZpCopySyms r;
   const uint32_t ic = vbr_ce_insert_code(ins);
   const uint32_t cc = vbr_ce_copy_code(lc);
   r.dsym = 0u;
   r.dnbits = 0u;
   r.has_dist = 1u;
-  if (!dict && ld != 0u) {
-    if (d == ld) {
-      r.cmd = vbr_ce_combine(ic, cc, true);
-      if (r.cmd < 128u) r.has_dist = 0u;
-      return r;
-    }
-    const uint32_t off = d + 3u - ld;  // wraps for d < ld - 3
-    if (off < 7u) {
-      r.cmd = vbr_ce_combine(ic, cc, false);
-      r.dsym = (0x9750468u >> (4u * off)) & 0xFu;
-      return r;
-    }
+  const uint32_t sc = dict ? 16u : vbr_zp_short_code(d, r0, r1, r2, r3);
+  if (sc == 0u) {
+    r.cmd = vbr_ce_combine(ic, cc, true);
+    if (r.cmd < 128u) r.has_dist = 0u;
+    return r;
   }
   r.cmd = vbr_ce_combine(ic, cc, false);
+  if (sc < 16u) {
+    r.dsym = sc;
+    return r;
+  }
   r.dsym = dcode & 0xFFu;
   r.dnbits = dcode >> 8u;
   return r;
 }
-VBR_ZP_FN ZpCopySyms vbr_zp_copy_syms(uint32_t ins, uint32_t lc, uint32_t d, uint32_t ld,
-                                      bool dict) {
-  return vbr_zp_copy_syms_pre(ins, lc, d, ld, dict, vbr_zp_dist_code(d));
+VBR_ZP_FN ZpCopySyms vbr_zp_copy_syms(uint32_t ins, uint32_t lc, uint32_t d, uint32_t r0,
+                                      uint32_t r1, uint32_t r2, uint32_t r3, bool dict) {
+  return vbr_zp_copy_syms_pre(ins, lc, d, r0, r1, r2, r3, dict, vbr_zp_dist_code(d));
 }
+// Pass-2 histograms: ring of the copy token k = the last 4 distances of the non-dictionary
+// copy tokens before it, consecutive duplicates collapsed (a copy pushes its distance iff it
+// differs from the last one), looking back at most VBR_ZP_EMIT_LOOKBACK tokens.
+#define VBR_ZP_EMIT_LOOKBACK 64u
 
 // Dictionary MatchCandidate (vbr_dictmatch_abi.h) -> BrotliToken dist_or_dict encoding.
 VBR_ZP_FN uint32_t vbr_zp_dict_token(uint32_t length_and_flags, uint32_t distance_or_word) {
@@ -299,6 +350,16 @@ VBR_ZP_FN uint32_t vbr_zp_hist_cost(uint32_t log2sum, uint32_t h, uint32_t missi
 }
 VBR_ZP_FN uint32_t vbr_zp_missing_cost(uint32_t missing_sum) {
   return vbr_zp_q16_to_cost(vbr_zp_log2_q16(missing_sum)) + 2u * VBR_ZP_ONE;
+}
+
+// Short-copy candidate idx (0..31) of a node with ring (r0..r3): short code idx (ring entry +
+// offset, 0 = invalid) for idx < 16, else the explicit distance idx - 15.
+VBR_ZP_FN uint32_t vbr_zp_short_cand_dist(uint32_t idx, uint32_t r0, uint32_t r1, uint32_t r2,
+                                          uint32_t r3) {
+  if (idx >= 16u) return idx - 15u;
+  const uint32_t ri = vbr_zp_ring_idx(idx);
+  const uint32_t base = ri == 0u ? r0 : (ri == 1u ? r1 : (ri == 2u ? r2 : r3));
+  return base == 0u ? 0u : uint32_t(int32_t(base) + vbr_zp_ring_off(idx));
 }
 
 // Relaxation key of a copy edge from domain node src.
@@ -345,9 +406,12 @@ struct ZopfliDpPush {    // zopfli_dp.comp
   uint32_t window;       // max backward distance (dictionary distances)
   uint32_t max_zopfli_len;
   uint32_t region_tiles;
-  uint32_t pad;
+  uint32_t abs_base;     // absolute input position of frame position 0 (multiple of 4); data
+                         // is the WHOLE input (read at abs_base + p)
+  uint32_t back_base;    // ring probes may reach this far before the frame (<= abs_base)
+  uint32_t short_mask;   // short-copy candidates allowed (bit idx, see vbr_zp_short_cand_dist)
 };
-static_assert(sizeof(ZopfliDpPush) == 88);
+static_assert(sizeof(ZopfliDpPush) == 96);
 
 struct ZopfliSeamPush {  // zopfli_seam.comp
   uint64_t main_in;
@@ -391,8 +455,10 @@ struct ZopfliEmitPush {  // zopfli_emit.comp
   uint32_t cap;
   uint32_t region_tiles;
   uint32_t window;       // max backward distance (dictionary distance symbols)
+  uint32_t abs_base;     // absolute position of frame position 0
+  uint32_t pad;
 };
-static_assert(sizeof(ZopfliEmitPush) == 72);
+static_assert(sizeof(ZopfliEmitPush) == 80);
 
 struct ZopfliLitcopyPush {  // zopfli_litcopy.comp
   uint64_t data;

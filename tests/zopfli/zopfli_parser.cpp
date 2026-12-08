@@ -55,6 +55,9 @@ void ZopfliParser::record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a) const {
   }
   const uint32_t tend = std::min(a.tile_end, tiles(a.n));
   if (a.tile_begin >= tend) return;
+  if ((a.abs_base & 3u) != 0 || a.back_base > a.abs_base) {
+    throw std::invalid_argument("ZopfliParser::record_dp: bad abs_base / back_base");
+  }
   if (domain_begin(a.tile_begin) < a.cand_base ||
       std::min(a.n, tend * VBR_ZP_TILE) > a.cand_end) {
     throw std::invalid_argument("ZopfliParser::record_dp: candidates do not cover the tiles");
@@ -75,6 +78,9 @@ void ZopfliParser::record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a) const {
   pc.window = a.window;
   pc.max_zopfli_len = a.max_zopfli_len;
   pc.region_tiles = a.region_tiles;
+  pc.abs_base = a.abs_base;
+  pc.back_base = a.back_base;
+  pc.short_mask = a.short_mask;
   uint32_t gx = 0, gy = 0;
   grid(tend - a.tile_begin, gx, gy);
   Context::cmd_dispatch(cmd, dp_, &pc, gx, gy);
@@ -119,6 +125,7 @@ void ZopfliParser::record_finish(VkCommandBuffer cmd, const ZopfliFinishArgs& a)
   ep.cap = cap;
   ep.region_tiles = a.region_tiles;
   ep.window = a.window;
+  ep.abs_base = a.abs_base;
   uint32_t ex = 0, ey = 0;
   grid((uint64_t(cap) + VBR_ZP_WG - 1) / VBR_ZP_WG, ex, ey);
   Context::cmd_dispatch(cmd, emit_, &ep, ex, ey);

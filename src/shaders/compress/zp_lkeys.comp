@@ -1,0 +1,50 @@
+// q10 / q11 long-match index, stage 1 (vbr::Compressor, see zp_lmatch.comp): one thread per
+// position p = base + k, k < m:
+//   keys[k] = hash of the 12 bytes data[p .. p + 12)  (past the input: the host's zero padding)
+//   vals[k] = p
+// The host radix-sorts (keys, vals) stably, so equal keys keep increasing positions.
+// 2-D grid of 256-thread workgroups.
+// Push constants (40 bytes): vbr::ZpLKeysPush (compressor.cpp).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ZlU32 {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t data;  // whole input, zero padded (>= 16 bytes past n)
+  uint64_t keys;  // uint32[m]
+  uint64_t vals;  // uint32[m]
+  uint base;
+  uint m;
+  uint n;
+  uint pad;
+} pc;
+
+layout(local_size_x = 256) in;
+
+uint load4(ZlU32 d, uint o) {
+  const uint w0 = d.v[o >> 2u];
+  const uint sh = 8u * (o & 3u);
+  if (sh == 0u) return w0;
+  return (w0 >> sh) | (d.v[(o >> 2u) + 1u] << (32u - sh));
+}
+
+void main() {
+  const uint k = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u +
+                 gl_LocalInvocationID.x;
+  if (k >= pc.m) return;
+  const uint p = pc.base + k;
+  ZlU32 d = ZlU32(pc.data);
+  const uint a = load4(d, p), b = load4(d, p + 4u), c = load4(d, p + 8u);
+  uint h = a * 0x9E3779B1u;
+  h ^= (b * 0x85EBCA77u) + (h << 6u) + (h >> 2u);
+  h ^= (c * 0xC2B2AE3Du) + (h << 6u) + (h >> 2u);
+  h ^= h >> 15u;
+  h *= 0x2C1B3C6Du;
+  h ^= h >> 12u;
+  ZlU32(pc.keys).v[k] = h;
+  ZlU32(pc.vals).v[k] = p;
+}

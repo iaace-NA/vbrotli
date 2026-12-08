@@ -1,0 +1,76 @@
+// q10 / q11 cost calibration (vbr::Compressor), after zp_tokhist.comp: cost tables of the
+// first optimal-parse pass from the q9 parse's region histograms, one workgroup per region.
+//   literals: as zopfli_costs.comp (libbrotli SetCost: log2(sum) - log2(h), >= 1 bit, absent
+//             bytes log2(sum) + 2 bits);
+//   commands / distances: -log2 of the mixture (1 - mix) * h / sum + mix * static, static =
+//             the libbrotli pass-1 model normalised (P(i) ~ 1 / (11 + i) for commands,
+//             1 / (20 + s) for distances), >= 1 bit; pure static when the region has no copy.
+//             The mixture keeps symbols the q9 parse never produces (copies of 2 - 3 bytes,
+//             some short codes) at a finite price instead of the absent-symbol penalty.
+// Output in 1/256 bit units, VBR_ZP_TAB_SIZE per region.
+// Push constants (24 bytes): vbr::ZpCalCostsPush (compressor.cpp).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_shared.h"
+#include "vbr_zopfli_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ZcU32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer ZcU32WO {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t hist;
+  uint64_t costs;
+  uint regions;
+  float mix;
+} pc;
+
+layout(local_size_x = 256) in;
+
+shared uint s_sum[3];
+shared float s_z[2];
+
+uint seg_of(uint i) { return i < VBR_ZP_TAB_CMD ? 0u : (i < VBR_ZP_TAB_DIST ? 1u : 2u); }
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint r = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  if (r >= pc.regions) return;  // uniform per workgroup
+  ZcU32RO h = ZcU32RO(pc.hist);
+  const uint base = r * VBR_ZP_TAB_SIZE;
+  if (tid < 3u) s_sum[tid] = 0u;
+  if (tid == 0u) {
+    float zc = 0.0, zd = 0.0;
+    for (uint i = 0u; i < VBR_ZP_NUM_CMD; ++i) zc += 1.0 / float(11u + i);
+    for (uint i = 0u; i < VBR_ZP_NUM_DIST; ++i) zd += 1.0 / float(20u + i);
+    s_z[0] = zc;
+    s_z[1] = zd;
+  }
+  barrier();
+  for (uint i = tid; i < VBR_ZP_TAB_SIZE; i += 256u) {
+    const uint v = h.v[base + i];
+    if (v != 0u) atomicAdd(s_sum[seg_of(i)], v);
+  }
+  barrier();
+  ZcU32WO c = ZcU32WO(pc.costs);
+  for (uint i = tid; i < VBR_ZP_TAB_SIZE; i += 256u) {
+    const uint s = seg_of(i);
+    const uint sum = s_sum[s];
+    const uint v = h.v[base + i];
+    if (s == 0u) {
+      c.v[base + i] = vbr_zp_hist_cost(vbr_zp_log2_q16(sum), v, vbr_zp_q16_to_cost(vbr_zp_log2_q16(sum)) + 2u * VBR_ZP_ONE);
+      continue;
+    }
+    const float ps = (s == 1u) ? 1.0 / (float(11u + (i - VBR_ZP_TAB_CMD)) * s_z[0])
+                               : 1.0 / (float(20u + (i - VBR_ZP_TAB_DIST)) * s_z[1]);
+    const float m = (sum == 0u) ? 1.0 : pc.mix;
+    const float p = (sum == 0u ? 0.0 : (1.0 - m) * float(v) / float(sum)) + m * ps;
+    const float bits = max(-log2(p), 1.0);
+    c.v[base + i] = uint(bits * 256.0 + 0.5);
+  }
+}

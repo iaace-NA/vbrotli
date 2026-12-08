@@ -1,0 +1,69 @@
+// q10 / q11 token fix-up (vbr::Compressor, after ZopfliParser::record_finish, block frame):
+// merges chains of back-to-back backward copies with the same distance into one copy. The
+// tiled DP ends every tile (VBR_ZP_TILE) at its boundary, so a long repeat becomes one copy per tile;
+// copy B = [p, p + lb) from distance d right after copy A = [p - la, p) from the same d is
+// byte for byte the continuation of A, so A + B is one copy of la + lb (<= 65535, the token
+// field). One thread per token k < num_tokens (ZopfliCounts at `counts`):
+//   follower(k) = token k has no literals, is a backward copy, and token k - 1 is a backward
+//                 copy with the same distance;
+//   a non-follower copy token walks its followers, adding them to its copy length while the
+//   sum stays <= 65535 (else the follower becomes the new head and the walk continues), and
+//   turns every absorbed follower into an empty token {out_offset, lit_offset, 0, distance}
+//   (skipped by the command encoder, like m3_tokfix padding). Only head threads write.
+// Push constants (16 bytes): vbr::ZpMergePush (compressor.cpp).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer ZmTok {
+  uvec4 t[];  // out_offset, lit_offset, lit_len | copy_len << 16, dist_or_dict
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ZmCounts {
+  uvec4 v;  // num_tokens, num_literals
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t tokens;
+  uint64_t counts;
+} pc;
+
+layout(local_size_x = 256) in;
+
+bool is_bcopy(uvec4 t) { return (t.z >> 16u) != 0u && (t.w & 0x80000000u) == 0u; }
+
+// Token k is a follower of token k - 1. Token k - 1 may already have been absorbed by its head
+// (z = 0, distance kept in w; original literal-only tokens have w = 0), so only its distance
+// is compared.
+bool follower(ZmTok tok, uint k) {
+  if (k == 0u) return false;
+  const uvec4 t = tok.t[k];
+  if ((t.z & 0xFFFFu) != 0u || !is_bcopy(t)) return false;
+  return tok.t[k - 1u].w == t.w;
+}
+
+void main() {
+  const uint k = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u +
+                 gl_LocalInvocationID.x;
+  ZmTok tok = ZmTok(pc.tokens);
+  const uint nt = ZmCounts(pc.counts).v.x;
+  if (k >= nt) return;
+  const uvec4 h = tok.t[k];
+  if (!is_bcopy(h) || follower(tok, k)) return;
+  const uint d = h.w;
+  uint head = k;
+  uint len = h.z >> 16u;
+  for (uint f = k + 1u; f < nt; ++f) {
+    const uvec4 t = tok.t[f];  // followers are only written by this thread
+    if ((t.z & 0xFFFFu) != 0u || !is_bcopy(t) || t.w != d) break;
+    const uint lf = t.z >> 16u;
+    if (len + lf <= 65535u) {
+      len += lf;
+      tok.t[f] = uvec4(t.x, t.y, 0u, d);
+    } else {
+      tok.t[head].z = (tok.t[head].z & 0xFFFFu) | (len << 16u);
+      head = f;
+      len = lf;
+    }
+  }
+  if (head != k || len != (h.z >> 16u)) tok.t[head].z = (tok.t[head].z & 0xFFFFu) | (len << 16u);
+}

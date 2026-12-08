@@ -1,0 +1,150 @@
+// q10 / q11 long-match candidates (vbr::Compressor): extends the MatchFinder candidate lists
+// (R nearest occurrences of the 4-byte key, which miss long matches far back behind many short
+// ones) with matches found through a 12-byte-hash index (zp_lkeys.comp + radix sort): the
+// up to R preceding entries with the same hash are the R most recent earlier occurrences of
+// the same 12 bytes (barring hash collisions, which only cost a comparison).
+// One thread per sorted entry s < m whose position i is in [begin, end):
+//   reg   = the position's K MatchFinder candidates (nearest first, lengths increasing);
+//   rbest = their longest length; positions with rbest >= kSkip return (a long match exists);
+//   walk  = preceding same-hash entries, nearest first (distance <= window), keeping every
+//           match longer than the best so far (starting at rbest), at most 8, lengths capped at
+//           min(max_len, n - i, kCmpCap);
+//   merge = reg + walk by distance, Pareto filter (strictly increasing length), then while more
+//           than K remain drop the entry (not the last) with the smallest length gain over its
+//           predecessor; written back as K slots (zero padded). Nothing is written when the walk
+//           found nothing.
+// 2-D grid of 256-thread workgroups over m.
+// Push constants (64 bytes): vbr::ZpLMatchPush (compressor.cpp).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ZlU32 {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer ZlCand {
+  uvec2 v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t data;   // whole input, zero padded
+  uint64_t keys;   // sorted hash keys [m]
+  uint64_t vals;   // sorted positions [m]
+  uint64_t cands;  // MatchCandidate[(end - begin) * K] (frame [begin, end))
+  uint m;
+  uint n;
+  uint begin;
+  uint end;
+  uint window;
+  uint max_len;
+  uint R;
+  uint K;
+} pc;
+
+layout(local_size_x = 256) in;
+
+const uint kSkip = 256u;
+const uint kCmpCap = 2048u;
+
+uint load4(uint o) {
+  ZlU32 d = ZlU32(pc.data);
+  const uint w0 = d.v[o >> 2u];
+  const uint sh = 8u * (o & 3u);
+  if (sh == 0u) return w0;
+  return (w0 >> sh) | (d.v[(o >> 2u) + 1u] << (32u - sh));
+}
+
+void main() {
+  const uint s = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u +
+                 gl_LocalInvocationID.x;
+  if (s >= pc.m) return;
+  ZlU32 keys = ZlU32(pc.keys);
+  ZlU32 vals = ZlU32(pc.vals);
+  const uint i = vals.v[s];
+  if (i < pc.begin || i >= pc.end || pc.n - i < 12u) return;
+  ZlCand cd = ZlCand(pc.cands);
+  const uint base = (i - pc.begin) * pc.K;
+
+  uvec2 reg[8];
+  uint nreg = 0u, rbest = 0u;
+  for (uint k = 0u; k < 8u; ++k) {
+    reg[k] = uvec2(0u);
+    if (k >= pc.K) continue;
+    const uvec2 c = cd.v[base + k];
+    const uint len = c.x & 0xFFFFu;
+    if (len != 0u && (c.x & 0x10000u) == 0u) {
+      reg[nreg] = uvec2(len, c.y);
+      ++nreg;
+      rbest = max(rbest, len);
+    }
+  }
+  if (rbest >= kSkip) return;
+
+  const uint cap = min(min(pc.max_len, pc.n - i), kCmpCap);
+  const uint key = keys.v[s];
+  uvec2 lng[8];
+  for (uint k = 0u; k < 8u; ++k) lng[k] = uvec2(0u);
+  uint nl = 0u, best = rbest;
+  const uint steps = min(pc.R, s);
+  for (uint t = 1u; t <= steps && best < cap; ++t) {
+    const uint s2 = s - t;
+    if (keys.v[s2] != key) break;
+    const uint j = vals.v[s2];
+    const uint dist = i - j;
+    if (dist > pc.window || j >= i) break;
+    // len > best needs bytes [best - 3, best] equal (best >= 4).
+    if (best >= 4u && load4(i + best - 3u) != load4(j + best - 3u)) continue;
+    uint len = 0u;
+    while (len < cap) {
+      const uint x = load4(i + len) ^ load4(j + len);
+      if (x != 0u) {
+        len += uint(findLSB(x)) >> 3u;
+        break;
+      }
+      len += 4u;
+    }
+    len = min(len, cap);
+    if (len >= 4u && len > best) {
+      lng[nl] = uvec2(len, dist);
+      ++nl;
+      best = len;
+      if (nl >= 8u) break;
+    }
+  }
+  if (nl == 0u) return;
+
+  // Merge by distance (longer first on equal distance), Pareto filter.
+  uvec2 u[16];
+  uint nu = 0u, a = 0u, b = 0u, pbest = 0u;
+  for (uint it = 0u; it < 16u; ++it) {
+    if (a >= nreg && b >= nl) break;
+    uvec2 c;
+    if (b >= nl || (a < nreg && (reg[a].y < lng[b].y ||
+                                 (reg[a].y == lng[b].y && reg[a].x >= lng[b].x)))) {
+      c = reg[a];
+      ++a;
+    } else {
+      c = lng[b];
+      ++b;
+    }
+    if (c.x > pbest) {
+      u[nu] = c;
+      ++nu;
+      pbest = c.x;
+    }
+  }
+  // Reduce to K: drop the smallest length gain (never the last entry).
+  while (nu > pc.K) {
+    uint drop = 0u, gain = 0xFFFFFFFFu;
+    for (uint k = 0u; k + 1u < nu; ++k) {
+      const uint g = u[k].x - (k > 0u ? u[k - 1u].x : 3u);
+      if (g < gain) {
+        gain = g;
+        drop = k;
+      }
+    }
+    for (uint k = drop; k + 1u < nu; ++k) u[k] = u[k + 1u];
+    --nu;
+  }
+  for (uint k = 0u; k < pc.K; ++k) cd.v[base + k] = (k < nu) ? u[k] : uvec2(0u);
+}

@@ -1,5 +1,6 @@
-// vbr::Compressor — GPU Brotli compressor (quality 9 parse + Milestone 5 entropy coding): input
-// bytes -> complete RFC 7932 .br stream. Built as the static lib vbr_compress (tests/compress).
+// vbr::Compressor — GPU Brotli compressor (quality 9 lazy parse or quality 10 / 11 optimal parse,
+// + Milestone 5 entropy coding): input bytes -> complete RFC 7932 .br stream. Built as the
+// static lib vbr_compress (tests/compress).
 //
 // Everything after the input upload runs on the GPU; the CPU orchestrates (a few submissions
 // per meta-block, see below), sizes buffers and reads back small per-block summaries.
@@ -9,8 +10,24 @@
 //   per meta-block b (block start bs, length len <= block_size):
 //   phase A (one submission)
 //     MatchFinder candidates [bs, bs+len) (R = 16, K = 4)    DictMatcher on the block
-//     m3_score        best reference per position (block frame; refs may reach before bs)
-//     Q9Parser        lazy parse -> BrotliToken[] + LiteralBuf (block frame)
+//     q9:  m3_score   best reference per position (block frame; refs may reach before bs)
+//          Q9Parser   lazy parse -> BrotliToken[] + LiteralBuf (block frame)
+//     q10 / q11 (instead, several submissions): ZopfliParser (tests/zopfli, design in
+//          vbr_zopfli_abi.h) over the block frame: tiled shortest-path DP with the full
+//          4-entry distance ring and all 16 short codes, references may reach before bs
+//          (abs_base / back_base; not in self-contained mode); the DP runs in submissions of
+//          kDpTilesPerSubmit 2 KiB tiles (VBR_ZP_TILE); q11 = calibrated pass, cost tables from its
+//          histograms, second pass. One DP per meta-block (not one over the whole input):
+//          bounded memory, the candidates are reused by both q11 passes, and the only loss is
+//          one extra seam (an unrooted ring) per meta-block.
+//          Candidates: MatchFinder (R = 512, q11: 2048) extended by a 12-byte-hash long-match
+//          index over [bs - window, bs + len) (zp_lkeys / RadixSortGpu / zp_lmatch); copies
+//          of 2-3 bytes (16 short codes + explicit distances 1..16) in the DP.
+//          Cost calibration (Options::calibrate_costs): the q9 lazy parse of the block
+//          (m3_score + Q9Parser), its region histograms (zp_tokhist) -> first-pass cost tables
+//          (zp_calcosts: literal costs from the q9 literals, command / distance costs a mixture
+//          of the q9 statistics and the static libbrotli model); q11 adds the second pass.
+//          zp_merge joins back-to-back copies with the same distance (tile seams).
 //     m3_tokfix       absolute out_offset + padding to the fixed token capacity
 //     CmdEncoder      command / distance symbols (NPOSTFIX = NDIRECT = 0), ring_init chained
 //                     across blocks on the GPU
@@ -25,6 +42,8 @@
 //     greedy clustering) -> literal context map; distance context map trivial (tree = type)
 //   phase C (one submission)
 //     m5_hist + m5_cmap     histograms of every prefix code; context maps MTF + RLE coded
+//     m5_rleopt             libbrotli BrotliOptimizeHistograms (RLE-friendly literal, command,
+//                           distance counts before the Huffman build; Options::optimize_histograms)
 //     HuffmanBuilderGpu     all codes (trees, block-type / block-count codes, context-map codes)
 //     m5_header             header fields (block-split headers, NPOSTFIX/NDIRECT, CMODEs,
 //                           context maps) as BitpackEntry
@@ -53,7 +72,7 @@ namespace vbr {
 class Compressor {
  public:
   struct Options {
-    int quality = 9;                 // only 9 for now (10/11: Milestone 4)
+    int quality = 9;                 // 9 (lazy parse), 10 / 11 (optimal parse, see below)
     uint32_t lgwin = 22;             // window bits, 10..24
     uint32_t block_size = 1u << 20;  // meta-block size, multiple of 4096, 4096..2^24
     bool self_contained = false;     // independent, byte-aligned, indexed meta-blocks
@@ -63,13 +82,30 @@ class Compressor {
     bool block_split = true;         // block types for literals / commands / distances
     bool context_modeling = true;    // clustered literal context map (else 1 tree per type)
     bool distance_params = true;     // NPOSTFIX / NDIRECT selection (else 0 / 0)
+    bool optimize_histograms = true; // libbrotli BrotliOptimizeHistograms (RLE-friendly counts)
+    // q10 / q11: extend the match candidates with a 12-byte-hash long-match index.
+    bool long_matches = true;
+    // Tuning (0 = quality default): match-finder neighbours examined per position, and
+    // same-hash occurrences examined by the long-match index.
+    uint32_t match_r = 0;
+    uint32_t long_match_r = 0;
+    uint32_t zopfli_region_tiles = 0;  // cost-model region in VBR_ZP_TILE tiles (0 = 256 KiB)
+    // q10 / q11 copies of 2-3 bytes: allowed candidates (bit i < 16: short distance code i,
+    // bit 16 + k: explicit distance 1 + k); 0 = none.
+    uint32_t short_mask = 0xFFFFFFFFu;
+    // q10 / q11: first DP pass with cost tables from the q9 parse's statistics (else the static
+    // libbrotli pass-1 estimates).
+    bool calibrate_costs = true;
+    float calibrate_mix = 0.5f;  // weight of the static model in the calibrated command /
+                                 // distance costs
+    float pass2_mix = 0.0f;      // q11 pass 2: same mixture (0 = libbrotli SetCost)
   };
 
   // Stage ids of Stats::stage_ms (profile only).
   enum Stage : uint32_t {
     kStIndex, kStCands, kStDict, kStScore, kStParse, kStTokFix, kStCmdEnc, kStAnalysis,
     kStCtxHist, kStHist, kStHuffman, kStTrees, kStEmit, kStEmitLit, kStBitpack, kStBlockFin,
-    kStLayout, kStConcat, kNumStages
+    kStLayout, kStConcat, kStZopfliDp, kStZopfliFinish, kStZopfliCosts, kStLongMatch, kNumStages
   };
   static const char* stage_name(uint32_t s);
 

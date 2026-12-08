@@ -33,7 +33,15 @@ struct ZopfliDpArgs {
   uint32_t max_zopfli_len = VBR_ZP_MAXZ_Q10;
   uint32_t region_tiles = VBR_ZP_DEFAULT_REGION_TILES;
   bool use_costs = false;         // false: static pass-1 costs; true: tables from record_costs
-  VkDeviceAddress data = 0;       // n bytes + >= 8 readable bytes, 8-byte aligned
+  // Frame: the parser works on positions [0, n) of a frame starting at absolute input position
+  // abs_base (a meta-block); data is the WHOLE input (bytes [0, abs_base + n) + >= 8 readable
+  // bytes, 8-byte aligned), cands / dcands / outputs are frame-indexed. Ring probes may reach
+  // back_base (<= abs_base) bytes before the frame; dictionary distances use the absolute
+  // position. abs_base = back_base = 0: a standalone input.
+  uint32_t abs_base = 0;          // multiple of 4
+  uint32_t back_base = 0;
+  uint32_t short_mask = 0xFFFFFFFFu;  // allowed short-copy candidates (bit idx; 0 = none)
+  VkDeviceAddress data = 0;
   VkDeviceAddress cands = 0;      // MatchCandidate[(cand_end - cand_base) * K]
   VkDeviceAddress dcands = 0;     // MatchCandidate[n] (dictionary), 0 = none
 };
@@ -43,7 +51,8 @@ struct ZopfliFinishArgs {
   uint32_t region_tiles = VBR_ZP_DEFAULT_REGION_TILES;
   uint32_t window = (1u << 22) - 16;
   bool collect_hist = false;      // clear + accumulate the region histograms (pass 1 of q11)
-  VkDeviceAddress data = 0;
+  uint32_t abs_base = 0;          // absolute position of the frame (dictionary distances)
+  VkDeviceAddress data = 0;       // the FRAME's bytes (n + >= 8 readable), 4-byte aligned
   VkDeviceAddress tokens = 0;     // BrotliToken[token_cap(n)], 16-byte aligned
   VkDeviceAddress lits = 0;       // uint8[max(n, 1)]
   VkDeviceAddress counts = 0;     // ZopfliCounts, 16-byte aligned
@@ -60,8 +69,9 @@ class ZopfliParser {
   static uint32_t regions(uint32_t n, uint32_t region_tiles) {
     return (tiles(n) + region_tiles - 1) / region_tiles;
   }
-  // copies (<= n / 4) + split markers (<= n / 32768) + the marker at n.
-  static uint32_t token_cap(uint32_t n) { return n / 4 + n / VBR_ZP_SPLIT + 2; }
+  // copies (<= n / 2: short copies have 2 bytes) + split markers (<= n / 32768) + the marker
+  // at n.
+  static uint32_t token_cap(uint32_t n) { return n / 2 + n / VBR_ZP_SPLIT + 2; }
   // Domain of tile t: [first, second).
   static uint32_t domain_begin(uint32_t t) {
     return t * VBR_ZP_TILE >= VBR_ZP_WARM ? t * VBR_ZP_TILE - VBR_ZP_WARM : 0;

@@ -2,16 +2,20 @@
 // workgroup per tile t in [tile_begin, tile_end): shortest path over the domain nodes 0..D
 // (positions a_t .. b_t) in shared memory, forward in chunks of 4 nodes:
 //   phase X: every thread resolves the 4 nodes of chunk c (identical computation, so the
-//            literal chain needs no barrier), threads 0..3 store the previous chunk's final
-//            edge info, the 64 lanes of each node probe its 7 ring distances in parallel
-//            (first mismatch by atomicMin);
+//            literal chain needs no barrier) incl. their distance-ring state (L, P), follows
+//            its node's P chain for the 4-entry ring, the 64 lanes of each node probe its 16
+//            short-code distances in parallel (first mismatch by atomicMin); after the
+//            barrier threads 0..3 store the chunk's final edge info | P (s_key) and L (s_cost);
 //   phase A: 64 lanes per chunk node relax its copy edges with atomicMin on the target cost;
 //   phase B: the same edges, if they hit the minimum, atomicMin the key;
 //   phase C: the edge that won stores its distance for the target (s_dist); candidates of
 //            chunk c + 1 go to the other half of the double buffer (pf_store / pf_load).
-// Every thread also keeps ins / ld (last distance) of the chunk nodes and probes the ring
-// match of its node. Then thread 0 backtracks from D and all threads write the path.
-// Push constants (88 bytes): vbr::ZopfliDpPush.
+// Every thread also keeps ins / L / P of the chunk nodes. Then thread 0 backtracks from D and all threads write the path.
+// Frames: positions are frame positions [0, n) (candidates, dictionary candidates, output);
+// input bytes are read at absolute position abs_base + p from pc.data (the whole input), so
+// ring probes may reach back_base bytes before the frame (a meta-block parsed on its own with
+// references into earlier blocks); dictionary distances use the absolute position.
+// Push constants (96 bytes): vbr::ZopfliDpPush.
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
@@ -45,21 +49,30 @@ layout(push_constant, std430) uniform Push {
   uint window;
   uint max_zopfli_len;
   uint region_tiles;
-  uint pad;
+  uint abs_base;   // absolute input position of frame position 0 (data = whole input)
+  uint back_base;  // references may reach this many bytes before the frame (<= abs_base)
+  uint short_mask; // allowed short-copy candidates (bit idx)
 } pc;
 
 layout(local_size_x = 256) in;
 
 #define NODES (VBR_ZP_DOMAIN + 4u)
+#define NCACHE 3u  // edges per lane cached across phases A..C
+#define SHORT_EDGE 30u  // edge_at candidate of a short copy (key / info: VBR_ZP_CAND_SHORT)
 shared uint s_cost[NODES];  // copy-in cost per node; after the DP: path info (backtrack marks)
 shared uint s_key[NODES];   // copy-in key per node; resolved nodes: final edge info
 shared uint s_dist[NODES];  // distance / dictionary token of the winning copy edge per node
 shared uint s_data[VBR_ZP_DOMAIN / 4u + 1u];
-shared uint s_tab[VBR_ZP_TAB_SIZE];
+shared uint s_tab[VBR_ZP_TAB_SIZE / 2u];  // cost table, 16 bits per entry (values <= 65535)
 shared uint s_clen[2][4][9];   // candidate lengths (slot 8: dictionary out_len), 0 = none
 shared uint s_cdist[2][4][9];  // backward distance / dictionary token
 shared uint s_ccode[2][4][9];  // explicit distance code (vbr_zp_dist_code) of the candidate
-shared uint s_plen[2][4][VBR_ZP_RING_PROBES];  // ring probe first mismatch (atomicMin per chunk)
+shared uint s_plen[2][4][VBR_ZP_RING_PROBES];
+shared uint s_hit[2][4];  // ring probes whose first word matched (bit r)
+shared uint s_sb[2][4][2];  // best short copy of chunk node q, length 2 + l: cost << 8 | cand
+shared uvec4 s_rg[4];       // distance ring of chunk node q
+
+uint tabv(uint i) { return (s_tab[i >> 1u] >> (16u * (i & 1u))) & 0xFFFFu; }
 
 uint dom_byte(uint j) { return (s_data[j >> 2u] >> (8u * (j & 3u))) & 0xFFu; }
 
@@ -101,9 +114,15 @@ void pf_store(uint c, uint a, uint tid, uvec2 v) {
   s_ccode[b][q][k] = code;
 }
 
-// Number of copy edges of chunk node q (buffer b), maxl = D - j, lr = ring probe lengths.
-// lr: ring probe lengths packed 9 bits each (<= 325), probe r at bits 9r.
-uint edge_count(uint b, uint q, uint maxl, uint64_t lr) {
+// pf_store's a is the ABSOLUTE domain start (dictionary distances), pf_load's the frame one.
+// Ring probe r's match length for chunk node q (buffer b): 0 unless probe r hit (bit r of
+// hit), else the first mismatch capped at cap.
+uint ring_len(uint b, uint q, uint hit, uint cap, uint r) {
+  return ((hit >> r) & 1u) != 0u ? min(s_plen[b][q][r], cap) : 0u;
+}
+
+// Number of copy edges of chunk node q (buffer b), maxl = D - j; ring probes: hit mask + cap.
+uint edge_count(uint b, uint q, uint maxl, uint hit, uint cap) {
   uint prev = 3u, e = 0u;
   for (uint k = 0u; k < 8u; ++k) {
     const uint L = min(s_clen[b][q][k], maxl);
@@ -115,16 +134,21 @@ uint edge_count(uint b, uint q, uint maxl, uint64_t lr) {
   if (dl >= VBR_ZP_MIN_LEN && dl <= maxl) e += 1u;
   prev = 3u;
   for (uint r = 0u; r < VBR_ZP_RING_PROBES; ++r) {
-    const uint L = uint(lr >> (9u * r)) & 0x1FFu;
+    const uint L = ring_len(b, q, hit, cap, r);
     if (L <= prev) continue;
     e += L - prev;
     prev = L;
   }
+  // short copies into the next chunk (q + len >= 4; the others are resolved in phase X2)
+  for (uint l = 2u; l <= 3u; ++l) {
+    if (q + l >= 4u && s_sb[b][q][l - 2u] != VBR_ZP_INF) ++e;
+  }
   return e;
 }
 
-// Edge e of chunk node q: returns (len, cand).
-uvec2 edge_at(uint b, uint q, uint maxl, uint64_t lr, uint e) {
+// Edge e of chunk node q: returns (len, cand); ring edges: cand = VBR_ZP_CAND_RING + probe r
+// (the key / info use VBR_ZP_CAND_RING for all of them).
+uvec2 edge_at(uint b, uint q, uint maxl, uint hit, uint cap, uint e) {
   uint prev = 3u, e0 = 0u;
   for (uint k = 0u; k < 8u; ++k) {
     const uint L = min(s_clen[b][q][k], maxl);
@@ -142,18 +166,40 @@ uvec2 edge_at(uint b, uint q, uint maxl, uint64_t lr, uint e) {
   }
   prev = 3u;
   for (uint r = 0u; r < VBR_ZP_RING_PROBES; ++r) {
-    const uint L = uint(lr >> (9u * r)) & 0x1FFu;
+    const uint L = ring_len(b, q, hit, cap, r);
     if (L <= prev) continue;
     if (e < e0 + L - prev) return uvec2(prev + 1u + (e - e0), VBR_ZP_CAND_RING + r);
     e0 += L - prev;
     prev = L;
   }
+  for (uint l = 2u; l <= 3u; ++l) {
+    if (q + l >= 4u && s_sb[b][q][l - 2u] != VBR_ZP_INF) {
+      if (e == e0) return uvec2(l, SHORT_EDGE);
+      ++e0;
+    }
+  }
   return uvec2(0u);  // unreachable for e < edge_count
 }
 
-// Cost of edge lc from node q at absolute pos with state (ins, ld); dist = its distance (or
-// dictionary token).
-uint edge_cost(uint b, uint q, uvec2 lc, uint pos, uint ins, uint ld, out uint dist) {
+// Key candidate field of an edge_at candidate.
+uint key_cand(uint cand) {
+  return cand == SHORT_EDGE ? VBR_ZP_CAND_SHORT : min(cand, VBR_ZP_CAND_RING);
+}
+
+// Distance of ring probe r from ring rg (0 = invalid).
+uint ring_dist(uvec4 rg, uint r) {
+  const uint base = rg[vbr_zp_ring_idx(r)];
+  return base == 0u ? 0u : uint(int(base) + vbr_zp_ring_off(r));
+}
+
+// Cost of edge lc from node q at absolute pos with state (ins, ring rg); dist = its distance
+// (or dictionary token).
+uint edge_cost(uint b, uint q, uvec2 lc, uint pos, uint ins, uvec4 rg, out uint dist) {
+  if (lc.y == SHORT_EDGE) {
+    const uint pk = s_sb[b][q][lc.x - 2u];
+    dist = vbr_zp_short_cand_dist(pk & 0xFFu, rg.x, rg.y, rg.z, rg.w);
+    return pk >> 8u;
+  }
   uint d, lcode;
   const bool dict = lc.y == VBR_ZP_CAND_DICT;
   if (dict) {
@@ -161,20 +207,20 @@ uint edge_cost(uint b, uint q, uvec2 lc, uint pos, uint ins, uint ld, out uint d
     d = vbr_zp_dict_distance(dist, pos, pc.window);
     lcode = (dist >> 16u) & 0x1Fu;
   } else {
-    d = (lc.y >= VBR_ZP_CAND_RING) ? uint(int(ld) + vbr_zp_ring_off(lc.y - VBR_ZP_CAND_RING))
-                                   : s_cdist[b][q][lc.y];
+    d = (lc.y >= VBR_ZP_CAND_RING) ? ring_dist(rg, lc.y - VBR_ZP_CAND_RING) : s_cdist[b][q][lc.y];
     dist = d;
     lcode = lc.x;
   }
-  const uint dcode = (lc.y < VBR_ZP_CAND_RING) ? s_ccode[b][q][lc.y] : 0u;  // ring: short code
-  const ZpCopySyms sy = vbr_zp_copy_syms_pre(ins, lcode, d, ld, dict, dcode);
-  uint c = s_tab[VBR_ZP_TAB_CMD + sy.cmd] + vbr_zp_cmd_extra_cost(ins, lcode);
-  if (sy.has_dist != 0u) c += s_tab[VBR_ZP_TAB_DIST + sy.dsym] + VBR_ZP_ONE * sy.dnbits;
+  // ring edges always have a short code (their probe's at worst), so no explicit code needed
+  const uint dcode = (lc.y < VBR_ZP_CAND_RING) ? s_ccode[b][q][lc.y] : 0u;
+  const ZpCopySyms sy = vbr_zp_copy_syms_pre(ins, lcode, d, rg.x, rg.y, rg.z, rg.w, dict, dcode);
+  uint c = tabv(VBR_ZP_TAB_CMD + sy.cmd) + vbr_zp_cmd_extra_cost(ins, lcode);
+  if (sy.has_dist != 0u) c += tabv(VBR_ZP_TAB_DIST + sy.dsym) + VBR_ZP_ONE * sy.dnbits;
   return c;
 }
 
 // 4 input bytes at absolute offset o (little-endian): from the shared domain copy when inside
-// it (a = domain start, nw = staged words), else from global memory.
+// it (a = absolute domain start, nw = staged words), else from global memory.
 uint load4(uint o, uint a, uint nw) {
   if (o >= a && (o - a) + 8u <= 4u * nw) {
     const uint r = o - a;
@@ -190,6 +236,24 @@ uint load4(uint o, uint a, uint nw) {
   return (w0 >> sh) | (d32.v[(o >> 2u) + 1u] << (32u - sh));
 }
 
+// Short copies of chunk node q (domain node j, frame position pos, absolute posA, path state
+// ins / ring rg): lane l of the node's 64 evaluates length 2 + (l >> 5), candidate l & 31
+// (vbr_zp_short_cand_dist) and keeps the cheapest per length in s_sb (cost << 8 | cand).
+void short_eval(uint b, uint q, uint lane, uint j, uint D, uint pos, uint posA, uint aA, uint nw,
+                uint ins, uvec4 rg) {
+  const uint l = 2u + (lane >> 5u);
+  const uint idx = lane & 31u;
+  if (j + l > D || ((pc.short_mask >> idx) & 1u) == 0u) return;
+  const uint d = vbr_zp_short_cand_dist(idx, rg.x, rg.y, rg.z, rg.w);
+  if (d == 0u || d > pos + pc.back_base || d > pc.window) return;
+  const uint mask = (l == 2u) ? 0xFFFFu : 0xFFFFFFu;
+  if (((load4(posA, aA, nw) ^ load4(posA - d, aA, nw)) & mask) != 0u) return;
+  const ZpCopySyms sy = vbr_zp_copy_syms(ins, l, d, rg.x, rg.y, rg.z, rg.w, false);
+  uint ec = tabv(VBR_ZP_TAB_CMD + sy.cmd) + vbr_zp_cmd_extra_cost(ins, l);
+  if (sy.has_dist != 0u) ec += tabv(VBR_ZP_TAB_DIST + sy.dsym) + VBR_ZP_ONE * sy.dnbits;
+  atomicMin(s_sb[b][q][l - 2u], (ec << 8u) | idx);
+}
+
 void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint t = pc.tile_begin + gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
@@ -199,34 +263,41 @@ void main() {
   const uint a = (T0 >= VBR_ZP_WARM) ? T0 - VBR_ZP_WARM : 0u;
   const uint b = min(pc.n, T0 + VBR_ZP_TILE);
   const uint D = b - a;  // 1 .. VBR_ZP_DOMAIN
+  const uint A = pc.abs_base;  // frame -> absolute (multiple of 4)
+  const uint aA = A + a;       // absolute domain start
   ZpU32RO data32 = ZpU32RO(pc.data);
 
   // ---- domain bytes + cost tables ------------------------------------------------------------
   const uint nw = (D + 3u) / 4u;  // staged domain words
-  for (uint w = tid; w < nw; w += 256u) s_data[w] = data32.v[(a >> 2u) + w];
+  for (uint w = tid; w < nw; w += 256u) s_data[w] = data32.v[(aA >> 2u) + w];
   if (pc.costs != 0ul) {
     const uint region = t / pc.region_tiles;
     ZpU32RO ct = ZpU32RO(pc.costs);
     for (uint i = tid; i < VBR_ZP_TAB_SIZE; i += 256u) {
-      s_tab[i] = ct.v[region * VBR_ZP_TAB_SIZE + i];
+      s_dist[i] = ct.v[region * VBR_ZP_TAB_SIZE + i];
     }
   } else {
     for (uint i = tid; i < VBR_ZP_NUM_CMD; i += 256u) {
-      s_tab[VBR_ZP_TAB_CMD + i] = vbr_zp_static_cmd_cost(i);
+      s_dist[VBR_ZP_TAB_CMD + i] = vbr_zp_static_cmd_cost(i);
     }
-    if (tid < VBR_ZP_NUM_DIST) s_tab[VBR_ZP_TAB_DIST + tid] = vbr_zp_static_dist_cost(tid);
+    if (tid < VBR_ZP_NUM_DIST) s_dist[VBR_ZP_TAB_DIST + tid] = vbr_zp_static_dist_cost(tid);
     s_key[tid] = 0u;  // literal window histogram
     barrier();
     const uint ws = (T0 >= VBR_ZP_LIT_MARGIN) ? T0 - VBR_ZP_LIT_MARGIN : 0u;
     const uint we = min(pc.n, T0 + VBR_ZP_TILE + VBR_ZP_LIT_MARGIN);
     for (uint w = (ws >> 2u) + tid; w < (we + 3u) >> 2u; w += 256u) {
-      const uint v = data32.v[w];
+      const uint v = data32.v[(A >> 2u) + w];
       for (uint k = 0u; k < 4u; ++k) {
         if (4u * w + k < we) atomicAdd(s_key[(v >> (8u * k)) & 0xFFu], 1u);
       }
     }
     barrier();
-    s_tab[VBR_ZP_TAB_LIT + tid] = vbr_zp_static_lit_cost(we - ws, s_key[tid]);
+    s_dist[VBR_ZP_TAB_LIT + tid] = vbr_zp_static_lit_cost(we - ws, s_key[tid]);
+  }
+  barrier();
+  // pack the table (staged in s_dist) to 16 bits per entry, clamped (as the CPU reference)
+  for (uint w = tid; w < VBR_ZP_TAB_SIZE / 2u; w += 256u) {
+    s_tab[w] = min(s_dist[2u * w], 0xFFFFu) | (min(s_dist[2u * w + 1u], 0xFFFFu) << 16u);
   }
   barrier();
   for (uint i = tid; i <= D; i += 256u) {
@@ -234,8 +305,10 @@ void main() {
     s_key[i] = VBR_ZP_INF;
     s_dist[i] = 0u;
   }
-  pf_store(0u, a, tid, pf_load(0u, a, D, tid));
+  pf_store(0u, aA, tid, pf_load(0u, a, D, tid));
   if (tid < 4u * VBR_ZP_RING_PROBES) s_plen[0][tid / VBR_ZP_RING_PROBES][tid % VBR_ZP_RING_PROBES] = VBR_ZP_INF;
+  if (tid < 4u) s_hit[0][tid] = 0u;
+  if (tid < 8u) s_sb[0][tid >> 1u][tid & 1u] = VBR_ZP_INF;
   uvec2 pf = pf_load(1u, a, D, tid);
   barrier();
 
@@ -243,126 +316,259 @@ void main() {
   const uint nchunks = D / 4u + 1u;  // chunk c holds nodes 4c .. 4c + 3 (<= D)
   const uint q = tid >> 6u;
   const uint lane = tid & 63u;
-  uint pcost = 0u, pins = 0u, pld = 0u;  // node 4c - 1
-  uint prev_info = 0u;                   // final info of node 4(c - 1) + tid (tid < 4)
+  uint pcost = 0u, pins = 0u, pL = 0u, pP = VBR_ZP_PNONE;  // node 4c - 1
   for (uint c = 0u; c < nchunks; ++c) {
     const uint buf = c & 1u;
-    // phase X: resolve chunk c
-    uint my_cost = VBR_ZP_INF, my_ins = 0u, my_ld = 0u, info_tid = 0u;
+    // phase X: resolve chunk c. Distance ring of a node = (L, L(P), L(P(P)), L(P(P(P)))) with
+    // L = last distance and P = the node whose ring continues it (see vbr_zopfli_abi.h); L / P
+    // of resolved nodes live in s_cost / the spare bits of s_key, those of chunk c in the
+    // registers nL / nP. X1 resolves nodes 4c, 4c + 1 (all in-edges from earlier chunks), the
+    // lanes of these two nodes evaluate their short copies, X2 resolves 4c + 2, 4c + 3 (whose
+    // short in-edges from 4c / 4c + 1 come from s_sb).
+    const uint c4 = 4u * c;
+    uint nc[4], ni[4], nL[4], nP[4], nI[4];
     for (uint r = 0u; r < 4u; ++r) {
-      const uint j = 4u * c + r;
+      nc[r] = VBR_ZP_INF;
+      ni[r] = 0u;
+      nL[r] = 0u;
+      nP[r] = VBR_ZP_PNONE;
+      nI[r] = 0u;
+    }
+    for (uint r = 0u; r < 2u; ++r) {
+      const uint j = c4 + r;
       if (j > D) break;
-      uint cost, ins, ld, info;
       if (j == 0u) {
-        cost = 0u;
-        ins = 0u;
-        ld = 0u;
-        info = 0u;
+        nc[r] = 0u;
       } else {
-        const uint lit = pcost + s_tab[VBR_ZP_TAB_LIT + dom_byte(j - 1u)];
+        const uint lit = pcost + tabv(VBR_ZP_TAB_LIT + dom_byte(j - 1u));
         const uint ci = s_cost[j];
         if (ci <= lit) {
           const uint key = s_key[j];
           const uint dj = s_dist[j];
-          cost = ci;
-          ins = 0u;
-          ld = ((dj & 0x80000000u) != 0u) ? 0u : dj;
-          info = VBR_ZP_NODE | ((key & 0xFu) << 16u) | ((key >> 4u) & 0x1FFFu);
+          const uint len = (key >> 4u) & 0x1FFFu;
+          const uint src = j - len;  // < 4c
+          const uint Ls = s_cost[src];
+          nc[r] = ci;
+          if ((dj & 0x80000000u) != 0u || dj == Ls) {  // dictionary word / short code 0
+            nL[r] = Ls;
+            nP[r] = vbr_zp_unpack_p(s_key[src]);
+          } else {
+            nL[r] = dj;
+            nP[r] = src;
+          }
+          nI[r] = VBR_ZP_NODE | ((key & 0xFu) << 16u) | len;
         } else {
-          cost = lit;
-          ins = min(pins + 1u, VBR_ZP_MAX_INS);
-          ld = pld;
-          info = VBR_ZP_LIT_INFO;
+          nc[r] = lit;
+          ni[r] = min(pins + 1u, VBR_ZP_MAX_INS);
+          nL[r] = pL;
+          nP[r] = pP;
+          nI[r] = VBR_ZP_LIT_INFO;
         }
       }
-      if (r == q) {
-        my_cost = cost;
-        my_ins = ins;
-        my_ld = ld;
-      }
-      if (r == tid) info_tid = info;
-      pcost = cost;
-      pins = ins;
-      pld = ld;
+      pcost = nc[r];
+      pins = ni[r];
+      pL = nL[r];
+      pP = nP[r];
     }
-    if (tid < 4u && c > 0u) s_key[4u * (c - 1u) + tid] = prev_info;
-    prev_info = info_tid;
+    // ring of node q (q < 2 now, q >= 2 after X2): chain through s_cost / s_key, or the
+    // registers for nodes of this chunk
+    uvec4 rg = uvec4(0u);
+    if (q < 2u) {
+      rg.x = nL[q];
+      uint pp = nP[q];
+      for (uint k = 1u; k < 4u && pp != VBR_ZP_PNONE; ++k) {
+        rg[k] = s_cost[pp];  // pp < 4c
+        pp = vbr_zp_unpack_p(s_key[pp]);
+      }
+      if (lane == 0u) s_rg[q] = rg;
+      const uint jq = c4 + q;
+      if (jq < D) short_eval(buf, q, lane, jq, D, a + jq, A + a + jq, aA, nw, ni[q], rg);
+    }
+    barrier();
+    // X2
+    for (uint r = 2u; r < 4u; ++r) {
+      const uint j = c4 + r;
+      if (j > D) break;
+      const uint lit = pcost + tabv(VBR_ZP_TAB_LIT + dom_byte(j - 1u));
+      uint ci = s_cost[j];
+      uint key = s_key[j];
+      uint sq = 4u, sl = 0u;  // winning intra-chunk short copy: source node 4c + sq, length sl
+      for (uint l = 2u; l <= 3u; ++l) {
+        if (r < l) continue;
+        const uint qs = r - l;
+        const uint pk = s_sb[buf][qs][l - 2u];
+        if (pk == VBR_ZP_INF) continue;
+        const uint sc = nc[qs] + (pk >> 8u);
+        const uint sk = vbr_zp_key(c4 + qs, l, VBR_ZP_CAND_SHORT);
+        if (sc < ci || (sc == ci && sk < key)) {
+          ci = sc;
+          key = sk;
+          sq = qs;
+          sl = l;
+        }
+      }
+      if (ci <= lit) {
+        uint src, dj, Ls, Ps;
+        if (sq < 4u) {
+          src = c4 + sq;
+          dj = vbr_zp_short_cand_dist(s_sb[buf][sq][sl - 2u] & 0xFFu, s_rg[sq].x, s_rg[sq].y,
+                                      s_rg[sq].z, s_rg[sq].w);
+          Ls = nL[sq];
+          Ps = nP[sq];
+          if (tid == r) s_dist[j] = dj;  // the copy-in distance is not used by anyone
+        } else {
+          dj = s_dist[j];
+          src = j - ((key >> 4u) & 0x1FFFu);  // < 4c
+          Ls = s_cost[src];
+          Ps = vbr_zp_unpack_p(s_key[src]);
+        }
+        nc[r] = ci;
+        if ((dj & 0x80000000u) != 0u || dj == Ls) {
+          nL[r] = Ls;
+          nP[r] = Ps;
+        } else {
+          nL[r] = dj;
+          nP[r] = src;
+        }
+        nI[r] = VBR_ZP_NODE | ((key & 0xFu) << 16u) | ((key >> 4u) & 0x1FFFu);
+      } else {
+        nc[r] = lit;
+        ni[r] = min(pins + 1u, VBR_ZP_MAX_INS);
+        nL[r] = pL;
+        nP[r] = pP;
+        nI[r] = VBR_ZP_LIT_INFO;
+      }
+      pcost = nc[r];
+      pins = ni[r];
+      pL = nL[r];
+      pP = nP[r];
+    }
+    const uint my_cost = nc[q], my_ins = ni[q], my_L = nL[q];
+    if (q >= 2u) {
+      rg.x = my_L;
+      uint pp = nP[q];
+      for (uint k = 1u; k < 4u && pp != VBR_ZP_PNONE; ++k) {
+        if (pp >= c4) {
+          rg[k] = nL[pp - c4];
+          pp = nP[pp - c4];
+        } else {
+          rg[k] = s_cost[pp];
+          pp = vbr_zp_unpack_p(s_key[pp]);
+        }
+      }
+    }
 
     const uint j = 4u * c + q;
     const uint maxl = (j < D) ? D - j : 0u;
     uint ecount = 0u;
-    // ring probes: every lane checks the first word of all 7 probes, then words 4 + 4w for
-    // w = lane, lane + 64 of the hit ones; the first mismatch per probe is an atomicMin.
+    // ring probes (short codes 0..15): 4 lanes per probe r = lane / 4 check its first word, a
+    // hit sets bit r of s_hit; the lanes then compare words 4 + 4w, w = lane % 4 + 4i, up to
+    // their first mismatch (the probe's first mismatch = atomicMin over the 4 lanes).
     const uint cap = min(maxl, pc.max_zopfli_len);
-    uint hit = 0u;
-    if (cap >= VBR_ZP_MIN_LEN && my_ld != 0u) {
-      const uint pos = a + j;
-      const uint x0 = load4(pos, a, nw);
-      for (uint r = 0u; r < VBR_ZP_RING_PROBES; ++r) {
-        const uint d = uint(int(my_ld) + vbr_zp_ring_off(r));
-        if (d != 0u && d <= pos && d <= pc.window && load4(pos - d, a, nw) == x0) hit |= 1u << r;
-      }
-      for (uint r = 0u; r < VBR_ZP_RING_PROBES; ++r) {
-        if ((hit & (1u << r)) == 0u) continue;
-        const uint d = uint(int(my_ld) + vbr_zp_ring_off(r));
-        for (uint w = lane; w < 128u; w += 64u) {
-          const uint off = 4u + 4u * w;
-          if (off >= cap) break;
-          const uint z = load4(pos + off, a, nw) ^ load4(pos - d + off, a, nw);
-          if (z != 0u) atomicMin(s_plen[buf][q][r], off + (uint(findLSB(z)) >> 3u));
+    if (cap >= VBR_ZP_MIN_LEN && my_L != 0u) {
+      const uint pos = a + j;   // frame
+      const uint posA = A + pos;
+      const uint r = lane >> 2u;
+      const uint d = ring_dist(rg, r);
+      if (d != 0u && d <= pos + pc.back_base && d <= pc.window &&
+          load4(posA - d, aA, nw) == load4(posA, aA, nw)) {
+        if ((lane & 3u) == 0u) atomicOr(s_hit[buf][q], 1u << r);
+        for (uint off = 4u + 4u * (lane & 3u); off < cap; off += 16u) {
+          const uint z = load4(posA + off, aA, nw) ^ load4(posA - d + off, aA, nw);
+          if (z != 0u) {
+            atomicMin(s_plen[buf][q][r], off + (uint(findLSB(z)) >> 3u));
+            break;
+          }
         }
       }
     }
-    barrier();
-    uint64_t lr = 0ul;  // packed ring probe lengths (9 bits each)
-    for (uint r = 0u; r < VBR_ZP_RING_PROBES; ++r) {
-      if ((hit & (1u << r)) != 0u) lr |= uint64_t(min(s_plen[buf][q][r], cap)) << (9u * r);
+    if (q >= 2u) {
+      if (lane == 0u) s_rg[q] = rg;
+      if (j < D) short_eval(buf, q, lane, j, D, a + j, A + a + j, aA, nw, my_ins, rg);
     }
-    if (maxl >= VBR_ZP_MIN_LEN) ecount = edge_count(buf, q, maxl, lr);
-    // phase A
-    for (uint e = lane; e < ecount; e += 64u) {
-      const uvec2 lc = edge_at(buf, q, maxl, lr, e);
+    barrier();
+    const uint hit = s_hit[buf][q];
+    // Chunk c's nodes are resolved: store their final info + P and their L (nobody reads their
+    // s_key / s_cost as edge targets any more).
+    if (tid < 4u && c4 + tid <= D) {
+      s_key[c4 + tid] = nI[tid] | vbr_zp_pack_p(nP[tid]);
+      s_cost[c4 + tid] = nL[tid];
+    }
+    if (maxl >= 2u) ecount = edge_count(buf, q, maxl, hit, cap);
+    // phase A (the lane's first NCACHE edges keep (target, cost, key, dist) in registers for
+    // phases B and C; further edges are recomputed)
+    uint c_tgt[NCACHE], c_cost[NCACHE], c_key[NCACHE], c_dist[NCACHE];
+    for (uint k = 0u; k < NCACHE; ++k) {
+      const uint e = lane + 64u * k;
+      c_tgt[k] = 0u;
+      c_cost[k] = VBR_ZP_INF;
+      c_key[k] = 0u;
+      c_dist[k] = 0u;
+      if (e < ecount) {
+        const uvec2 lc = edge_at(buf, q, maxl, hit, cap, e);
+        uint dist;
+        const uint cost = my_cost + edge_cost(buf, q, lc, aA + j, my_ins, rg, dist);
+        atomicMin(s_cost[j + lc.x], cost);
+        c_tgt[k] = j + lc.x;
+        c_cost[k] = cost;
+        c_key[k] = vbr_zp_key(j, lc.x, key_cand(lc.y));
+        c_dist[k] = dist;
+      }
+    }
+    for (uint e = lane + 64u * NCACHE; e < ecount; e += 64u) {
+      const uvec2 lc = edge_at(buf, q, maxl, hit, cap, e);
       uint dist;
-      const uint cost = my_cost + edge_cost(buf, q, lc, a + j, my_ins, my_ld, dist);
+      const uint cost = my_cost + edge_cost(buf, q, lc, aA + j, my_ins, rg, dist);
       atomicMin(s_cost[j + lc.x], cost);
     }
     barrier();
     // phase B
-    for (uint e = lane; e < ecount; e += 64u) {
-      const uvec2 lc = edge_at(buf, q, maxl, lr, e);
+    for (uint k = 0u; k < NCACHE; ++k) {
+      if (c_cost[k] != VBR_ZP_INF && c_cost[k] == s_cost[c_tgt[k]]) atomicMin(s_key[c_tgt[k]], c_key[k]);
+    }
+    for (uint e = lane + 64u * NCACHE; e < ecount; e += 64u) {
+      const uvec2 lc = edge_at(buf, q, maxl, hit, cap, e);
       uint dist;
-      const uint cost = my_cost + edge_cost(buf, q, lc, a + j, my_ins, my_ld, dist);
-      if (cost == s_cost[j + lc.x]) atomicMin(s_key[j + lc.x], vbr_zp_key(j, lc.x, lc.y));
+      const uint cost = my_cost + edge_cost(buf, q, lc, aA + j, my_ins, rg, dist);
+      if (cost == s_cost[j + lc.x]) {
+        atomicMin(s_key[j + lc.x], vbr_zp_key(j, lc.x, key_cand(lc.y)));
+      }
     }
     barrier();
     // phase C
-    for (uint e = lane; e < ecount; e += 64u) {
-      const uvec2 lc = edge_at(buf, q, maxl, lr, e);
+    for (uint k = 0u; k < NCACHE; ++k) {
+      if (c_cost[k] != VBR_ZP_INF && c_cost[k] == s_cost[c_tgt[k]] && c_key[k] == s_key[c_tgt[k]]) {
+        s_dist[c_tgt[k]] = c_dist[k];
+      }
+    }
+    for (uint e = lane + 64u * NCACHE; e < ecount; e += 64u) {
+      const uvec2 lc = edge_at(buf, q, maxl, hit, cap, e);
       uint dist;
-      const uint cost = my_cost + edge_cost(buf, q, lc, a + j, my_ins, my_ld, dist);
-      if (cost == s_cost[j + lc.x] && vbr_zp_key(j, lc.x, lc.y) == s_key[j + lc.x]) {
+      const uint cost = my_cost + edge_cost(buf, q, lc, aA + j, my_ins, rg, dist);
+      if (cost == s_cost[j + lc.x] &&
+          vbr_zp_key(j, lc.x, key_cand(lc.y)) == s_key[j + lc.x]) {
         s_dist[j + lc.x] = dist;
       }
     }
-    pf_store(c + 1u, a, tid, pf);
+    pf_store(c + 1u, aA, tid, pf);
     pf = pf_load(c + 2u, a, D, tid);
     if (tid < 4u * VBR_ZP_RING_PROBES) s_plen[buf ^ 1u][tid / VBR_ZP_RING_PROBES][tid % VBR_ZP_RING_PROBES] = VBR_ZP_INF;
+    if (tid < 4u) s_hit[buf ^ 1u][tid] = 0u;
+    if (tid < 8u) s_sb[buf ^ 1u][tid >> 1u][tid & 1u] = VBR_ZP_INF;
     barrier();
   }
-  if (tid < 4u && 4u * (nchunks - 1u) + tid <= D) s_key[4u * (nchunks - 1u) + tid] = prev_info;
-  barrier();
 
   // ---- backtrack: s_cost[src] = edge info, s_key[src] = edge distance -----------------------
   for (uint i = tid; i <= D; i += 256u) s_cost[i] = 0u;
   barrier();
   if (tid == 0u) {
     uint j = D;
-    uint info = s_key[j], dist = s_dist[j];
+    uint info = s_key[j] & VBR_ZP_INFO_MASK, dist = s_dist[j];
     for (uint guard = 0u; j > 0u && guard <= VBR_ZP_DOMAIN; ++guard) {
       const uint len = info & 0xFFFFu;
       if (len == 0u || len > j) break;  // cannot happen (every node is reachable)
       const uint src = j - len;
-      const uint ninfo = s_key[src], ndist = s_dist[src];
+      const uint ninfo = s_key[src] & VBR_ZP_INFO_MASK, ndist = s_dist[src];
       s_cost[src] = info;
       s_key[src] = vbr_zp_is_copy(info) ? dist : 0u;
       j = src;

@@ -12,12 +12,14 @@
 #include "rfc7932_consts.h"
 #include "rfc7932_tables.h"
 #include "treeser_gpu.h"
+#include "zopfli_parser.h"
 #include "vbr_cmdenc_abi.h"
 #include "vbr_entropy_abi.h"
 #include "vbr_m5_abi.h"
 #include "vbr_parse_abi.h"
 #include "vbr_shared.h"
 #include "vbr_treeser_abi.h"
+#include "vbr_zopfli_abi.h"
 
 #include <algorithm>
 #include <chrono>
@@ -54,6 +56,36 @@ struct M3LayoutPush {
 };
 static_assert(sizeof(M3LayoutPush) == 72);
 
+// q10 / q11 long-match index (zp_lkeys.comp / zp_lmatch.comp).
+struct ZpLKeysPush {
+  uint64_t data, keys, vals;
+  uint32_t base, m, n, pad;
+};
+static_assert(sizeof(ZpLKeysPush) == 40);
+struct ZpLMatchPush {
+  uint64_t data, keys, vals, cands;
+  uint32_t m, n, begin, end, window, max_len, R, K;
+};
+static_assert(sizeof(ZpLMatchPush) == 64);
+
+struct ZpTokHistPush {  // zp_tokhist.comp
+  uint64_t tokens, lits, counts, hist;
+  uint32_t window, abs_base, region_tiles, pad;
+};
+static_assert(sizeof(ZpTokHistPush) == 48);
+
+struct ZpCalCostsPush {  // zp_calcosts.comp
+  uint64_t hist, costs;
+  uint32_t regions;
+  float mix;
+};
+static_assert(sizeof(ZpCalCostsPush) == 24);
+
+struct ZpMergePush {  // zp_merge.comp
+  uint64_t tokens, counts;
+};
+static_assert(sizeof(ZpMergePush) == 16);
+
 struct M3ConcatPush {
   uint64_t runs, out_words;
   uint32_t nblocks, pad;
@@ -66,6 +98,18 @@ static_assert(sizeof(M3ConcatPush) == 24);
 // Meta-blocks above 4 MiB keep K = 4 (the candidate buffer is block * K * 8 bytes).
 constexpr uint32_t kR = 512;
 constexpr uint32_t k_for(uint32_t blk) { return blk <= (4u << 20) ? 8u : 4u; }
+// q10 / q11 (ZopfliParser): neighbours examined per position.
+constexpr uint32_t kRZopfli = 512;
+constexpr uint32_t kRQ11 = 2048;  // q11: +0.13 % on Silesia for ~15 % time
+// q10 / q11 long-match index: same-12-byte-hash occurrences examined per position.
+constexpr uint32_t kLongR = 1024;
+// Zopfli DP tiles per submission (the DP runs at ~10-25 MB/s on the RX 9060 XT: 128 tiles =
+// 256 KiB ~ 10-25 ms per submission).
+constexpr uint32_t kDpTilesPerSubmit = 128;
+// Token capacity of a meta-block of len bytes (q9 parser or ZopfliParser output + tokfix padding).
+uint32_t token_cap(uint32_t len, bool zopfli) {
+  return zopfli ? ZopfliParser::token_cap(len) : q9_token_cap(len);
+}
 // Match length cap. The match finder compares every position of a long repeat up to this many
 // bytes (an all-zero input costs n * max_len byte compares), so it is capped well below 65535;
 // longer repeats become several copy commands (a few bits each).
@@ -126,8 +170,8 @@ class StageProfiler {
     stages_.push_back(stage);
   }
   void collect(double* stage_ms) {
+    if (stages_.empty()) return;
     std::vector<uint64_t> t(stages_.size());
-    if (t.empty()) return;
     vkGetQueryPoolResults(dev_, pool_, 0, uint32_t(t.size()), t.size() * 8, t.data(), 8,
                           VK_QUERY_RESULT_64_BIT);  // submission already waited for
     for (size_t i = 1; i < t.size(); ++i) {
@@ -149,7 +193,8 @@ const char* Compressor::stage_name(uint32_t s) {
   static const char* names[kNumStages] = {
       "index",      "candidates", "dictionary", "score",        "q9 parse",   "tokfix",
       "cmd encode", "analysis",   "ctx hist",   "histograms",   "huffman",    "header+trees",
-      "emit cmds",  "emit lits",  "bitpack",    "blockfin",     "layout",     "concat"};
+      "emit cmds",  "emit lits",  "bitpack",    "blockfin",     "layout",     "concat",
+      "zopfli dp",  "zopfli finish", "zopfli costs", "long matches"};
   return s < kNumStages ? names[s] : "?";
 }
 
@@ -164,15 +209,17 @@ struct Compressor::Impl {
   BitPackerGpu bitpack;
   BlockSplitter splitter;
   std::unique_ptr<Q9Parser> parser;
+  std::unique_ptr<ZopfliParser> zparser;  // q10 / q11, created on first use
   std::unique_ptr<CmdEncoder> enc;
   std::unique_ptr<GpuScan> scan;
   uint32_t sized_block = 0;
 
   Pipeline p_score, p_tokfix, p_blockfin, p_layout, p_concat;
   Pipeline p_prep, p_lit, p_dparam, p_achoose, p_drewrite, p_ctxhist, p_hist, p_cmap, p_header,
-      p_emit, p_emitlit;
+      p_emit, p_emitlit, p_rleopt, p_lkeys, p_lmatch, p_zmerge, p_tokhist, p_calcosts;
 
   // Per-block working buffers (reused block after block).
+  Buffer lk_a, lv_a, lk_b, lv_b, lscr;  // q10 / q11 long-match index (per meta-block window)
   Buffer input, cands, ccounts, dcands, tokens, lits, ce_out, ce_scratch, entries, bp_scratch;
   Buffer csym, ctok, dscan, dsym, dctx, lsym, lpp, mode_hist, dcost, ainfo, ctx_lut, blen_tab,
       chist, ctot, desc, counts, depths, codes, hres, hjobs, tsjobs, bufs;
@@ -209,6 +256,12 @@ struct Compressor::Impl {
     p_header = mk("m5_header.spv", sizeof(M5Push));
     p_emit = mk("m5_emit.spv", sizeof(M5Push));
     p_emitlit = mk("m5_emit_lit.spv", sizeof(M5Push));
+    p_rleopt = mk("m5_rleopt.spv", sizeof(M5Push));
+    p_lkeys = mk("zp_lkeys.spv", sizeof(ZpLKeysPush));
+    p_lmatch = mk("zp_lmatch.spv", sizeof(ZpLMatchPush));
+    p_zmerge = mk("zp_merge.spv", sizeof(ZpMergePush));
+    p_tokhist = mk("zp_tokhist.spv", sizeof(ZpTokHistPush));
+    p_calcosts = mk("zp_calcosts.spv", sizeof(ZpCalCostsPush));
 
     result = ctx.create_device_buffer(16);
     bufs = ctx.create_device_buffer(sizeof(M5Bufs));
@@ -241,7 +294,7 @@ struct Compressor::Impl {
   }
 
   ~Impl() {
-    for (Buffer* b : {&input, &cands, &ccounts, &dcands, &tokens, &lits, &ce_out, &ce_scratch,
+    for (Buffer* b : {&lk_a, &lv_a, &lk_b, &lv_b, &lscr, &input, &cands, &ccounts, &dcands, &tokens, &lits, &ce_out, &ce_scratch,
                       &entries, &bp_scratch, &csym, &ctok, &dscan, &dsym, &dctx, &lsym, &lpp,
                       &mode_hist, &dcost, &ainfo, &ctx_lut, &blen_tab, &chist, &ctot, &desc,
                       &counts, &depths, &codes, &hres, &hjobs, &tsjobs, &bufs, &qcounts, &metas,
@@ -250,7 +303,7 @@ struct Compressor::Impl {
     }
     for (Pipeline* p : {&p_score, &p_tokfix, &p_blockfin, &p_layout, &p_concat, &p_prep, &p_lit,
                         &p_dparam, &p_achoose, &p_drewrite, &p_ctxhist, &p_hist, &p_cmap,
-                        &p_header, &p_emit, &p_emitlit}) {
+                        &p_header, &p_emit, &p_emitlit, &p_rleopt, &p_lkeys, &p_lmatch, &p_zmerge, &p_tokhist, &p_calcosts}) {
       ctx.destroy_pipeline(*p);
     }
   }
@@ -262,17 +315,19 @@ struct Compressor::Impl {
     b = ctx.create_device_buffer(bytes);
   }
 
-  void size_for_block(uint32_t blk) {
+  void size_for_block(uint32_t blk, bool zopfli) {
+    const uint32_t cap = std::max(q9_token_cap(blk), ZopfliParser::token_cap(blk));
     if (sized_block < blk) {
       parser.reset();
+      zparser.reset();
       enc.reset();
       scan.reset();
       parser = std::make_unique<Q9Parser>(ctx, blk);
-      enc = std::make_unique<CmdEncoder>(ctx, q9_token_cap(blk));
-      scan = std::make_unique<GpuScan>(ctx, uint64_t(q9_token_cap(blk)) + 1);
+      enc = std::make_unique<CmdEncoder>(ctx, cap);
+      scan = std::make_unique<GpuScan>(ctx, uint64_t(cap) + 1);
       sized_block = blk;
     }
-    const uint32_t cap = q9_token_cap(blk);
+    if (zopfli && !zparser) zparser = std::make_unique<ZopfliParser>(ctx, sized_block);
     ensure(cands, VkDeviceSize(blk) * k_for(blk) * 8 + 16);
     ensure(ccounts, VkDeviceSize(blk) + 16);
     ensure(dcands, VkDeviceSize(blk) * 8 + 16);
@@ -334,6 +389,48 @@ struct Compressor::Impl {
   }
 
   std::vector<uint8_t> compress(std::span<const uint8_t> in, const Options& o, Stats* stats);
+
+  // q10 / q11: extends the block's candidates (cands, frame [bs, bs + len)) with long matches
+  // from a 12-byte-hash index over [lo, bs + len), lo = bs - window (self-contained: bs).
+  void record_long_matches(VkCommandBuffer cmd, uint32_t bs, uint32_t len, uint32_t n_cap,
+                           bool sc, uint32_t window, uint32_t K, const Options& o) {
+    const uint32_t lo = sc ? bs : (bs > window ? bs - window : 0u);
+    const uint32_t m = bs + len - lo;
+    if (len == 0 || m < 2) return;
+    ensure(lk_a, VkDeviceSize(m) * 4);
+    ensure(lv_a, VkDeviceSize(m) * 4);
+    ensure(lk_b, VkDeviceSize(m) * 4);
+    ensure(lv_b, VkDeviceSize(m) * 4);
+    ensure(lscr, RadixSortGpu::scratch_bytes(m));
+    uint32_t gx = 0, gy = 0;
+    GpuScan::grid_for((uint64_t(m) + 255) / 256, gx, gy);
+    const ZpLKeysPush kp{input.address, lk_a.address, lv_a.address, lo, m, n_cap, 0};
+    Context::cmd_dispatch(cmd, p_lkeys, &kp, gx, gy);
+    Context::cmd_barrier(cmd);
+    RadixSortArgs ra;
+    ra.keys_a = lk_a.address;
+    ra.vals_a = lv_a.address;
+    ra.keys_b = lk_b.address;
+    ra.vals_b = lv_b.address;
+    ra.scratch = lscr.address;
+    ra.n = m;
+    ra.key_bits = 32;
+    const bool in_a = mf.sorter().record(cmd, ra);
+    const ZpLMatchPush lp{input.address,
+                          in_a ? lk_a.address : lk_b.address,
+                          in_a ? lv_a.address : lv_b.address,
+                          cands.address,
+                          m,
+                          n_cap,
+                          bs,
+                          bs + len,
+                          window,
+                          kMaxMatchLen,
+                          o.long_match_r != 0 ? o.long_match_r : kLongR,
+                          K};
+    Context::cmd_dispatch(cmd, p_lmatch, &lp, gx, gy);
+    Context::cmd_barrier(cmd);
+  }
 };
 
 namespace {
@@ -485,7 +582,10 @@ void to_host_split(HostSplit& s, const BlockSplitResult& r, uint32_t shift_start
 std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, const Options& o,
                                                 Stats* stats) {
   const auto t_start = std::chrono::steady_clock::now();
-  if (o.quality != 9) throw std::invalid_argument("Compressor: only quality 9 is implemented");
+  if (o.quality < 9 || o.quality > 11) {
+    throw std::invalid_argument("Compressor: quality must be 9, 10 or 11");
+  }
+  const bool zq = o.quality >= 10;  // ZopfliParser (optimal parse) instead of the q9 lazy parse
   if (o.lgwin < 10 || o.lgwin > 24) throw std::invalid_argument("Compressor: lgwin must be 10..24");
   if (o.block_size < 4096 || o.block_size > (1u << 24) || o.block_size % 4096 != 0) {
     throw std::invalid_argument("Compressor: block_size must be a multiple of 4096 in [4096, 2^24]");
@@ -500,7 +600,7 @@ std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, con
   st.blocks = nb;
 
   // ---- buffers -------------------------------------------------------------------------------
-  size_for_block(blk);
+  size_for_block(blk, zq);
   ensure(input, VkDeviceSize(n) + 64);
   if (n > 0) mf.reserve(n);
   const VkDeviceSize nb1 = std::max<uint32_t>(nb, 1);
@@ -561,7 +661,7 @@ std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, con
   MatchFindParams mp;
   mp.window = window;
   mp.max_len = kMaxMatchLen;
-  mp.R = kR;
+  mp.R = o.match_r != 0 ? o.match_r : (o.quality >= 11 ? kRQ11 : (zq ? kRZopfli : kR));
   const uint32_t kK = k_for(blk);
   mp.K = kK;
   mp.min_len = 4;
@@ -594,41 +694,15 @@ std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, con
   BlockPlan plan;
   for (uint32_t b = 0; b < nb; ++b) {
     const uint32_t bs = info_h[4 * b], len = info_h[4 * b + 1];
-    const uint32_t cap = q9_token_cap(len);
+    const uint32_t cap = token_cap(len, zq);
     const uint64_t qc = qcounts.address + uint64_t(b) * sizeof(Q9Counts);
     sync_bufs();
     const M5Push mpush{bufs.address, b, cap, len, 0, 0, 0};
 
     // ---- phase A: parse, command encoding, analysis ------------------------------------------
-    submit([&](VkCommandBuffer cmd) {
-      if (sc) {
-        mf.record_index(cmd, in_a + bs, len);
-        stamp(cmd, kStIndex);
-        mf.record_candidates(cmd, in_a + bs, len, mp, 0, len, cands.address, ccounts.address);
-      } else {
-        mf.record_candidates(cmd, in_a, n, mp, bs, bs + len, cands.address, ccounts.address);
-      }
-      stamp(cmd, kStCands);
-      if (o.dictionary) dm.record(cmd, in_a + bs, len, dcands.address);
-      vkCmdFillBuffer(cmd, dscan.buffer, 0, (VkDeviceSize(cap) + 1) * 4, 0);
-      vkCmdFillBuffer(cmd, mode_hist.buffer, 0, VK_WHOLE_SIZE, 0);
-      Context::cmd_barrier(cmd);
-      stamp(cmd, kStDict);
-      M3ScorePush sp{cands.address, ccounts.address, dcands.address,
-                     parser->best_score().address, parser->best_len().address,
-                     parser->best_key().address, len, kK, sc ? 0u : bs, bs, window,
-                     o.dictionary ? 1u : 0u};
-      dispatch(cmd, p_score, &sp, len);
-      Context::cmd_barrier(cmd);
-      stamp(cmd, kStScore);
-      Q9ParseArgs pa;
-      pa.n = len;
-      pa.data = in_a + bs;
-      pa.tokens = tokens.address;
-      pa.lits = lits.address;
-      pa.counts = qc;
-      parser->record_parse(cmd, pa);
-      stamp(cmd, kStParse);
+    // Tail shared by both parsers: block tokens (block frame) -> absolute offsets + padding,
+    // command encoding, M5 analysis.
+    auto record_tail = [&](VkCommandBuffer cmd) {
       M3TokFixPush tf{tokens.address, qc, cap, bs, len, 0};
       dispatch(cmd, p_tokfix, &tf, cap);
       Context::cmd_barrier(cmd);
@@ -658,7 +732,161 @@ std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, con
       dispatch(cmd, p_drewrite, &mpush, cap);
       Context::cmd_barrier(cmd);
       stamp(cmd, kStAnalysis);
-    });
+    };
+    if (!zq) {
+      submit([&](VkCommandBuffer cmd) {
+        if (sc) {
+          mf.record_index(cmd, in_a + bs, len);
+          stamp(cmd, kStIndex);
+          mf.record_candidates(cmd, in_a + bs, len, mp, 0, len, cands.address, ccounts.address);
+        } else {
+          mf.record_candidates(cmd, in_a, n, mp, bs, bs + len, cands.address, ccounts.address);
+        }
+        stamp(cmd, kStCands);
+        if (o.dictionary) dm.record(cmd, in_a + bs, len, dcands.address);
+        vkCmdFillBuffer(cmd, dscan.buffer, 0, (VkDeviceSize(cap) + 1) * 4, 0);
+        vkCmdFillBuffer(cmd, mode_hist.buffer, 0, VK_WHOLE_SIZE, 0);
+        Context::cmd_barrier(cmd);
+        stamp(cmd, kStDict);
+        M3ScorePush sp{cands.address, ccounts.address, dcands.address,
+                       parser->best_score().address, parser->best_len().address,
+                       parser->best_key().address, len, kK, sc ? 0u : bs, bs, window,
+                       o.dictionary ? 1u : 0u};
+        dispatch(cmd, p_score, &sp, len);
+        Context::cmd_barrier(cmd);
+        stamp(cmd, kStScore);
+        Q9ParseArgs pa;
+        pa.n = len;
+        pa.data = in_a + bs;
+        pa.tokens = tokens.address;
+        pa.lits = lits.address;
+        pa.counts = qc;
+        parser->record_parse(cmd, pa);
+        stamp(cmd, kStParse);
+        record_tail(cmd);
+      });
+    } else {
+      // q10 / q11: ZopfliParser over the block frame [bs, bs + len); references may reach
+      // before bs (not in self-contained mode). Candidates once, the DP in submissions of
+      // kDpTilesPerSubmit tiles, q11 = static-cost pass + cost tables + second pass.
+      submit([&](VkCommandBuffer cmd) {
+        if (sc) {
+          mf.record_index(cmd, in_a + bs, len);
+          stamp(cmd, kStIndex);
+          mf.record_candidates(cmd, in_a + bs, len, mp, 0, len, cands.address, ccounts.address);
+        } else {
+          mf.record_candidates(cmd, in_a, n, mp, bs, bs + len, cands.address, ccounts.address);
+        }
+        stamp(cmd, kStCands);
+        if (o.long_matches) record_long_matches(cmd, bs, len, sc ? bs + len : n, sc, window, kK, o);
+        stamp(cmd, kStLongMatch);
+        if (o.dictionary) dm.record(cmd, in_a + bs, len, dcands.address);
+        Context::cmd_barrier(cmd);
+        stamp(cmd, kStDict);
+      });
+      ZopfliDpArgs da;
+      da.n = len;
+      da.K = kK;
+      da.cand_base = 0;
+      da.cand_end = len;
+      da.window = window;
+      da.max_zopfli_len = o.quality >= 11 ? VBR_ZP_MAXZ_Q11 : VBR_ZP_MAXZ_Q10;
+      da.region_tiles = o.zopfli_region_tiles != 0 ? o.zopfli_region_tiles : VBR_ZP_DEFAULT_REGION_TILES;
+      da.abs_base = bs;
+      da.back_base = sc ? 0u : bs;
+      da.short_mask = o.short_mask;
+      da.data = in_a;
+      da.cands = cands.address;
+      da.dcands = o.dictionary ? dcands.address : 0;
+      ZopfliFinishArgs fa;
+      fa.n = len;
+      fa.region_tiles = da.region_tiles;
+      fa.window = window;
+      fa.abs_base = bs;
+      fa.data = in_a + bs;
+      fa.tokens = tokens.address;
+      fa.lits = lits.address;
+      fa.counts = qc;
+      const uint32_t nt = ZopfliParser::tiles(len);
+      const int passes = o.quality >= 11 ? 2 : 1;
+      if (o.calibrate_costs) {
+        // Cost calibration: the q9 lazy parse of the block, its region histograms -> cost
+        // tables for the first DP pass (instead of the static libbrotli estimates).
+        submit([&](VkCommandBuffer cmd) {
+          M3ScorePush sp{cands.address, ccounts.address, dcands.address,
+                         parser->best_score().address, parser->best_len().address,
+                         parser->best_key().address, len, kK, sc ? 0u : bs, bs, window,
+                         o.dictionary ? 1u : 0u};
+          dispatch(cmd, p_score, &sp, len);
+          Context::cmd_barrier(cmd);
+          Q9ParseArgs pa;
+          pa.n = len;
+          pa.data = in_a + bs;
+          pa.tokens = tokens.address;
+          pa.lits = lits.address;
+          pa.counts = qc;
+          parser->record_parse(cmd, pa);
+          vkCmdFillBuffer(cmd, zparser->hist_buf().buffer, 0, VK_WHOLE_SIZE, 0);
+          Context::cmd_barrier(cmd);
+          const ZpTokHistPush hp{tokens.address, lits.address, qc,
+                                 zparser->hist_buf().address, window, bs, da.region_tiles, 0};
+          uint32_t gx = 0, gy = 0;
+          GpuScan::grid_for((uint64_t(q9_token_cap(len)) + 255) / 256, gx, gy);
+          Context::cmd_dispatch(cmd, p_tokhist, &hp, gx, gy);
+          Context::cmd_barrier(cmd);
+          const uint32_t nreg = ZopfliParser::regions(len, da.region_tiles);
+          const ZpCalCostsPush cp{zparser->hist_buf().address, zparser->cost_buf().address, nreg,
+                                  o.calibrate_mix};
+          GpuScan::grid_for(nreg, gx, gy);
+          Context::cmd_dispatch(cmd, p_calcosts, &cp, gx, gy);
+          Context::cmd_barrier(cmd);
+          stamp(cmd, kStParse);
+        });
+      }
+      for (int pass = 1; pass <= passes; ++pass) {
+        da.use_costs = pass == 2 || o.calibrate_costs;
+        for (uint32_t t0 = 0; t0 < nt; t0 += kDpTilesPerSubmit) {
+          da.tile_begin = t0;
+          da.tile_end = std::min(nt, t0 + kDpTilesPerSubmit);
+          submit([&](VkCommandBuffer cmd) {
+            zparser->record_dp(cmd, da);
+            stamp(cmd, kStZopfliDp);
+          });
+        }
+        if (pass < passes) {
+          fa.collect_hist = true;
+          submit([&](VkCommandBuffer cmd) {
+            zparser->record_finish(cmd, fa);
+            stamp(cmd, kStZopfliFinish);
+            if (o.pass2_mix > 0.0f) {
+              const uint32_t nreg = ZopfliParser::regions(len, da.region_tiles);
+              const ZpCalCostsPush cp{zparser->hist_buf().address, zparser->cost_buf().address,
+                                      nreg, o.pass2_mix};
+              uint32_t gx = 0, gy = 0;
+              GpuScan::grid_for(nreg, gx, gy);
+              Context::cmd_dispatch(cmd, p_calcosts, &cp, gx, gy);
+              Context::cmd_barrier(cmd);
+            } else {
+              zparser->record_costs(cmd, len, da.region_tiles);
+            }
+            stamp(cmd, kStZopfliCosts);
+          });
+        }
+      }
+      fa.collect_hist = false;
+      submit([&](VkCommandBuffer cmd) {
+        vkCmdFillBuffer(cmd, dscan.buffer, 0, (VkDeviceSize(cap) + 1) * 4, 0);
+        vkCmdFillBuffer(cmd, mode_hist.buffer, 0, VK_WHOLE_SIZE, 0);
+        zparser->record_finish(cmd, fa);
+        const ZpMergePush zm{tokens.address, qc};
+        uint32_t gx = 0, gy = 0;
+        GpuScan::grid_for((uint64_t(cap) + 255) / 256, gx, gy);
+        Context::cmd_dispatch(cmd, p_zmerge, &zm, gx, gy);
+        Context::cmd_barrier(cmd);
+        stamp(cmd, kStZopfliFinish);
+        record_tail(cmd);
+      });
+    }
     M5AInfo a{};
     ctx.download(ainfo, &a, sizeof(a));
     if (!o.distance_params && (a.npostfix != 0 || a.ndirect != 0)) {
@@ -808,6 +1036,11 @@ std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, con
       dispatch(cmd, p_hist, &mpush, std::max(a.num_lits, cap));
       Context::cmd_dispatch(cmd, p_cmap, &mpush, 2);
       Context::cmd_barrier(cmd);
+      if (o.optimize_histograms) {
+        const uint32_t ntrees = lit_trees + sp[1].ntypes + ntd;
+        Context::cmd_dispatch(cmd, p_rleopt, &mpush, (ntrees + 63) / 64);
+        Context::cmd_barrier(cmd);
+      }
       stamp(cmd, kStHist);
       HuffmanBuilderGpu::Args ha;
       ha.counts = counts.address;
@@ -915,8 +1148,12 @@ std::vector<uint8_t> Compressor::Impl::compress(std::span<const uint8_t> in, con
       st.literals += qc[k].num_literals;
       st.copies += qc[k].num_copies;
     }
-    if (parser->scan_error() != 0 || enc->scan_error() != 0 || scan->last_error() != 0) {
-      throw std::runtime_error("Compressor: GPU scan look-back failure");
+    // (Only the parser that ran: the other one's scan status may never have been written.)
+    const uint32_t perr = zq ? zparser->scan_error() : parser->scan_error();
+    if (perr != 0 || enc->scan_error() != 0 || scan->last_error() != 0) {
+      throw std::runtime_error("Compressor: GPU scan look-back failure (parser " +
+                               std::to_string(perr) + " enc " + std::to_string(enc->scan_error()) +
+                               " m5 " + std::to_string(scan->last_error()) + ")");
     }
   }
   st.total_ms = ms_since(t_start);

@@ -1,10 +1,12 @@
 // vbrotli command-line tool: GPU decompression (Milestone 1 batch decoder) and GPU compression
-// (Milestone 3 quality-9 compressor, vbr::Compressor).
+// (quality 9 / 10 / 11 compressor, vbr::Compressor).
 //
 //   vbrotli -d [-o OUTDIR | -c] [--subgroup N] [--verify] [--stats] [-f]
 //            [--max-ratio R] [--max-out BYTES] FILE.br ...
-//   vbrotli -z [-q 9] [--self-contained] [--lgwin N] [--block BYTES] [-o OUTDIR | -c]
-//            [--verify] [--stats] [-f] FILE ...
+//   vbrotli -z [-q N | -9 | -10 | -11] [--self-contained] [--lgwin N] [--block BYTES]
+//            [-o OUTDIR | -c] [--verify] [--stats] [-f] FILE ...
+//                                    quality 9 (default; lazy parse), 10 / 11 (optimal parse,
+//                                    11 = two cost-model passes); the quality is printed
 //                                    -> FILE.br (next to FILE, or in OUTDIR; -c: stdout, one
 //                                       file). --verify decodes every result with libbrotli.
 //   vbrotli --selftest DIR           -> hidden: compress every regular file of DIR with libbrotli
@@ -66,7 +68,8 @@ void usage() {
   std::fprintf(stderr,
                "usage: vbrotli -d [-o OUTDIR | -c] [--subgroup N] [--verify] [--stats] [-f]\n"
                "                 [--max-ratio R] [--max-out BYTES] FILE.br ...\n"
-               "       vbrotli -z [-q 9] [--self-contained] [--lgwin N] [--block BYTES]\n"
+               "       vbrotli -z [-q N | -9 | -10 | -11] [--self-contained] [--lgwin N]\n"
+               "                 [--block BYTES]\n"
                "                 [-o OUTDIR | -c] [--verify] [--stats] [-f] FILE ...\n"
                "       vbrotli --selftest DIR\n");
 }
@@ -374,6 +377,9 @@ int run_compress(vbr::Context& ctx, const Options& opts) {
   co.block_size = opts.block;
   co.self_contained = opts.self_contained;
   FILE* diag = opts.to_stdout ? stderr : stdout;
+  std::fprintf(diag, "vbrotli: compressing %zu file(s) at quality %d (lgwin %u%s)\n",
+               opts.files.size(), opts.quality, opts.lgwin,
+               opts.self_contained ? ", self-contained" : "");
 
   int failures = 0;
   uint64_t total_in = 0, total_out = 0;
@@ -557,6 +563,8 @@ int main(int argc, char** argv) {
       opts.max_out = std::strtoull(argv[++i], nullptr, 10);
     } else if (a == "-q" && i + 1 < argc) {
       opts.quality = std::atoi(argv[++i]);
+    } else if (a == "-9" || a == "-10" || a == "-11") {
+      opts.quality = std::atoi(a.c_str() + 1);
     } else if (a == "--lgwin" && i + 1 < argc) {
       opts.lgwin = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
     } else if (a == "--block" && i + 1 < argc) {
@@ -576,9 +584,8 @@ int main(int argc, char** argv) {
   }
   opts.files = std::move(positional);
 
-  if (opts.mode == Mode::kCompress && opts.quality != 9) {
-    std::fprintf(stderr, "error: -q %d: only quality 9 is implemented (10/11: Milestone 4)\n",
-                 opts.quality);
+  if (opts.mode == Mode::kCompress && (opts.quality < 9 || opts.quality > 11)) {
+    std::fprintf(stderr, "error: -q %d: supported qualities are 9, 10 and 11\n", opts.quality);
     return 2;
   }
 

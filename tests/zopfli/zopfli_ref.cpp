@@ -43,8 +43,18 @@ CandList load_cands(const CandView& cv, const Params& p, uint32_t pos) {
   return c;
 }
 
+struct Ring {
+  uint32_t r[4] = {0, 0, 0, 0};  // 0 = no entry
+};
+
+// Distance of ring probe r (short code r), 0 = invalid.
+uint32_t ring_dist(const Ring& rg, uint32_t r) {
+  const uint32_t base = rg.r[vbr_zp_ring_idx(r)];
+  return base == 0 ? 0 : uint32_t(int32_t(base) + vbr_zp_ring_off(r));
+}
+
 uint32_t edge_cost(const uint32_t* tab, const CandList& c, uint32_t len, uint32_t cand,
-                   uint32_t pos, uint32_t ins, uint32_t ld, uint32_t window, uint32_t& dist) {
+                   uint32_t pos, uint32_t ins, const Ring& rg, uint32_t window, uint32_t& dist) {
   uint32_t d, lcode;
   const bool dict = cand == VBR_ZP_CAND_DICT;
   if (dict) {
@@ -52,12 +62,11 @@ uint32_t edge_cost(const uint32_t* tab, const CandList& c, uint32_t len, uint32_
     d = vbr_zp_dict_distance(dist, pos, window);
     lcode = (dist >> 16) & 0x1Fu;
   } else {
-    d = cand >= VBR_ZP_CAND_RING ? uint32_t(int32_t(ld) + vbr_zp_ring_off(cand - VBR_ZP_CAND_RING))
-                                 : c.dist[cand];
+    d = cand >= VBR_ZP_CAND_RING ? ring_dist(rg, cand - VBR_ZP_CAND_RING) : c.dist[cand];
     dist = d;
     lcode = len;
   }
-  const ZpCopySyms sy = vbr_zp_copy_syms(ins, lcode, d, ld, dict);
+  const ZpCopySyms sy = vbr_zp_copy_syms(ins, lcode, d, rg.r[0], rg.r[1], rg.r[2], rg.r[3], dict);
   uint32_t cost = tab[VBR_ZP_TAB_CMD + sy.cmd] + vbr_zp_cmd_extra_cost(ins, lcode);
   if (sy.has_dist) cost += tab[VBR_ZP_TAB_DIST + sy.dsym] + VBR_ZP_ONE * sy.dnbits;
   return cost;
@@ -90,41 +99,87 @@ void dp_tile(const uint8_t* data, uint32_t n, const CandView& cv, const Params& 
     for (uint32_t i = ws; i < we; ++i) ++h[data[i]];
     for (uint32_t c = 0; c < 256; ++c) tab[VBR_ZP_TAB_LIT + c] = vbr_zp_static_lit_cost(we - ws, h[c]);
   }
+  for (uint32_t& v : tab) v = std::min(v, 0xFFFFu);  // the GPU keeps 16 bits per entry
   std::vector<uint32_t> bcost(D + 1, VBR_ZP_INF), bkey(D + 1, VBR_ZP_INF), bdist(D + 1, 0);
   std::vector<uint32_t> info(D + 1, 0);
-  uint32_t pcost = 0, pins = 0, pld = 0;
+  // Distance ring per node: L = last distance, P = node whose ring continues it.
+  std::vector<uint32_t> Ln(D + 1, 0), Pn(D + 1, VBR_ZP_PNONE);
+  uint32_t pcost = 0, pins = 0;
   for (uint32_t j = 0; j <= D; ++j) {
-    uint32_t cost, ins, ld;
+    uint32_t cost, ins;
     if (j == 0) {
       cost = 0;
       ins = 0;
-      ld = 0;
       info[0] = 0;
     } else {
       const uint32_t lit = pcost + tab[VBR_ZP_TAB_LIT + data[a + j - 1]];
       if (bcost[j] <= lit) {
         cost = bcost[j];
         ins = 0;
-        ld = (bdist[j] & 0x80000000u) ? 0 : bdist[j];
-        info[j] = VBR_ZP_NODE | ((bkey[j] & 0xFu) << 16) | ((bkey[j] >> 4) & 0x1FFFu);
+        const uint32_t len = (bkey[j] >> 4) & 0x1FFFu;
+        const uint32_t src = j - len;
+        const uint32_t dj = bdist[j];
+        if ((dj & 0x80000000u) || dj == Ln[src]) {
+          Ln[j] = Ln[src];
+          Pn[j] = Pn[src];
+        } else {
+          Ln[j] = dj;
+          Pn[j] = src;
+        }
+        info[j] = VBR_ZP_NODE | ((bkey[j] & 0xFu) << 16) | len;
       } else {
         cost = lit;
         ins = std::min(pins + 1, VBR_ZP_MAX_INS);
-        ld = pld;
+        Ln[j] = Ln[j - 1];
+        Pn[j] = Pn[j - 1];
         info[j] = VBR_ZP_LIT_INFO;
       }
     }
     pcost = cost;
     pins = ins;
-    pld = ld;
+    Ring rg;
+    rg.r[0] = Ln[j];
+    for (uint32_t k = 1, pp = Pn[j]; k < 4 && pp != VBR_ZP_PNONE; ++k) {
+      rg.r[k] = Ln[pp];
+      pp = Pn[pp];
+    }
     const uint32_t maxl = D - j;
-    if (maxl < VBR_ZP_MIN_LEN) continue;
     const uint32_t pos = a + j;
+    // Short copies (2 / 3 bytes): the cheapest of the 32 short candidates (16 short codes of
+    // the ring, explicit distances 1..16; ties: lowest index), one edge per length.
+    for (uint32_t l = 2; l <= 3 && l <= maxl; ++l) {
+      uint32_t best = VBR_ZP_INF, bd = 0;
+      for (uint32_t idx = 0; idx < VBR_ZP_SHORT_CANDS; ++idx) {
+        if (((p.short_mask >> idx) & 1u) == 0) continue;
+        const uint32_t d = vbr_zp_short_cand_dist(idx, rg.r[0], rg.r[1], rg.r[2], rg.r[3]);
+        if (d == 0 || d > pos || d > p.window) continue;
+        bool m = true;
+        for (uint32_t k = 0; k < l; ++k) m = m && data[pos + k] == data[pos - d + k];
+        if (!m) continue;
+        const ZpCopySyms sy =
+            vbr_zp_copy_syms(ins, l, d, rg.r[0], rg.r[1], rg.r[2], rg.r[3], false);
+        uint32_t ec = tab[VBR_ZP_TAB_CMD + sy.cmd] + vbr_zp_cmd_extra_cost(ins, l);
+        if (sy.has_dist) ec += tab[VBR_ZP_TAB_DIST + sy.dsym] + VBR_ZP_ONE * sy.dnbits;
+        if (ec < best) {
+          best = ec;
+          bd = d;
+        }
+      }
+      if (best == VBR_ZP_INF) continue;
+      const uint32_t sc = cost + best;
+      const uint32_t key = vbr_zp_key(j, l, VBR_ZP_CAND_SHORT);
+      if (sc < bcost[j + l] || (sc == bcost[j + l] && key < bkey[j + l])) {
+        bcost[j + l] = sc;
+        bkey[j + l] = key;
+        bdist[j + l] = bd;
+      }
+    }
+    if (maxl < VBR_ZP_MIN_LEN) continue;
     const CandList c = load_cands(cv, p, pos);
     auto relax = [&](uint32_t len, uint32_t cand) {
       uint32_t dist = 0;
-      const uint32_t ec = cost + edge_cost(tab, c, len, cand, pos, ins, ld, p.window, dist);
-      const uint32_t key = vbr_zp_key(j, len, cand);
+      const uint32_t ec = cost + edge_cost(tab, c, len, cand, pos, ins, rg, p.window, dist);
+      const uint32_t key = vbr_zp_key(j, len, std::min(cand, VBR_ZP_CAND_RING));
       uint32_t& bc = bcost[j + len];
       uint32_t& bk = bkey[j + len];
       if (ec < bc || (ec == bc && key < bk)) {
@@ -145,10 +200,10 @@ void dp_tile(const uint8_t* data, uint32_t n, const CandView& cv, const Params& 
       prev = L;
     }
     if (c.len[8] >= VBR_ZP_MIN_LEN && c.len[8] <= maxl) relax(c.len[8], VBR_ZP_CAND_DICT);
-    if (ld != 0) {
+    if (rg.r[0] != 0) {
       uint32_t rprev = 3;
       for (uint32_t r = 0; r < VBR_ZP_RING_PROBES; ++r) {
-        const uint32_t lr = ring_probe(data, pos, uint32_t(int32_t(ld) + vbr_zp_ring_off(r)),
+        const uint32_t lr = ring_probe(data, pos, ring_dist(rg, r),
                                        std::min(maxl, p.max_zopfli_len), p.window);
         if (lr <= rprev) continue;
         for (uint32_t l = rprev + 1; l <= lr; ++l) relax(l, VBR_ZP_CAND_RING + r);
@@ -251,7 +306,7 @@ void finish(const uint8_t* data, uint32_t n, const Params& p, const std::vector<
   if (collect_hist) out.hist.assign(size_t(nreg) * VBR_ZP_TAB_SIZE, 0);
   out.tokens.clear();
   out.lits.clear();
-  uint32_t start = 0, lit_start = 0, last_dist = 0;
+  uint32_t start = 0, lit_start = 0;
   for (uint32_t q = 0; q <= n; ++q) {
     const U2 e = fin[q];
     if (vbr_zp_is_mark(e.x, q, n)) {
@@ -268,12 +323,21 @@ void finish(const uint8_t* data, uint32_t n, const Params& p, const std::vector<
         const bool dict = (e.y & 0x80000000u) != 0;
         const uint32_t lc = dict ? ((e.y >> 16) & 0x1Fu) : tk.copy_len;
         const uint32_t d = dict ? vbr_zp_dict_distance(e.y, q, p.window) : e.y;
+        Ring rg;  // VBR_ZP_EMIT_LOOKBACK: earlier copy tokens, consecutive duplicates collapsed
+        uint32_t nr = 0;
+        for (size_t kk = out.tokens.size() - 1, g = 0; kk > 0 && g < VBR_ZP_EMIT_LOOKBACK && nr < 4;
+             ++g) {
+          --kk;
+          const BrotliToken& pt = out.tokens[kk];
+          if (pt.copy_len == 0 || (pt.dist_or_dict & 0x80000000u)) continue;
+          if (nr > 0 && rg.r[nr - 1] == pt.dist_or_dict) continue;
+          rg.r[nr++] = pt.dist_or_dict;
+        }
         const ZpCopySyms sy = vbr_zp_copy_syms(std::min<uint32_t>(tk.lit_len, VBR_ZP_MAX_INS), lc,
-                                               d, last_dist, dict);
+                                               d, rg.r[0], rg.r[1], rg.r[2], rg.r[3], dict);
         ++out.hist[size_t(region) * VBR_ZP_TAB_SIZE + VBR_ZP_TAB_CMD + sy.cmd];
         if (sy.has_dist) ++out.hist[size_t(region) * VBR_ZP_TAB_SIZE + VBR_ZP_TAB_DIST + sy.dsym];
       }
-      if (copy) last_dist = (e.y & 0x80000000u) ? 0 : e.y;
       start = q + tk.copy_len;
       lit_start = uint32_t(out.lits.size());
     }

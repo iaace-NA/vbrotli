@@ -1,0 +1,130 @@
+// Milestone 5 phase C (vbr_m5_abi.h): libbrotli BrotliOptimizeHistograms — every literal,
+// command and distance histogram of the block is smoothed by BrotliOptimizeHuffmanCountsForRle
+// (c/enc/entropy_encode.c, same arithmetic) before the Huffman codes are built, so the code
+// lengths form runs that the tree serializer's RLE codes 16 / 17 describe cheaply. Only the
+// counts the Huffman builder reads change (no other kernel reads them afterwards).
+// One invocation per histogram j in [0, lit_trees + command types + distance trees):
+//   j < Lt              literal tree j        counts[h_lit + 256 j], 256 symbols
+//   j < Lt + Ct         command type j - Lt   counts[h_cmd + 704 (j - Lt)], 704 symbols
+//   else                distance tree         counts[h_dist + da (j - Lt - Ct)], da symbols
+// good_for_rle is kept in bit 31 of the counts (counts < 2^28) and cleared at the end.
+// Push: M5Push.
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 64) in;
+
+#define GOOD 0x80000000u
+#define VAL 0x7FFFFFFFu
+
+void main() {
+  const uint j = gl_GlobalInvocationID.x;
+  M5DescRef dr = M5DescRef(BUFS.desc);
+  const uint lt = dr.d.map[0].ntrees;
+  const uint ct = dr.d.cat[1].ntypes;
+  const uint dt = dr.d.map[1].ntrees;
+  const uint da = dr.d.dist_alphabet;
+  if (j >= lt + ct + dt) return;
+  uint off, length;
+  if (j < lt) {
+    off = dr.d.h_lit + 256u * j;
+    length = 256u;
+  } else if (j < lt + ct) {
+    off = dr.d.h_cmd + 704u * (j - lt);
+    length = 704u;
+  } else {
+    off = dr.d.h_dist + da * (j - lt - ct);
+    length = da;
+  }
+  if (off + length > VBR_M5_MAX_SYMS) return;
+  M5U32 c = M5U32(BUFS.counts);
+
+  uint nonzero_count = 0u;
+  for (uint i = 0u; i < length; ++i) {
+    if (c.v[off + i] != 0u) ++nonzero_count;
+  }
+  if (nonzero_count < 16u) return;
+  while (length != 0u && c.v[off + length - 1u] == 0u) --length;
+  if (length == 0u) return;
+  {
+    uint nonzeros = 0u;
+    uint smallest_nonzero = 1u << 30u;
+    for (uint i = 0u; i < length; ++i) {
+      const uint v = c.v[off + i];
+      if (v != 0u) {
+        ++nonzeros;
+        smallest_nonzero = min(smallest_nonzero, v);
+      }
+    }
+    if (nonzeros < 5u) return;
+    if (smallest_nonzero < 4u) {
+      const uint zeros = length - nonzeros;
+      if (zeros < 6u) {
+        for (uint i = 1u; i + 1u < length; ++i) {
+          if (c.v[off + i - 1u] != 0u && c.v[off + i] == 0u && c.v[off + i + 1u] != 0u) {
+            c.v[off + i] = 1u;
+          }
+        }
+      }
+    }
+    if (nonzeros < 28u) return;
+  }
+  // 2) mark runs that RLE already codes well (zeros >= 5, non-zeros >= 7).
+  {
+    uint symbol = c.v[off];
+    uint step = 0u;
+    for (uint i = 0u; i <= length; ++i) {
+      const uint v = (i < length) ? (c.v[off + i] & VAL) : 0u;
+      if (i == length || v != symbol) {
+        if ((symbol == 0u && step >= 5u) || (symbol != 0u && step >= 7u)) {
+          for (uint k = 0u; k < step; ++k) c.v[off + i - k - 1u] |= GOOD;
+        }
+        step = 1u;
+        if (i != length) symbol = v;
+      } else {
+        ++step;
+      }
+    }
+  }
+  // 3) replace counts that lead to more RLE codes (24.8 fixed point, size_t arithmetic as
+  // libbrotli: the unsigned wrap of (256 * counts[i] - limit + streak_limit) is intended).
+  const uint64_t streak_limit = 1240ul;
+  uint64_t stride = 0ul;
+  uint64_t limit = (256ul * (uint64_t(c.v[off] & VAL) + uint64_t(c.v[off + 1u] & VAL) +
+                             uint64_t(c.v[off + 2u] & VAL))) / 3ul + 420ul;
+  uint64_t sum = 0ul;
+  for (uint i = 0u; i <= length; ++i) {
+    const uint raw = (i < length) ? c.v[off + i] : 0u;
+    const bool good_i = (raw & GOOD) != 0u;
+    const bool good_prev = i != 0u && (c.v[off + i - 1u] & GOOD) != 0u;
+    const uint64_t ci = uint64_t(raw & VAL);
+    if (i == length || good_i || good_prev ||
+        (256ul * ci - limit + streak_limit) >= 2ul * streak_limit) {
+      if (stride >= 4ul || (stride >= 3ul && sum == 0ul)) {
+        uint64_t count = (sum + stride / 2ul) / stride;
+        if (count == 0ul) count = 1ul;
+        if (sum == 0ul) count = 0ul;
+        for (uint k = 0u; k < uint(stride); ++k) {
+          const uint at = off + i - k - 1u;
+          c.v[at] = uint(count) | (c.v[at] & GOOD);
+        }
+      }
+      stride = 0ul;
+      sum = 0ul;
+      if (i + 2u < length) {
+        limit = (256ul * (uint64_t(c.v[off + i] & VAL) + uint64_t(c.v[off + i + 1u] & VAL) +
+                          uint64_t(c.v[off + i + 2u] & VAL))) / 3ul + 420ul;
+      } else if (i < length) {
+        limit = 256ul * uint64_t(c.v[off + i] & VAL);
+      } else {
+        limit = 0ul;
+      }
+    }
+    ++stride;
+    if (i != length) {
+      sum += uint64_t(c.v[off + i] & VAL);
+      if (stride >= 4ul) limit = (256ul * sum + stride / 2ul) / stride;
+      if (stride == 4ul) limit += 120ul;
+    }
+  }
+  for (uint i = 0u; i < length; ++i) c.v[off + i] &= VAL;
+}

@@ -1,0 +1,80 @@
+// q10 / q11 cost calibration (vbr::Compressor): region histograms (ZopfliParser hist layout,
+// VBR_ZP_TAB_SIZE uints per region: lit[256] | cmd[704] | dist[64]) of an arbitrary parse of the
+// block (the q9 lazy parse), so that ZopfliParser::record_costs turns them into pass-2 style
+// cost tables for the first optimal-parse pass instead of the static libbrotli estimates.
+// One thread per token k < num_tokens (counts.x), block frame, tokens as BrotliToken uvec4:
+//   literals: every byte of LiteralBuf[lit_offset, + lit_len) counted in the region of its
+//             position out_offset + i;
+//   copies:   command / distance symbols of vbr_zp_copy_syms (insert = lit_len, the ring of the
+//             earlier non-dictionary copy tokens as zopfli_emit.comp, VBR_ZP_EMIT_LOOKBACK),
+//             counted in the region of the copy position out_offset + lit_len.
+// Push constants (40 bytes): vbr::ZpTokHistPush (compressor.cpp).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_shared.h"
+#include "vbr_zopfli_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ZhTok {
+  uvec4 t[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer ZhU8 {
+  uint8_t v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ZhU32 {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t tokens;
+  uint64_t lits;
+  uint64_t counts;  // x = num_tokens
+  uint64_t hist;
+  uint window;
+  uint abs_base;
+  uint region_tiles;
+  uint pad;
+} pc;
+
+layout(local_size_x = 256) in;
+
+uint region_of(uint p) { return (p / VBR_ZP_TILE) / pc.region_tiles; }
+
+void main() {
+  const uint k = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u +
+                 gl_LocalInvocationID.x;
+  ZhTok tok = ZhTok(pc.tokens);
+  const uint nt = ZhU32(pc.counts).v[0];
+  if (k >= nt) return;
+  const uvec4 t = tok.t[k];
+  const uint lit_len = t.z & 0xFFFFu;
+  const uint copy_len = t.z >> 16u;
+  ZhU32 h = ZhU32(pc.hist);
+  ZhU8 lits = ZhU8(pc.lits);
+  for (uint i = 0u; i < lit_len; ++i) {
+    const uint byte = uint(lits.v[t.y + i]);
+    atomicAdd(h.v[region_of(t.x + i) * VBR_ZP_TAB_SIZE + VBR_ZP_TAB_LIT + byte], 1u);
+  }
+  const bool dict = (t.w & 0x80000000u) != 0u;
+  if (copy_len == 0u && !dict) return;
+  const uint p = t.x + lit_len;
+  const uint lc = dict ? ((t.w >> 16u) & 0x1Fu) : copy_len;
+  const uint d = dict ? vbr_zp_dict_distance(t.w, pc.abs_base + p, pc.window) : t.w;
+  uvec4 rg = uvec4(0u);
+  uint nr = 0u;
+  for (uint kk = k, g = 0u; kk > 0u && g < VBR_ZP_EMIT_LOOKBACK && nr < 4u; ++g) {
+    --kk;
+    const uvec4 pt = tok.t[kk];
+    if ((pt.z >> 16u) == 0u || (pt.w & 0x80000000u) != 0u) continue;
+    if (nr > 0u && rg[nr - 1u] == pt.w) continue;
+    rg[nr] = pt.w;
+    ++nr;
+  }
+  const ZpCopySyms sy =
+      vbr_zp_copy_syms(min(lit_len, VBR_ZP_MAX_INS), lc, d, rg.x, rg.y, rg.z, rg.w, dict);
+  const uint r = region_of(p);
+  atomicAdd(h.v[r * VBR_ZP_TAB_SIZE + VBR_ZP_TAB_CMD + sy.cmd], 1u);
+  if (sy.has_dist != 0u) atomicAdd(h.v[r * VBR_ZP_TAB_SIZE + VBR_ZP_TAB_DIST + sy.dsym], 1u);
+}
