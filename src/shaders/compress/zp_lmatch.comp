@@ -12,6 +12,12 @@
 //           at most as tightly), and an entry whose first 4 bytes differ is never kept: the walk
 //           skips the leading entries with distance <= D (a galloping search over the run),
 //           and D = 0xFFFFFFFF (all examined) returns at once. Output-neutral;
+//   run   = the number of same-hash entries among the min(R, s) preceding ones is found first
+//           (one probe for long runs, else a galloping search), so the walk reads no keys;
+//   prune = an entry is compared in full only if the bytes [best - 7, best] (best >= 7, else
+//           [best - 3, best]) are equal (else its length is <= best); the position's own bytes
+//           there are loaded once per value of best; full lengths use 64-bit compares
+//           (vbr_match_len). Output-neutral;
 //   walk  = preceding same-hash entries, nearest first (distance <= window), keeping every
 //           match longer than the best so far (starting at rbest), at most 8, lengths capped at
 //           min(max_len, n - i, kCmpCap);
@@ -24,6 +30,8 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "match_util.glsl"
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ZlU32 {
   uint v[];
@@ -53,14 +61,6 @@ layout(local_size_x = 256) in;
 const uint kSkip = 256u;
 const uint kCmpCap = 2048u;
 
-uint load4(uint o) {
-  ZlU32 d = ZlU32(pc.data);
-  const uint w0 = d.v[o >> 2u];
-  const uint sh = 8u * (o & 3u);
-  if (sh == 0u) return w0;
-  return (w0 >> sh) | (d.v[(o >> 2u) + 1u] << (32u - sh));
-}
-
 void main() {
   const uint s = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u +
                  gl_LocalInvocationID.x;
@@ -89,7 +89,7 @@ void main() {
 
   const uint cap = min(min(pc.max_len, pc.n - i), kCmpCap);
   const uint key = keys.v[s];
-  const uint steps = min(pc.R, s);
+  const uint lim = min(pc.R, s);
   // Skip the entries the MatchFinder already examined: t0 = number of leading t >= 1 with
   // keys[s - t] == key and i - vals[s - t] <= cov (true for a prefix of t: inside the run the
   // positions decrease, before it the keys differ).
@@ -98,8 +98,8 @@ void main() {
     const uint cov = ZlU32(pc.cover).v[i - pc.begin];
     if (cov == 0xFFFFFFFFu) return;
     if (cov != 0u) {
-      uint hi = steps + 1u;  // first t known false (or steps + 1)
-      for (uint g = 1u; t0 + g <= steps; g <<= 1u) {
+      uint hi = lim + 1u;  // first t known false (or lim + 1)
+      for (uint g = 1u; t0 + g <= lim; g <<= 1u) {
         const uint t = t0 + g;
         if (keys.v[s - t] == key && i - vals.v[s - t] <= cov) {
           t0 = t;
@@ -118,27 +118,55 @@ void main() {
       }
     }
   }
+  // steps = number of t in [1, lim] with keys[s - t] == key (>= t0; a prefix of t).
+  uint steps = t0;
+  if (t0 < lim) {
+    if (keys.v[s - lim] == key) {
+      steps = lim;
+    } else {
+      uint hi = lim;  // keys[s - hi] != key
+      for (uint g = 1u; steps + g < hi; g <<= 1u) {
+        const uint t = steps + g;
+        if (keys.v[s - t] == key) {
+          steps = t;
+        } else {
+          hi = t;
+          break;
+        }
+      }
+      while (hi - steps > 1u) {
+        const uint t = (steps + hi) >> 1u;
+        if (keys.v[s - t] == key) {
+          steps = t;
+        } else {
+          hi = t;
+        }
+      }
+    }
+  }
+  VbrMatchU64 data = VbrMatchU64(pc.data);
+  const uint nq = vbr_match_nwords(pc.n);
   uvec2 lng[8];
   for (uint k = 0u; k < 8u; ++k) lng[k] = uvec2(0u);
   uint nl = 0u, best = rbest;
+  uint64_t tail_i = uint64_t(0);
+  uint tail_best = 0u;  // best value tail_i was loaded for (0: none)
   for (uint t = t0 + 1u; t <= steps && best < cap; ++t) {
-    const uint s2 = s - t;
-    if (keys.v[s2] != key) break;
-    const uint j = vals.v[s2];
+    const uint j = vals.v[s - t];
     const uint dist = i - j;
     if (dist > pc.window || j >= i) break;
-    // len > best needs bytes [best - 3, best] equal (best >= 4).
-    if (best >= 4u && load4(i + best - 3u) != load4(j + best - 3u)) continue;
-    uint len = 0u;
-    while (len < cap) {
-      const uint x = load4(i + len) ^ load4(j + len);
-      if (x != 0u) {
-        len += uint(findLSB(x)) >> 3u;
-        break;
+    // len > best needs bytes [best - 7, best] (best >= 7) or [best - 3, best] (best >= 4)
+    // equal; best < cap <= n - i, so only bytes below n are compared.
+    if (best >= 4u) {
+      const uint off = best >= 7u ? best - 7u : best - 3u;
+      if (tail_best != best) {
+        tail_i = vbr_match_ld64u(data, nq, i + off);
+        tail_best = best;
       }
-      len += 4u;
+      const uint64_t m = best >= 7u ? ~uint64_t(0) : uint64_t(0xFFFFFFFFu);
+      if (((vbr_match_ld64u(data, nq, j + off) ^ tail_i) & m) != uint64_t(0)) continue;
     }
-    len = min(len, cap);
+    const uint len = vbr_match_len(data, nq, i, j, cap);
     if (len >= 4u && len > best) {
       lng[nl] = uvec2(len, dist);
       ++nl;
