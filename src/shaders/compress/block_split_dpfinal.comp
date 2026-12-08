@@ -1,0 +1,173 @@
+#version 460
+// DP splitter (see vbr_blocksplit_abi.h): labels -> output blocks. Push p0 = the histogram set
+// accumulated by the last DP pass (= the histograms of labels[]). Runs of equal labels become
+// blocks; type id = rank of the code's first run; estimate
+//   total = sum_used H(code) + (runs - 1) * C_switch,
+// single block (type 0) instead when total > H(whole stream).
+//   VBR_BS_DPF_COUNT (grid over tiles of FTILE labels, 16 per invocation): run starts per tile.
+//   VBR_BS_DPF_SCAN  (single WG): exclusive scan of the tile counts, num_runs; resets firstrun.
+//   VBR_BS_DPF_EMIT  (grid over tiles): out_blocks[2r] = start, out_types[r] = code of run r,
+//                    firstrun[code] = min r.
+//   VBR_BS_DPF_TYPES (single WG): ranks, type costs, estimate, fallback, out_hist, BsState.
+//   VBR_BS_DPF_LEN   (grid over runs): lengths and type ids (or the single block).
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#include "blocksplit_common.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer BsDpDescRef {
+  BsDpDesc d;
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Ref {
+  uint8_t v[];
+};
+#define DP_D (BsDpDescRef(pc.desc).d)
+
+shared uint sh_tot[VBR_BS_MAX_ALPHABET];
+// sa < TMAX: histogram sa of the set; sa >= TMAX: sh_tot (whole stream).
+#define BS_COUNT(i) (sa < VBR_BS_DP_TMAX ? hist.v[min(sa, VBR_BS_DP_TMAX - 1u) * alphabet + (i)] : sh_tot[i])
+#include "blocksplit_cost.glsl"
+
+shared uint sh_first[VBR_BS_DP_TMAX];
+shared uint sh_rank[VBR_BS_DP_TMAX];
+shared int64_t sh_tcost[VBR_BS_DP_TMAX];
+shared uint sh_ntypes;
+
+#define PER_LANE (VBR_BS_DP_FTILE / VBR_BS_WG)
+
+// Run starts among this invocation's PER_LANE labels of tile t.
+uint count_starts(U8Ref lab, uint n, uint t) {
+  const uint j0 = t * VBR_BS_DP_FTILE + gl_LocalInvocationID.x * PER_LANE;
+  uint cnt = 0u;
+  if (j0 < n) {
+    uint prev = j0 > 0u ? uint(lab.v[max(j0, 1u) - 1u]) : 0xFFu;
+    for (uint j = j0; j < min(n, j0 + PER_LANE); ++j) {
+      const uint l = uint(lab.v[j]);
+      cnt += l != prev ? 1u : 0u;
+      prev = l;
+    }
+  }
+  return cnt;
+}
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint n = DP_D.n;
+  const uint alphabet = DP_D.alphabet;
+  const uint nt = DP_D.ntiles;
+  const uint T = VBR_BS_DP_TMAX;
+  U8Ref lab = U8Ref(DP_D.labels);
+  U32Ref hist = U32Ref(pc.p0 == 0u ? DP_D.hist0 : DP_D.hist1);
+  U32Ref tab = U32Ref(DP_D.log2_table);
+  U32Ref out_blocks = U32Ref(DP_D.out_blocks);
+  U32Ref out_types = U32Ref(DP_D.out_types);
+  U32Ref out_hist = U32Ref(DP_D.out_hist);
+  U32Ref aux = U32Ref(DP_D.aux);
+  BsStateRef st = BsStateRef(DP_D.state);
+
+  if (pc.mode == VBR_BS_DPF_COUNT) {
+    for (uint t = gl_WorkGroupID.x; t < nt; t += gl_NumWorkGroups.x) {
+      bs_wg_exclusive_scan(count_starts(lab, n, t));
+      if (lid == 0u) aux.v[t] = bs_scan_total;
+    }
+  } else if (pc.mode == VBR_BS_DPF_SCAN) {
+    if (gl_WorkGroupID.x != 0u) return;
+    const uint seg = (nt + VBR_BS_WG - 1u) / VBR_BS_WG;
+    const uint t0 = min(nt, lid * seg), t1 = min(nt, t0 + seg);
+    uint sum = 0u;
+    for (uint t = t0; t < t1; ++t) sum += aux.v[t];
+    uint off = bs_wg_exclusive_scan(sum);
+    for (uint t = t0; t < t1; ++t) {
+      const uint c = aux.v[t];
+      aux.v[t] = off;
+      off += c;
+    }
+    if (lid < T) aux.v[nt + lid] = VBR_BS_NONE;
+    if (lid == 0u) st.s.num_runs = bs_scan_total;
+  } else if (pc.mode == VBR_BS_DPF_EMIT) {
+    for (uint t = gl_WorkGroupID.x; t < nt; t += gl_NumWorkGroups.x) {
+      const uint base = aux.v[t];
+      uint r = base + bs_wg_exclusive_scan(count_starts(lab, n, t));
+      const uint j0 = t * VBR_BS_DP_FTILE + lid * PER_LANE;
+      if (j0 < n) {
+        uint prev = j0 > 0u ? uint(lab.v[max(j0, 1u) - 1u]) : 0xFFu;
+        for (uint j = j0; j < min(n, j0 + PER_LANE); ++j) {
+          const uint l = uint(lab.v[j]);
+          if (l != prev) {
+            out_blocks.v[2u * r] = j;
+            out_types.v[r] = l;
+            atomicMin(aux.v[nt + min(l, T - 1u)], r);
+            ++r;
+          }
+          prev = l;
+        }
+      }
+    }
+  } else if (pc.mode == VBR_BS_DPF_TYPES) {
+    if (gl_WorkGroupID.x != 0u) return;
+    if (lid < T) sh_first[lid] = aux.v[nt + lid];
+    if (lid == 0u) sh_ntypes = 0u;
+    for (uint x = lid; x < alphabet; x += VBR_BS_WG) {
+      uint v = 0u;
+      for (uint k = 0u; k < T; ++k) v += hist.v[k * alphabet + x];
+      sh_tot[x] = v;
+    }
+    barrier();
+    if (lid < T) {
+      const uint f = sh_first[lid];
+      uint rank = 0u;
+      for (uint t = 0u; t < T; ++t) rank += sh_first[t] < f ? 1u : 0u;
+      sh_rank[lid] = rank;
+      aux.v[nt + T + lid] = rank;
+      if (f != VBR_BS_NONE) atomicAdd(sh_ntypes, 1u);
+    }
+    for (uint k = gl_SubgroupID; k < T; k += gl_NumSubgroups) {
+      if (sh_first[k] != VBR_BS_NONE) {
+        const int64_t c = bs_team_cost(tab, alphabet, hist, k, 0u);
+        if (subgroupElect()) sh_tcost[k] = c;
+      }
+    }
+    // Every subgroup evaluates the same cost, so every lane has the result without a broadcast.
+    const int64_t single = bs_team_cost(tab, alphabet, hist, VBR_BS_NONE, 0u);
+    barrier();
+    int64_t types_bits = 0;
+    for (uint k = 0u; k < T; ++k) {
+      if (sh_first[k] != VBR_BS_NONE) types_bits += sh_tcost[k];
+    }
+    const uint runs = st.s.num_runs;
+    const int64_t total = types_bits + int64_t(runs - 1u) * DP_D.switch_cost;
+    const bool fallback = total > single;
+    if (fallback) {
+      for (uint x = lid; x < alphabet; x += VBR_BS_WG) out_hist.v[x] = sh_tot[x];
+    } else {
+      for (uint k = 0u; k < T; ++k) {
+        if (sh_first[k] == VBR_BS_NONE) continue;
+        const uint t = sh_rank[k];
+        for (uint x = lid; x < alphabet; x += VBR_BS_WG) out_hist.v[t * alphabet + x] = hist.v[k * alphabet + x];
+      }
+    }
+    barrier();
+    if (lid == 0u) {
+      st.s.single_bits = single;
+      st.s.types_bits = types_bits;
+      st.s.fallback = fallback ? 1u : 0u;
+      st.s.num_types = fallback ? 1u : sh_ntypes;
+      st.s.num_runs = fallback ? 1u : runs;
+      st.s.total_bits = fallback ? single : total;
+    }
+  } else {
+    const uint runs = st.s.num_runs;
+    const bool fallback = st.s.fallback != 0u;
+    for (uint r = gl_GlobalInvocationID.x; r < runs; r += gl_NumWorkGroups.x * VBR_BS_WG) {
+      if (fallback) {
+        out_blocks.v[0] = 0u;
+        out_blocks.v[1] = n;
+        out_types.v[0] = 0u;
+      } else {
+        const uint start = out_blocks.v[2u * r];
+        const uint next = r + 1u < runs ? out_blocks.v[2u * min(r + 1u, runs - 1u)] : n;
+        out_blocks.v[2u * r + 1u] = next - start;
+        out_types.v[r] = aux.v[nt + T + min(out_types.v[r], T - 1u)];
+      }
+    }
+  }
+}
