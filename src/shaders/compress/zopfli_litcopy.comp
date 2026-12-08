@@ -1,0 +1,58 @@
+// q10/q11 optimal parse: LiteralBuf[litidx[p]] = data[p] for literal nodes p in [0, n) (one
+// thread per position, 256 positions per workgroup = one cost region). With hist != 0 the
+// workgroup also adds its literal byte histogram to the region histogram (pass-2 cost model).
+// Push constants (48 bytes): vbr::ZopfliLitcopyPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+
+#include "vbr_shared.h"
+#include "vbr_zopfli_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ZpU2RO {
+  uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ZpU32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ZpU32RW {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer ZpU8WO {
+  uint8_t v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t data;
+  uint64_t fin;
+  uint64_t litidx;
+  uint64_t lits;
+  uint64_t hist;
+  uint n;
+  uint region_tiles;
+} pc;
+
+layout(local_size_x = 256) in;
+
+shared uint s_hist[256];
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint base = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u;
+  if (base >= pc.n) return;  // uniform per workgroup
+  const bool hist = pc.hist != 0ul;
+  s_hist[tid] = 0u;
+  barrier();
+  const uint p = base + tid;
+  if (p < pc.n && vbr_zp_is_lit(ZpU2RO(pc.fin).v[p].x)) {
+    const uint byte = (ZpU32RO(pc.data).v[p >> 2u] >> (8u * (p & 3u))) & 0xFFu;
+    ZpU8WO(pc.lits).v[ZpU32RO(pc.litidx).v[p]] = uint8_t(byte);
+    if (hist) atomicAdd(s_hist[byte], 1u);
+  }
+  barrier();
+  if (hist && s_hist[tid] != 0u) {
+    const uint region = (base / VBR_ZP_TILE) / pc.region_tiles;
+    atomicAdd(ZpU32RW(pc.hist).v[region * VBR_ZP_TAB_SIZE + VBR_ZP_TAB_LIT + tid], s_hist[tid]);
+  }
+}

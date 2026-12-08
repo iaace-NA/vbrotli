@@ -1,0 +1,92 @@
+// q10/q11 optimal parse: BrotliToken emission, one thread per token k in [0, min(tokens, cap)),
+// tokens = tokidx[n] + 1 (the marker at n always exists). Token k at marker p = tokpos[k]:
+// out_offset = end of token k-1 (0 for k = 0), literals litidx[start] .. litidx[p], copy from
+// fin[p] for copy markers. With hist != 0 it also counts the command / distance symbols of copy
+// tokens into the region histograms (pass-2 cost model; vbr_zp_copy_syms with ld = distance
+// of the nearest earlier copy token, 0 for a dictionary word / none). Thread 0 writes
+// ZopfliCounts.
+// Tokens are written as uvec4 (out_offset, lit_offset, lit_len | copy_len << 16, dist_or_dict).
+// Push constants (72 bytes): vbr::ZopfliEmitPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_shared.h"
+#include "vbr_zopfli_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ZpU2RO {
+  uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ZpU32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ZpU32RW {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer ZpTok {
+  uvec4 v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t fin;
+  uint64_t tokpos;
+  uint64_t tokidx;
+  uint64_t litidx;
+  uint64_t tokens;
+  uint64_t counts;
+  uint64_t hist;
+  uint n;
+  uint cap;
+  uint region_tiles;
+  uint window;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  const uint k = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u +
+                 gl_LocalInvocationID.x;
+  ZpU32RO li = ZpU32RO(pc.litidx);
+  const uint ntok = min(ZpU32RO(pc.tokidx).v[pc.n] + 1u, pc.cap);
+  if (k == 0u) {
+    ZpTok(pc.counts).v[0] = uvec4(ntok, li.v[pc.n], 0u, 0u);
+  }
+  if (k >= ntok) return;
+  ZpU2RO fin = ZpU2RO(pc.fin);
+  ZpU32RO tp = ZpU32RO(pc.tokpos);
+  const uint p = min(tp.v[k], pc.n);
+  uint start = 0u;
+  if (k > 0u) {
+    const uint pp = tp.v[k - 1u];
+    const uint ip = fin.v[pp].x;
+    start = pp + (vbr_zp_is_copy(ip) ? (ip & 0xFFFFu) : 0u);
+  }
+  start = min(start, p);
+  const uvec2 e = fin.v[p];
+  const bool copy = vbr_zp_is_copy(e.x);
+  const uint copy_len = copy ? (e.x & 0xFFFFu) : 0u;
+  const uint lit_off = li.v[start];
+  const uint lit_len = li.v[p] - lit_off;
+  ZpTok(pc.tokens).v[k] =
+      uvec4(start, lit_off, lit_len | (copy_len << 16u), copy ? e.y : 0u);
+  if (copy && pc.hist != 0ul) {
+    const uint region = (p / VBR_ZP_TILE) / pc.region_tiles;
+    const bool dict = (e.y & 0x80000000u) != 0u;
+    const uint lc = dict ? ((e.y >> 16u) & 0x1Fu) : copy_len;
+    const uint d = dict ? vbr_zp_dict_distance(e.y, p, pc.window) : e.y;
+    uint ld = 0u;
+    for (uint kk = k; kk > 0u;) {  // split tokens in between are rare (one per 32 KiB)
+      --kk;
+      const uint pe = fin.v[tp.v[kk]].x;
+      if (vbr_zp_is_copy(pe)) {
+        const uint pd = fin.v[tp.v[kk]].y;
+        ld = ((pd & 0x80000000u) != 0u) ? 0u : pd;
+        break;
+      }
+    }
+    const ZpCopySyms sy = vbr_zp_copy_syms(min(lit_len, VBR_ZP_MAX_INS), lc, d, ld, dict);
+    ZpU32RW h = ZpU32RW(pc.hist);
+    atomicAdd(h.v[region * VBR_ZP_TAB_SIZE + VBR_ZP_TAB_CMD + sy.cmd], 1u);
+    if (sy.has_dist != 0u) atomicAdd(h.v[region * VBR_ZP_TAB_SIZE + VBR_ZP_TAB_DIST + sy.dsym], 1u);
+  }
+}

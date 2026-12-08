@@ -102,9 +102,14 @@ void skip_metadata_block() {
 // libbrotli CopyUncompressedBlockToOutput (the reader is byte aligned; capacity was checked).
 // The bulk copy from the input is deferred to the whole subgroup (DEC_PEND_INPUT); the state is
 // updated exactly as the refdec's inline copy does.
+// Token mode: the bytes are literals (LiteralBuf, literal-only tokens) instead of out[] bytes.
 void copy_uncompressed_block() {
   while (s.mb_remaining > 0u && s.br_bits >= 8u) {
+#ifdef VBR_DEC_TOKENS
+    lit_push(uint(s.br_val & uint64_t(0xFFu)));
+#else
     out_set(s.total, uint(s.br_val & uint64_t(0xFFu)));
+#endif
     s.total += 1u;
     br_drop(8u);
     s.mb_remaining -= 1u;
@@ -114,11 +119,25 @@ void copy_uncompressed_block() {
   if (n > avail) n = avail;
   if (n != 0u) {
     g_pend_kind = DEC_PEND_INPUT;
+#ifdef VBR_DEC_TOKENS
+    g_pend_dst = g_lit_base + g_nlit;  // global LiteralBuf offset
+    if (n >= 2u) {
+      g_p2 = in_byte(s.br_next + n - 2u);
+      g_pok = 3u;
+    } else {
+      g_p2 = g_p1;
+      g_pok = ((g_pok & 1u) << 1) | 1u;
+    }
+    g_p1 = in_byte(s.br_next + n - 1u);
+    lit_advance(n);
+#else
     g_pend_dst = s.total;
+#endif
     g_pend_src = s.br_next;
     g_pend_len = n;
     g_pend_dist = 0u;
   }
+  g_budget -= min(g_budget, n >> 6);
   s.total += n;
   s.br_next += n;
   s.mb_remaining -= n;
@@ -145,6 +164,7 @@ void inverse_move_to_front(uint map, uint size) {
 
 // libbrotli DecodeContextMap: fills scratch[map, map + size) and returns NTREES.
 uint decode_context_map(uint map, uint size) {
+  g_budget -= min(g_budget, size >> 1);  // dispatch work budget (dec_driver.glsl)
   uint num_trees = decode_var_len_uint8() + 1u;
   if (s.status != VBR_DEC_OK) return 0u;
   if (num_trees <= 1u) {
@@ -232,6 +252,22 @@ void prepare_literal_decoding() {
   s.lit_trivial = (scr(VBR_SCR_OFF_TRIVIAL_LIT + (bt >> 5)) >> (bt & 31u)) & 1u;
   s.lit_tree = scr(VBR_SCR_OFF_HTREE_LIT + scr(s.lit_cmap_off));
   s.lit_lut_off = (scr(VBR_SCR_OFF_CONTEXT_MODES + bt) & 3u) << 9;
+  // New block type / meta-block: invalidate the shared tree-root cache (dec_globals.glsl).
+  g_root_gen = (g_root_gen + 1u) & 0xFFFu;
+  if (g_root_gen == 0u) {
+    for (uint k = 0u; k < 64u; ++k) s_lit_root[k] = 0u;
+    g_root_gen = 1u;
+  }
+}
+
+// Tree root of the current literal block type for context id `context` (refdec:
+// scratch[HTREE_LIT + scratch[lit_cmap_off + context]]), through the shared-memory cache.
+uint lit_tree_of_context(uint context) {
+  uint e = s_lit_root[context];
+  if ((e >> 20) == g_root_gen) return e & 0xFFFFFu;
+  uint tree = scr(VBR_SCR_OFF_HTREE_LIT + scr(s.lit_cmap_off + context));
+  s_lit_root[context] = (g_root_gen << 20) | tree;
+  return tree;
 }
 
 // Everything between MLEN / ISUNCOMPRESSED and the first command (RFC 7932 section 9.2).

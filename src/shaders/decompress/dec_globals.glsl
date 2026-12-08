@@ -72,6 +72,65 @@ uint g_pend_dist;
 #define DEC_PH_TAIL 3u
 uint g_phase;
 
+#ifdef VBR_DEC_TOKENS
+// ---- Tier-2 token mode (parse_tokens.comp, Milestone 2 Pass 1) ------------------------------------
+// Compile-time switch: with VBR_DEC_TOKENS defined the decoder emits BrotliToken[] + LiteralBuf
+// instead of writing back-references / uncompressed bytes into out[] (see dec_commands.glsl and
+// parse_tokens.comp for the full design). Parsing, every check and every status / detail code are
+// unchanged; only the output sinks differ. parse_subgroup.comp does not define it and compiles to
+// exactly the M1 decoder.
+//
+// Per-stream buffers (all written by the leader lane, read by every lane of the subgroup during a
+// p1/p2 chase after a subgroup memory barrier, hence `coherent`):
+//   g_tok  BrotliToken[tok_cap] as uvec4 {out_offset (stream-local), lit_offset (global LiteralBuf
+//          offset), lit_len | copy_len << 16, dist_or_dict}
+//   g_lit  the GLOBAL LiteralBuf (all streams); this stream's region starts at g_lit_base
+//   g_blk  one uvec2 per 32-byte output block b: .x = index of the token containing byte 32 * b,
+//          .y = bit k set: out[32 * b + k] is already final in out[] (chase memo, zeroed by host)
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer DecTokens {
+  uvec4 t[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer DecLitBytes {
+  uint8_t b[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) coherent buffer DecBlocks {
+  uvec2 e[];
+};
+DecTokens g_tok;
+DecLitBytes g_lit;
+DecBlocks g_blk;
+uint g_tok_cap;   // capacity of g_tok (host: out_capacity + region / 65535 + 2 >= every need)
+uint g_ntok;      // tokens emitted so far
+uint g_tok_o;     // stream-local output offset where the next token starts (= end of the last one)
+uint g_lit_base;  // global LiteralBuf offset of this stream's literal region (out_capacity bytes)
+uint g_nlit;      // literals written so far (this stream)
+uint g_run_lit;   // literals of the pending token (not emitted yet): LiteralBuf [g_nlit - run, g_nlit)
+// Last two output bytes (the literal context, refdec decode_literals' p1 / p2) and whether each
+// is known. A back-reference makes both unknown; literal / dictionary / uncompressed bytes are
+// known; a chase (parse_tokens.comp) resolves unknown ones on demand.
+uint g_p1;
+uint g_p2;
+uint g_pok;       // bit 0: g_p1 valid, bit 1: g_p2 valid
+uint g_chase;     // != 0: yield, resolve out[total - 1] (bit 0) / out[total - 2] (bit 1)
+uvec4 g_last_tok; // copy of the last emitted token (first chase step without a load); a cache:
+                  // out_offset 0xFFFFFFFF = none
+#define VBR_T2_DETAIL_TOKENS 0x7432u  // token capacity exhausted (VBR_DEC_ERR_SCRATCH; bug)
+#endif  // VBR_DEC_TOKENS
+
+// Resumable command loop (dec_commands.glsl process_commands): it returns inside the literal loop
+// (token-mode chase, budget suspension) and continues from here.
+#define DEC_CMD_READ 0u     // next: read an insert&copy command
+#define DEC_CMD_LITS 1u     // next: decode the remaining g_lit_rem literals
+#define DEC_CMD_COPY 2u     // next: distance + copy / dictionary word
+                            // (bit 2 of g_cmd_stage: the command has an explicit distance code)
+uint g_cmd_stage;
+uint g_lit_rem;
+// Per-dispatch work budget (DecodePush.budget, see dec_driver.glsl): decremented by the work done
+// (1 per literal, 2 per command, 8 + len / 64 per back-reference, ...); when it reaches 0 at a resumable point the
+// decoder sets g_suspend and yields, and the job's state is saved for the next dispatch.
+uint g_budget;
+uint g_suspend;
+
 #define VBR_REFDEC_BLOCK_SIZE_CAP (1u << 24)
 #define VBR_REFDEC_MAX_ALLOWED_DISTANCE 0x7FFFFFFCu
 #define VBR_REFDEC_INVALID_DISTANCE 0x7FFFFFFFu
@@ -87,6 +146,37 @@ void scr_set(uint i, uint v) {
 uint out_at(uint i) { return uint(g_out.b[i]); }
 void out_set(uint i, uint v) {
   if (i < s.out_capacity) g_out.b[i] = uint8_t(v);
+}
+
+// ---- shared-memory caches of the literal hot path (leader lane only after init) -----------------
+// Per literal with a non-trivial context map the refdec does context_lut[p1] | context_lut[p2],
+// then context map -> tree index -> tree root: four dependent global loads before the Huffman
+// lookup. The GPU keeps the 2 KiB context LUT in shared memory and caches tree roots per context
+// id: s_lit_root[c] = (generation << 20) | root (roots < VBR_SCR_TOTAL_WORDS < 2^20), valid while
+// its generation equals g_root_gen, which prepare_literal_decoding bumps whenever the literal block
+// type (or meta-block) changes. Same values as the refdec's lookups, only cached.
+shared uint s_ctx_lut[VBR_CONTEXT_LUT_BYTES / 4u];
+shared uint s_lit_root[64];
+uint g_root_gen;
+
+// Called by every lane of the working subgroup once per dispatch, after g_pre is set.
+void dec_init_shared(uint rank, uint lanes) {
+  for (uint k = rank; k < VBR_CONTEXT_LUT_BYTES / 4u; k += lanes) {
+    uint b = k * 4u;
+    s_ctx_lut[k] = uint(g_pre.lut.context_lut[b]) | (uint(g_pre.lut.context_lut[b + 1u]) << 8) |
+                   (uint(g_pre.lut.context_lut[b + 2u]) << 16) |
+                   (uint(g_pre.lut.context_lut[b + 3u]) << 24);
+  }
+  for (uint k = rank; k < 64u; k += lanes) s_lit_root[k] = 0u;  // generation 0 = invalid
+  g_root_gen = 1u;
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+}
+
+uint lds_ctx_byte(uint i) { return (s_ctx_lut[i >> 2] >> ((i & 3u) << 3)) & 0xFFu; }
+
+uint lds_context(uint lut_off, uint p1, uint p2) {
+  return lds_ctx_byte(lut_off + p1) | lds_ctx_byte(lut_off + 256u + p2);
 }
 
 // ================================================================================================
@@ -160,5 +250,58 @@ void br_jump_to_byte_boundary(uint detail) {
 
 // Input bytes consumed so far.
 uint br_consumed() { return s.br_next - (s.br_bits >> 3); }
+
+#ifdef VBR_DEC_TOKENS
+// ================================================================================================
+// Token sink (token mode only)
+// ================================================================================================
+
+// Appends one token {g_tok_o, lit_off, ll | cl << 16, d} (ll + cl >= 1, both <= 65535) and points
+// the 32-byte block index at it for every block start inside its output range. Never fails for a
+// correctly sized g_tok (every real token covers >= 1 output byte, so <= out_capacity of them).
+void tok_put(uint lit_off, uint ll, uint cl, uint d) {
+  if (g_ntok >= g_tok_cap) {
+    fail(VBR_DEC_ERR_SCRATCH, VBR_T2_DETAIL_TOKENS);
+    return;
+  }
+  uint o = g_tok_o;
+  uint e = o + ll + cl;
+  g_tok.t[g_ntok] = uvec4(o, lit_off, ll | (cl << 16), d);
+  g_last_tok = uvec4(o, lit_off, ll | (cl << 16), d);
+  for (uint b = (o + 31u) >> 5; b <= ((e - 1u) >> 5); ++b) g_blk.e[b].x = g_ntok;
+  g_ntok += 1u;
+  g_tok_o = e;
+}
+
+// Emits the pending literal run together with a copy part (cl may be 0: literal-only token).
+void tok_emit(uint cl, uint d) {
+  tok_put(g_lit_base + g_nlit - g_run_lit, g_run_lit, cl, d);
+  g_run_lit = 0u;
+}
+
+// One literal byte appended to the stream (LiteralBuf + pending run; a full run of 65535 literals
+// becomes a literal-only token). Updates p1 / p2 like the refdec's literal loop.
+void lit_push(uint v) {
+  if (g_nlit < s.out_capacity) g_lit.b[g_lit_base + g_nlit] = uint8_t(v);
+  g_nlit += 1u;
+  g_run_lit += 1u;
+  if (g_run_lit == 65535u) tok_emit(0u, 0u);
+  g_p2 = g_p1;
+  g_p1 = v;
+  g_pok = ((g_pok & 1u) << 1) | 1u;
+}
+
+// n literal bytes appended whose LiteralBuf bytes are written by someone else (the cooperative
+// uncompressed-block copy): counters and literal-only tokens only.
+void lit_advance(uint n) {
+  while (n != 0u) {
+    uint take = min(n, 65535u - g_run_lit);
+    g_run_lit += take;
+    g_nlit += take;
+    n -= take;
+    if (g_run_lit == 65535u) tok_emit(0u, 0u);
+  }
+}
+#endif  // VBR_DEC_TOKENS
 
 #endif  // VBR_DEC_GLOBALS_GLSL

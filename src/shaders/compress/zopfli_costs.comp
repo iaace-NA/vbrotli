@@ -1,0 +1,57 @@
+// q10/q11 optimal parse: pass-2 cost tables (libbrotli SetCost in fixed point, see
+// src/common/vbr_zopfli_abi.h) from the pass-1 region histograms. One workgroup per region.
+// Push constants (24 bytes): vbr::ZopfliCostsPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_shared.h"
+#include "vbr_zopfli_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ZpU32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer ZpU32WO {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t hist;
+  uint64_t costs;
+  uint regions;
+  uint pad;
+} pc;
+
+layout(local_size_x = 256) in;
+
+shared uint s_sum[3];
+shared uint s_zero[3];
+
+uint seg_of(uint i) { return i < VBR_ZP_TAB_CMD ? 0u : (i < VBR_ZP_TAB_DIST ? 1u : 2u); }
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint r = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  if (r >= pc.regions) return;  // uniform per workgroup
+  ZpU32RO h = ZpU32RO(pc.hist);
+  const uint base = r * VBR_ZP_TAB_SIZE;
+  if (tid < 3u) {
+    s_sum[tid] = 0u;
+    s_zero[tid] = 0u;
+  }
+  barrier();
+  for (uint i = tid; i < VBR_ZP_TAB_SIZE; i += 256u) {
+    const uint v = h.v[base + i];
+    const uint s = seg_of(i);
+    if (v != 0u) atomicAdd(s_sum[s], v);
+    else atomicAdd(s_zero[s], 1u);
+  }
+  barrier();
+  ZpU32WO c = ZpU32WO(pc.costs);
+  for (uint i = tid; i < VBR_ZP_TAB_SIZE; i += 256u) {
+    const uint s = seg_of(i);
+    const uint sum = s_sum[s];
+    const uint missing = vbr_zp_missing_cost(s == 0u ? sum : sum + s_zero[s]);
+    c.v[base + i] = vbr_zp_hist_cost(vbr_zp_log2_q16(sum), h.v[base + i], missing);
+  }
+}

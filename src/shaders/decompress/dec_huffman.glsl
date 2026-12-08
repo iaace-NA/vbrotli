@@ -320,6 +320,8 @@ uint bit_width(uint x) {
 // libbrotli ReadHuffmanCode: reads one prefix code and builds its table at scratch [root, end).
 // Returns the table size in entries.
 uint read_huffman_code(uint alphabet_size_max, uint alphabet_size_limit, uint root, uint end) {
+  // Dispatch work budget (dec_driver.glsl): code lengths + table build ~ alphabet size.
+  g_budget -= min(g_budget, 64u + alphabet_size_limit);
   uint hskip = br_read(2u);
   if (s.status != VBR_DEC_OK) return 0u;
 

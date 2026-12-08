@@ -20,6 +20,15 @@
 //   - Works for any subgroup size and any number of active lanes (lane rank / count come from a
 //     ballot), including lavapipe's 8-wide subgroups and RADV wave32 / wave64.
 //
+//   - Resumable dispatches (dec_driver.glsl, vbr_decode_abi.h "Control words"): each worker has a
+//     per-dispatch work budget; a job that exhausts it is saved to the worker's scratch slice,
+//     reported as VBR_DEC_IN_PROGRESS and resumed bit-identically by the same worker index in the
+//     next dispatch (the host re-dispatches until every job is finished), so a long stream never
+//     runs into the amdgpu compute-ring timeout.
+//   - The leader keeps the context LUT and a tree-root cache in shared memory (dec_globals.glsl).
+//   - The decoder core (dec_*.glsl) is shared with parse_tokens.comp (M2 Pass 1, compiled with
+//     VBR_DEC_TOKENS); without that define it is exactly this M1 decoder.
+//
 // Bounds: every write goes to [out_addr, out_addr + out_capacity) or to this worker's scratch
 // slice (guarded accessors in dec_globals.glsl); every loop is bounded as documented in the
 // refdec (the yield loop: each yield produces >= 1 output byte).
@@ -44,6 +53,7 @@
 #include "dec_huffman.glsl"
 #include "dec_metablock.glsl"
 #include "dec_commands.glsl"
+#include "dec_driver.glsl"
 
 layout(local_size_x_id = 0, local_size_x = 32) in;
 
@@ -63,7 +73,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Tab
   DecodeTables t;
 };
 
-// Mirrors vbr::DecodePush (src/common/vbr_decode_abi.h), 56 bytes.
+// Mirrors vbr::DecodePush (src/common/vbr_decode_abi.h), 64 bytes.
 layout(push_constant) uniform Push {
   uint64_t jobs_addr;
   uint64_t results_addr;
@@ -73,117 +83,9 @@ layout(push_constant) uniform Push {
   uint64_t counter_addr;
   uint job_count;
   uint worker_count;
+  uint budget;
+  uint pad0;
 } push;
-
-// refdec decode(): DecState zero-initialised, then the stream constants.
-void dec_init(uint in_size, uint out_capacity) {
-  s.br_val = uint64_t(0);
-  s.br_bits = 0u;
-  s.br_next = 0u;
-  s.in_size = in_size;
-  s.out_capacity = out_capacity;
-  s.total = 0u;
-  s.status = VBR_DEC_OK;
-  s.detail = VBR_REFDEC_DETAIL_NONE;
-  s.window_bits = 0u;
-  s.max_backward_distance = 0u;
-  s.is_last = 0u;
-  s.is_uncompressed = 0u;
-  s.is_metadata = 0u;
-  s.mb_remaining = 0u;
-  for (uint t = 0u; t < 3u; ++t) {
-    s.num_block_types[t] = 0u;
-    s.block_length[t] = 0u;
-  }
-  for (uint t = 0u; t < 6u; ++t) s.block_type_rb[t] = 0u;
-  s.npostfix = 0u;
-  s.ndirect = 0u;
-  s.num_lit_trees = 0u;
-  s.num_dist_trees = 0u;
-  s.dist_alphabet_size = 0u;
-  s.lit_cmap_off = 0u;
-  s.lit_lut_off = 0u;
-  s.lit_trivial = 0u;
-  s.lit_tree = 0u;
-  s.cmd_tree = 0u;
-  s.dist_cmap_off = 0u;
-  s.dist_context = 0u;
-  s.distance = 0u;
-  s.copy_length = 0u;
-  s.dist_rb[0] = 16u;
-  s.dist_rb[1] = 15u;
-  s.dist_rb[2] = 11u;
-  s.dist_rb[3] = 4u;
-  s.dist_rb_idx = 0u;
-  s.h_symbol = 0u;
-  s.h_repeat = 0u;
-  s.h_space = 0u;
-  s.h_prev_code_len = 0u;
-  s.h_repeat_code_len = 0u;
-  // The st_* coverage counters are not ported (refdec_state.h allows dropping them).
-  g_phase = DEC_PH_START;
-  g_pend_kind = 0u;
-  g_pend_len = 0u;
-}
-
-// The refdec's decode() body (window bits + meta-block loop), made resumable. Runs on the leader
-// lane until the stream ends / fails (returns true) or a pending copy must be performed by the
-// subgroup first (returns false; call again afterwards). Phases:
-//   HEADER   = top of the refdec's meta-block loop,
-//   COMMANDS = inside process_commands() (resumed after each back-reference),
-//   TAIL     = the refdec's loop tail ("if (is_last) { jump to byte boundary; break; }").
-// A failed status always ends the loop at the next iteration, exactly where the refdec breaks.
-bool dec_run() {
-  if (g_phase == DEC_PH_START) {
-    decode_window_bits();
-    s.max_backward_distance = (1u << s.window_bits) - 16u;  // BROTLI_WINDOW_GAP
-    g_phase = DEC_PH_HEADER;
-  }
-  // Each iteration either finishes a phase or yields; HEADER consumes >= 2 bits per meta-block.
-  for (;;) {
-    if (s.status != VBR_DEC_OK) break;
-    if (g_phase == DEC_PH_COMMANDS) {
-      process_commands();
-      if (g_pend_len != 0u) return false;
-      g_phase = DEC_PH_TAIL;
-      continue;
-    }
-    if (g_phase == DEC_PH_TAIL) {
-      if (s.is_last != 0u) {
-        br_jump_to_byte_boundary(VBR_REFDEC_DETAIL_FORMAT_PADDING);
-        break;
-      }
-      g_phase = DEC_PH_HEADER;
-      continue;
-    }
-    // DEC_PH_HEADER
-    metablock_begin();
-    decode_metablock_header();
-    if (s.status != VBR_DEC_OK) break;
-    if (s.is_metadata != 0u || s.is_uncompressed != 0u) {
-      br_jump_to_byte_boundary(VBR_REFDEC_DETAIL_FORMAT_PADDING);
-      if (s.status != VBR_DEC_OK) break;
-    }
-    g_phase = DEC_PH_TAIL;
-    if (s.is_metadata != 0u) {
-      skip_metadata_block();
-    } else if (s.mb_remaining != 0u) {
-      if (s.mb_remaining > s.out_capacity - s.total) {
-        fail(VBR_DEC_ERR_OUTPUT_OVERFLOW, VBR_REFDEC_DETAIL_OUTPUT_OVERFLOW);
-        break;
-      }
-      if (s.is_uncompressed != 0u) {
-        copy_uncompressed_block();
-        if (g_pend_len != 0u) return false;
-      } else {
-        decode_compressed_header();
-        if (s.status != VBR_DEC_OK) break;
-        g_phase = DEC_PH_COMMANDS;
-      }
-    }
-  }
-  return true;
-}
 
 void main() {
   // One working subgroup per workgroup (it owns the workgroup's scratch slice).
@@ -198,21 +100,37 @@ void main() {
   JobBuf jobs = JobBuf(push.jobs_addr);
   OrderBuf order = OrderBuf(push.order_addr);
   ResultBuf results = ResultBuf(push.results_addr);
-  U32Buf counter = U32Buf(push.counter_addr);
+  U32Buf control = U32Buf(push.counter_addr);
   const DecodeTables tables = TablesBuf(push.tables_addr).t;
 
-  g_scr = DecScrWords(push.scratch_addr +
-                      uint64_t(gl_WorkGroupID.x) * uint64_t(VBR_DEC_SCRATCH_BYTES));
+  const uint64_t slice =
+      push.scratch_addr + uint64_t(gl_WorkGroupID.x) * uint64_t(VBR_DEC_SCRATCH_BYTES);
+  g_scr = DecScrWords(slice);
   g_pre = DecPrefixLut(tables.prefix_lut_addr);
   g_dlut = DecDictLut(tables.dict_lut_addr);
   g_tr = DecTransforms(tables.transforms_addr);
   g_dict = DecBytes(tables.dict_addr);
   g_aff = DecBytes(tables.affixes_addr);
+  dec_init_shared(rank, lanes);
+  g_budget = max(push.budget, 1u);
+  const uint resume_word = 2u + gl_WorkGroupID.x;
 
   for (;;) {
+    // The job suspended by this worker in the previous dispatch (if any) first, then new ones.
     uint taken = 0xFFFFFFFFu;
-    if (leader) taken = atomicAdd(counter.data[0], 1u);
+    uint resumed = 0u;
+    if (leader) {
+      uint slot = control.data[resume_word];
+      if (slot != VBR_DEC_NO_RESUME) {
+        control.data[resume_word] = VBR_DEC_NO_RESUME;
+        taken = slot;
+        resumed = 1u;
+      } else {
+        taken = atomicAdd(control.data[0], 1u);
+      }
+    }
     const uint i = subgroupBroadcastFirst(taken);
+    resumed = subgroupBroadcastFirst(resumed);
     if (i >= push.job_count) break;
 
     // Both indices are clamped although i < job_count and order[] holds job indices: llvmpipe
@@ -227,10 +145,17 @@ void main() {
     g_out = DecOutBytes(job.out_addr);
     const uint cap = job.out_capacity;
 
-    if (leader) dec_init(job.in_size, cap);
+    if (leader) {
+      if (resumed != 0u) {
+        dec_restore(slice);
+      } else {
+        dec_init(job.in_size, cap);
+      }
+    }
 
-    // Leader decodes until it finishes or yields a copy; then the whole subgroup copies.
-    // Bounded: every yield produces >= 1 output byte (<= out_capacity yields).
+    // Leader decodes until it finishes, yields a copy or suspends; the whole subgroup copies.
+    // Bounded: every copy yield produces >= 1 output byte (<= out_capacity yields).
+    uint susp = 0u;
     for (;;) {
       uint fin = 0u;
       uint pkind = 0u;
@@ -241,6 +166,7 @@ void main() {
       if (leader) {
         g_pend_len = 0u;
         fin = dec_run() ? 1u : 0u;
+        susp = g_suspend;
         pkind = g_pend_kind;
         pdst = g_pend_dst;
         psrc = g_pend_src;
@@ -248,6 +174,7 @@ void main() {
         pdist = g_pend_dist;
       }
       fin = subgroupBroadcastFirst(fin);
+      susp = subgroupBroadcastFirst(susp);
       plen = subgroupBroadcastFirst(plen);
       if (plen != 0u) {
         pkind = subgroupBroadcastFirst(pkind);
@@ -273,7 +200,7 @@ void main() {
         subgroupMemoryBarrierBuffer();
         subgroupBarrier();
       }
-      if (fin != 0u) break;
+      if (fin != 0u || susp != 0u) break;
     }
 
     if (leader) {
@@ -282,11 +209,19 @@ void main() {
       r.out_size = s.total;
       r.in_consumed = br_consumed();
       r.detail = s.detail;
-      if (r.status == VBR_DEC_OK && r.in_consumed < job.in_size) {
+      if (susp != 0u) {
+        // Budget used up: save the job and stop taking work in this dispatch.
+        dec_save(slice);
+        control.data[resume_word] = i;
+        atomicAdd(control.data[1], 1u);
+        r.status = VBR_DEC_IN_PROGRESS;
+        r.detail = 0u;
+      } else if (r.status == VBR_DEC_OK && r.in_consumed < job.in_size) {
         r.status = VBR_DEC_ERR_TRAILING_DATA;
         r.detail = job.in_size - r.in_consumed;
       }
       results.results[job_idx] = r;
     }
+    if (susp != 0u) break;
   }
 }

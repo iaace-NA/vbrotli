@@ -1,0 +1,80 @@
+// q10/q11 optimal parse: seam rule (src/common/vbr_zopfli_abi.h). One thread per tile boundary
+// t in [0, tiles): join[t] = (x_t, y_t). x_t = last position in [T*t - W, T*t] on both tile
+// t-1's path (main; T*t is its forced end) and tile t's path (warm; main at T*t); y_t = x_t.
+// Without a common node: x_t = T*t, y_t = first node of tile t's path in (T*t, b_t]; the gap
+// [T*t, y_t) is a truncated copy of tile t's crossing edge (backward copy, >= 4 bytes) or
+// literals. join[t] = (x_t, y_t, gap info, gap dist); join[0] = 0.
+// Push constants (32 bytes): vbr::ZopfliSeamPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_shared.h"
+#include "vbr_zopfli_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ZpU2RO {
+  uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer ZpU4WO {
+  uvec4 v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t main_in;
+  uint64_t warm_in;
+  uint64_t join;
+  uint n;
+  uint tiles;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  const uint t = gl_GlobalInvocationID.x;
+  if (t >= pc.tiles) return;
+  ZpU4WO jo = ZpU4WO(pc.join);
+  if (t == 0u) {
+    jo.v[0] = uvec4(0u);
+    return;
+  }
+  ZpU2RO mi = ZpU2RO(pc.main_in);
+  ZpU2RO wi = ZpU2RO(pc.warm_in);
+  const uint Tt = t * VBR_ZP_TILE;
+  const uint lo = Tt - VBR_ZP_WARM;
+  // p == Tt: tile t-1 always has its end node there.
+  if ((mi.v[Tt].x & VBR_ZP_NODE) != 0u) {
+    jo.v[t] = uvec4(Tt, Tt, 0u, 0u);
+    return;
+  }
+  for (uint p = Tt; p > lo;) {
+    --p;
+    if ((mi.v[p].x & VBR_ZP_NODE) != 0u && (wi.v[t * VBR_ZP_WARM + (p - lo)].x & VBR_ZP_NODE) != 0u) {
+      jo.v[t] = uvec4(p, p, 0u, 0u);
+      return;
+    }
+  }
+  const uint b = min(pc.n, Tt + VBR_ZP_TILE);
+  uint y = b;
+  for (uint p = Tt + 1u; p < b; ++p) {
+    if ((mi.v[p].x & VBR_ZP_NODE) != 0u) {
+      y = p;
+      break;
+    }
+  }
+  // tile t's crossing edge starts at its last warm node s (the root lo is always a node)
+  uvec2 cross = uvec2(0u);
+  for (uint p = Tt; p > lo;) {
+    --p;
+    const uvec2 e = wi.v[t * VBR_ZP_WARM + (p - lo)];
+    if ((e.x & VBR_ZP_NODE) != 0u) {
+      cross = e;
+      break;
+    }
+  }
+  uvec2 gap = uvec2(0u);
+  if (vbr_zp_is_copy(cross.x) && ((cross.x >> 16u) & 0xFu) != VBR_ZP_CAND_DICT &&
+      y - Tt >= VBR_ZP_MIN_LEN) {
+    gap = uvec2((cross.x & 0xFFFF0000u) | (y - Tt), cross.y);
+  }
+  jo.v[t] = uvec4(Tt, y, gap);
+}

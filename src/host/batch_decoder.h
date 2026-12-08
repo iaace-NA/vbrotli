@@ -12,8 +12,12 @@
 //   - the DecodeTables struct (uploaded once at construction),
 //   - the scratch arena (worker_count * VBR_DEC_SCRATCH_BYTES).
 //
-// Exactly one dispatch of `worker_count` workgroups runs with DecodePush push
-// constants; results and each stream's out_size bytes are then downloaded.
+// Dispatches of `worker_count` workgroups run with DecodePush push constants,
+// each as its own queue submission, until every job is finished: every worker
+// has `budget` work units per dispatch (vbr_decode_abi.h "Control words"; a
+// long stream is suspended and resumed in the next dispatch, bit-identically),
+// so no single GPU job runs long enough to trip the amdgpu compute-ring
+// timeout. Results and each stream's out_size bytes are then downloaded.
 // Throws std::runtime_error / VulkanError on any failure.
 #pragma once
 
@@ -42,12 +46,20 @@ struct BatchStats {
   double gpu_ms = 0.0;
   double download_ms = 0.0;
   uint32_t worker_count = 0;
+  uint32_t dispatches = 0;      // submissions needed to finish every job
+  double max_dispatch_ms = 0.0; // longest single submission (host wall clock)
   uint64_t in_bytes = 0;   // sum of compressed sizes
   uint64_t out_bytes = 0;  // sum of result.out_size
 };
 
 class BatchDecoder {
  public:
+  // Default per-dispatch work budget (units ~ one literal, see dec_driver.glsl). Measured on the
+  // RX 9060 XT (RADV): 0.1-0.7 us of GPU time per unit depending on the stream, i.e. at most
+  // ~190 ms per dispatch (typically 30-90 ms), far below the amdgpu compute-ring timeout even
+  // when other processes share the GPU.
+  static constexpr uint32_t kDefaultBudget = 1u << 18;
+
   // spirv: path of the decoder shader (default shader_path("parse_subgroup.spv")).
   // tables: device addresses of the read-only tables (filled by the caller; the
   //   buffers they point at must outlive this BatchDecoder).
@@ -55,8 +67,10 @@ class BatchDecoder {
   //   Either way the pipeline gets requiredSubgroupSize = local_size_x = that size
   //   (specialization constant 0; the shader declares layout(local_size_x_id = 0)),
   //   so every workgroup is exactly one subgroup.
+  // budget: work units per worker per dispatch (0 = kDefaultBudget).
   BatchDecoder(Context& ctx, const DecodeTables& tables, std::string spirv = {},
-               uint32_t subgroup_size = 0, uint32_t max_workers = 0 /*0 = auto*/);
+               uint32_t subgroup_size = 0, uint32_t max_workers = 0 /*0 = auto*/,
+               uint32_t budget = 0);
   ~BatchDecoder();
 
   BatchDecoder(const BatchDecoder&) = delete;
@@ -75,6 +89,7 @@ class BatchDecoder {
   std::string spirv_;
   uint32_t subgroup_size_;
   uint32_t max_workers_;
+  uint32_t budget_;
 
   Pipeline pipeline_{};
   // Device buffers (contents undefined between calls unless noted):
@@ -86,7 +101,7 @@ class BatchDecoder {
   // Host-visible (persistently mapped) control buffers:
   Buffer jobs_buf_;     // DecodeJob[job_count]
   Buffer order_buf_;    // uint32[job_count]
-  Buffer counter_buf_;  // uint32 work counter, zeroed before each dispatch
+  Buffer counter_buf_;  // control words (vbr_decode_abi.h): counter, suspended, resume slots
 
   // Upper bound on workers: min(1024, device_local/4 / VBR_DEC_SCRATCH_BYTES).
   uint32_t auto_worker_count() const;

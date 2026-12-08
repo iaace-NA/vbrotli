@@ -20,6 +20,12 @@ namespace vbr {
 #define VBR_DEC_ERR_OUTPUT_OVERFLOW 3u  // decoded size would exceed out_capacity
 #define VBR_DEC_ERR_SCRATCH 4u          // per-worker scratch arena exhausted (bug: bound must prevent it)
 #define VBR_DEC_ERR_TRAILING_DATA 5u    // bytes remain after the ISLAST meta-block (libbrotli oracle rejects)
+// Not a final status: the job used up its worker's per-dispatch work budget (DecodePush.budget) and
+// its state is saved in that worker's scratch slice; out_size / in_consumed report the progress so
+// far. The host must dispatch again (same push constants, same worker_count, control words kept)
+// until no result is IN_PROGRESS / NOT_RUN; see "Control words" below. Never produced by the CPU
+// reference decoder.
+#define VBR_DEC_IN_PROGRESS 6u
 #define VBR_DEC_ERR_NOT_RUN 0xFFFFFFFFu // host initialises results with this
 
 // ---- Per-worker scratch arena -------------------------------------------------------------------
@@ -64,23 +70,42 @@ struct DecodeTables {
 
 // Push constants of parse_subgroup.comp (<= 128 bytes).
 // Persistent workers: the host dispatches `worker_count` workgroups (one subgroup each); each worker
-// repeatedly takes the next index i = atomicAdd(counter, 1) and decodes job order[i] until i >= job_count.
+// repeatedly takes the next index i = atomicAdd(control[0], 1) and decodes job order[i] until
+// i >= job_count.
+//
+// Control words (uint32, at counter_addr; VBR_DEC_CONTROL_WORDS(worker_count) of them):
+//   [0]      work counter (next queue position). Zeroed by the host before the FIRST dispatch of a
+//            decode only; it keeps counting across the dispatches of that decode.
+//   [1]      number of workers that suspended a job in this dispatch. Zeroed by the host before
+//            EVERY dispatch.
+//   [2 + w]  resume slot of worker w: queue position i of the job worker w suspended, or
+//            VBR_DEC_NO_RESUME. Set to VBR_DEC_NO_RESUME by the host before the first dispatch.
+// A worker first resumes the job in its resume slot (if any), then takes new jobs. Every worker
+// has `budget` work units per dispatch (see dec_driver.glsl; roughly one unit per literal); a job
+// that runs out is suspended (VBR_DEC_IN_PROGRESS) and that worker takes no further job in this
+// dispatch. The decode is complete when, after a dispatch, control[1] == 0 and
+// control[0] >= job_count. Each dispatch must be a separate queue submission (the point is to
+// keep every GPU job short).
+#define VBR_DEC_NO_RESUME 0xFFFFFFFFu
+#define VBR_DEC_CONTROL_WORDS(workers) (2u + (workers))
 struct DecodePush {
   uint64_t jobs_addr;     // DecodeJob[job_count]
   uint64_t results_addr;  // DecodeResult[job_count]
   uint64_t order_addr;    // uint32[job_count] job indices, largest in_size first
   uint64_t scratch_addr;  // worker_count * VBR_DEC_SCRATCH_BYTES
   uint64_t tables_addr;   // DecodeTables
-  uint64_t counter_addr;  // uint32 work counter, zeroed by the host before dispatch
+  uint64_t counter_addr;  // control words (see above)
   uint32_t job_count;
   uint32_t worker_count;
-};  // 56 bytes
+  uint32_t budget;        // work units per worker per dispatch (>= 1; UINT32_MAX ~ unlimited)
+  uint32_t pad0;
+};  // 64 bytes
 
 #ifdef __cplusplus
 static_assert(sizeof(DecodeJob) == 32);
 static_assert(sizeof(DecodeResult) == 16);
 static_assert(sizeof(DecodeTables) == 48);
-static_assert(sizeof(DecodePush) == 56);
+static_assert(sizeof(DecodePush) == 64);
 }  // namespace vbr
 #endif
 

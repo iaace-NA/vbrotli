@@ -1,0 +1,437 @@
+// Milestone 2, Pass 1 (PLAN.md §4 Tier 2): RFC 7932 bitstream -> BrotliToken[] + LiteralBuf,
+// one subgroup per stream. Pass 2 (vbr::Materializer) expands the tokens in parallel.
+//
+// Same decoder as parse_subgroup.comp (the dec_*.glsl port of src/refdec, compiled with
+// VBR_DEC_TOKENS): identical bit parsing, checks and DecodeResult for every stream (valid or
+// corrupted), same persistent-worker / resumable-dispatch protocol (vbr_decode_abi.h "Control
+// words", dec_driver.glsl). Only the output sinks differ:
+//   - literals -> this stream's LiteralBuf region; uncompressed meta-blocks -> literal runs
+//     (cooperative copy of the input bytes into LiteralBuf); metadata -> nothing;
+//   - back-reference -> token {pending literals, copy_len, dist} (split into <= 65535 pieces);
+//   - dictionary word -> token {pending literals, transformed length, (1<<31)|transform<<24|
+//     word_len<<16|word_idx}; the transformed word is ALSO written to out[] inline (cheap,
+//     sequential), where Pass 2 rewrites the same bytes;
+//   - literal runs longer than 65535 become literal-only tokens; every token covers >= 1 byte.
+// At the end of the stream (any status) the pending literal run is flushed and filler
+// literal-only tokens (reading the zeroed 64 KiB filler area of LiteralBuf) extend the stream's
+// output to region_size (= out_capacity rounded up to the 4 KiB materializer tile), so the host
+// can materialize every stream of a batch as ONE concatenated token stream with a known size.
+// Tokens carry the STREAM-LOCAL out_offset (the materializer overwrites it with the global one)
+// and the GLOBAL LiteralBuf offset.
+//
+// The literal context (p1, p2 = previous two OUTPUT bytes) after a back-reference
+// -------------------------------------------------------------------------------
+// Copies are never materialized here. Literal / dictionary / uncompressed bytes are known when
+// produced (g_p1 / g_p2 in dec_globals.glsl); a back-reference makes both unknown. When the next
+// literal's context actually needs an unknown byte (non-trivial literal context map; p2 only for
+// the UTF8 / Signed modes), the leader yields and the whole subgroup resolves out[q] for
+// q = total - 1 (and / or total - 2) by chasing the copy chain through the emitted tokens
+// (chase_pair below; both positions are walked together, one token lookup serving every pending
+// position inside that token, and the first step out of the copy that just ended uses the
+// leader's copy of that token, g_last_tok, without a load):
+//   1. 32-byte block index: g_blk[q >> 5].x = the token containing byte 32 * (q >> 5) (written by
+//      the leader with every token). Every token covers >= 1 byte, so the token containing q is
+//      one of the next 32 tokens: the lanes probe them in one round (ballot of out_offset <= q,
+//      highest such lane holds the token, shuffled to all lanes).
+//   2. Literal part -> LiteralBuf byte; dictionary part -> out[q] (written inline); copy part with
+//      distance d at copy byte kc -> q' = o + ll - d + (kc % d): out[q] == out[q'] (out[p] ==
+//      out[p - d] for every byte of the copy; the `% d` folds an overlapping RLE copy to its first
+//      period). Repeat with q'.
+//   3. Memo (g_blk[b].y bit k = out[32 b + k] is final in out[]): every copy position visited by
+//      a chase gets the resolved byte written to out[] and its bit set, and a chase stops at the
+//      first memoized position. Pass 2 later writes the same values.
+// Termination / cost: q' < o + ll, so q' is either in the literal part of the same token (the next
+// step ends the chase) or in a strictly earlier token; a chase therefore takes at most (number of
+// tokens emitted) + 1 steps, and each step is O(1) (one block-index load + one probe round of
+// ceil(32 / lanes) loads). With the memo every copy position is a non-final step of at most ONE
+// chase (afterwards it is memoized), so the total chase work of a stream is O(output size) even
+// for adversarial chains (up to VBR_DEC_MEMO_WORDS / 2 positions per chain and chase are
+// memoized; a longer single chase memoizes its first 32768 positions only). The loop additionally
+// stops after 2 * ntok + 4 steps (unreachable). Chase steps are charged to the dispatch work
+// budget (8 units each), so chase-heavy streams also stay within the per-dispatch time bound.
+//
+// Push constants (72 bytes, mirror: Tier2Push in src/host/tier2_decoder.cpp).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define VBR_DEC_TOKENS 1
+
+#include "vbr_decode_abi.h"
+#include "vbr_shared.h"
+#include "rfc7932_consts.h"
+#include "../../refdec/refdec_layout.h"
+#include "../../refdec/refdec_state.h"
+
+#include "dec_globals.glsl"
+#include "dec_huffman.glsl"
+#include "dec_metablock.glsl"
+#include "dec_commands.glsl"
+#include "dec_driver.glsl"
+
+layout(local_size_x_id = 0, local_size_x = 32) in;
+
+// Mirrors vbr::Tier2Job (tier2_decoder.cpp), 64 bytes.
+struct Tier2Job {
+  uint64_t in_addr;    // compressed stream (DecodeJob conventions)
+  uint64_t out_addr;   // this stream's output region (dictionary bytes + chase memo written here)
+  uint64_t tok_addr;   // BrotliToken[tok_cap], zeroed by the host
+  uint64_t blk_addr;   // uvec2[out_capacity / 32 + 1], zeroed by the host
+  uint in_size;
+  uint out_capacity;
+  uint tok_cap;
+  uint region_size;    // output region (filler target), >= out_capacity
+  uint lit_base;       // global LiteralBuf offset of this stream's out_capacity-byte region
+  uint filler_lit;     // global LiteralBuf offset of the 64 KiB filler area
+  uint pad0;
+  uint pad1;
+};
+// Mirrors vbr::Tier2Result, 48 bytes.
+struct Tier2Result {
+  uint status;
+  uint out_size;
+  uint in_consumed;
+  uint detail;
+  uint tokens;        // real tokens (stream bytes [0, out_size))
+  uint tokens_total;  // + filler tokens
+  uint literals;
+  uint chases;
+  uint hops;          // total chase steps
+  uint max_hops;      // longest chase
+  uint pad0;
+  uint pad1;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf {
+  uint data[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer JobBuf {
+  Tier2Job jobs[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer OrderBuf {
+  uint indices[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer ResultBuf {
+  Tier2Result results[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer TablesBuf {
+  DecodeTables t;
+};
+
+layout(push_constant) uniform Push {
+  uint64_t jobs_addr;
+  uint64_t results_addr;
+  uint64_t order_addr;
+  uint64_t scratch_addr;
+  uint64_t tables_addr;
+  uint64_t counter_addr;  // control words (vbr_decode_abi.h)
+  uint64_t lit_addr;      // global LiteralBuf
+  uint job_count;
+  uint worker_count;
+  uint budget;
+  uint pad0;
+} push;
+
+uint g_lanes;
+uint g_rank;
+
+#define MEMO_HALF (VBR_DEC_MEMO_WORDS / 2u)  // memo list of position a | position b
+
+// Token containing q: the last of tokens j0 .. j0 + 31 with out_offset <= q (one probe round of
+// ceil(32 / lanes) loads; every token covers >= 1 byte, so it is among those 32).
+uvec4 find_token(uint q, uint j0, uint ntok) {
+  uvec4 tk = uvec4(0xFFFFFFFFu);
+  for (uint base = 0u; base < 32u; base += g_lanes) {
+    uint m = base + g_rank;
+    uint j = j0 + m;
+    bool ok = m < 32u && j < ntok;
+    uvec4 t = ok ? g_tok.t[j] : uvec4(0xFFFFFFFFu);
+    bool pred = ok && t.x <= q;
+    uvec4 bal = subgroupBallot(pred);
+    uint cnt = subgroupBallotBitCount(bal);
+    if (cnt != 0u) tk = subgroupShuffle(t, subgroupBallotFindMSB(bal));
+    if (cnt < g_lanes) break;  // the prefix of tokens starting <= q ended in this round
+  }
+  return tk;
+}
+
+// One chase step of position q (pending) against token tk, if q lies in tk: a literal or
+// dictionary byte ends the chase (v), a copy byte is recorded in the memo list and moves q to its
+// source (see the header). Returns true if q was in tk.
+bool chase_advance(inout uint q, inout bool pending, inout uint v, inout uint nmemo, uint memo_base,
+                   uvec4 tk) {
+  uint o = tk.x;
+  uint ll = tk.z & 0xFFFFu;
+  uint cl = tk.z >> 16;
+  uint d = tk.w;
+  if (!pending || o == 0xFFFFFFFFu || q < o || q - o >= ll + cl) return false;
+  uint kk = q - o;
+  if (kk < ll) {
+    v = uint(g_lit.b[tk.y + kk]);
+    pending = false;
+  } else if ((d & 0x80000000u) != 0u || d == 0u) {
+    v = out_at(q);  // dictionary byte (written inline); d == 0 is an unreachable guard
+    pending = false;
+  } else {
+    if (nmemo < MEMO_HALF && g_rank == 0u) g_scr.w[VBR_DEC_MEMO_OFF + memo_base + nmemo] = q;
+    nmemo += 1u;
+    q = o + ll - d + ((kk - ll) % d);
+  }
+  return true;
+}
+
+void memo_store(uint memo_base, uint nmemo, uint v) {
+  uint nm = min(nmemo, MEMO_HALF);
+  for (uint k = g_rank; k < nm; k += g_lanes) {
+    uint p = g_scr.w[VBR_DEC_MEMO_OFF + memo_base + k];
+    if (p < s.out_capacity) {
+      g_out.b[p] = uint8_t(v);
+      atomicOr(g_blk.e[p >> 5].y, 1u << (p & 31u));
+    }
+  }
+}
+
+// Resolves out[qa] (mask bit 0) and out[qb] (mask bit 1), qa / qb < total, every byte before the
+// pending literal run being covered by emitted tokens. Called by the whole subgroup with uniform
+// arguments; returns the same values on every lane. Both chains are walked together: each step
+// finds the token of one pending position (the `cache` token = the last emitted token first, so
+// the step out of the copy that just ended needs no load) and advances every pending position
+// lying in that token, so p1 / p2 share their steps while their chains run side by side.
+uvec2 chase_pair(uint qa, uint qb, uint mask, uint ntok, uvec4 cache) {
+  bool pa = (mask & 1u) != 0u;
+  bool pb = (mask & 2u) != 0u;
+  uint va = 0u, vb = 0u, na = 0u, nb = 0u;
+  uint steps = 0u;
+  const uint limit = 2u * ntok + 4u;  // unreachable bound (each chain: <= ntok + 1 steps)
+  for (uint it = 0u; it < limit; ++it) {
+    if (pa) {
+      uvec2 be = g_blk.e[qa >> 5];
+      if (((be.y >> (qa & 31u)) & 1u) != 0u) {  // memoized
+        va = out_at(qa);
+        pa = false;
+      } else if (!(qa >= cache.x && cache.x != 0xFFFFFFFFu &&
+                   qa - cache.x < (cache.z & 0xFFFFu) + (cache.z >> 16))) {
+        cache = find_token(qa, be.x, ntok);
+      }
+    }
+    if (!pa && pb) {
+      uvec2 be = g_blk.e[qb >> 5];
+      if (((be.y >> (qb & 31u)) & 1u) != 0u) {
+        vb = out_at(qb);
+        pb = false;
+      } else if (!(qb >= cache.x && cache.x != 0xFFFFFFFFu &&
+                   qb - cache.x < (cache.z & 0xFFFFu) + (cache.z >> 16))) {
+        cache = find_token(qb, be.x, ntok);
+      }
+    }
+    if (!pa && !pb) break;
+    steps += 1u;
+    bool moved = chase_advance(qa, pa, va, na, 0u, cache);
+    moved = chase_advance(qb, pb, vb, nb, MEMO_HALF, cache) || moved;
+    if (!moved) break;  // unreachable guard (find_token always returns q's token)
+  }
+  // Memoize every copy position of both chains.
+  if (na + nb != 0u) {
+    subgroupMemoryBarrierBuffer();
+    subgroupBarrier();
+    memo_store(0u, na, va);
+    memo_store(MEMO_HALF, nb, vb);
+  }
+  g_st_chases += 1u;
+  g_st_hops += steps;
+  g_st_max_hops = max(g_st_max_hops, steps);
+  return uvec2(va, vb);
+}
+
+void main() {
+  if (gl_SubgroupID != 0u) return;
+  if (gl_WorkGroupID.x >= push.worker_count) return;
+
+  const uvec4 live = subgroupBallot(true);
+  g_lanes = subgroupBallotBitCount(live);
+  g_rank = subgroupBallotExclusiveBitCount(live);
+  const uint lanes = g_lanes;
+  const uint rank = g_rank;
+  const bool leader = subgroupElect();
+
+  JobBuf jobs = JobBuf(push.jobs_addr);
+  OrderBuf order = OrderBuf(push.order_addr);
+  ResultBuf results = ResultBuf(push.results_addr);
+  U32Buf control = U32Buf(push.counter_addr);
+  const DecodeTables tables = TablesBuf(push.tables_addr).t;
+
+  const uint64_t slice =
+      push.scratch_addr + uint64_t(gl_WorkGroupID.x) * uint64_t(VBR_DEC_SCRATCH_BYTES);
+  g_scr = DecScrWords(slice);
+  g_pre = DecPrefixLut(tables.prefix_lut_addr);
+  g_dlut = DecDictLut(tables.dict_lut_addr);
+  g_tr = DecTransforms(tables.transforms_addr);
+  g_dict = DecBytes(tables.dict_addr);
+  g_aff = DecBytes(tables.affixes_addr);
+  dec_init_shared(rank, lanes);
+  g_lit = DecLitBytes(push.lit_addr);
+  g_budget = max(push.budget, 1u);
+  const uint resume_word = 2u + gl_WorkGroupID.x;
+
+  for (;;) {
+    uint taken = 0xFFFFFFFFu;
+    uint resumed = 0u;
+    if (leader) {
+      uint slot = control.data[resume_word];
+      if (slot != VBR_DEC_NO_RESUME) {
+        control.data[resume_word] = VBR_DEC_NO_RESUME;
+        taken = slot;
+        resumed = 1u;
+      } else {
+        taken = atomicAdd(control.data[0], 1u);
+      }
+    }
+    const uint i = subgroupBroadcastFirst(taken);
+    resumed = subgroupBroadcastFirst(resumed);
+    if (i >= push.job_count) break;
+
+    // Clamps: see parse_subgroup.comp (lavapipe executes past a uniform break).
+    const uint last = max(push.job_count, 1u) - 1u;
+    const uint job_idx = min(order.indices[min(i, last)], last);
+    const Tier2Job job = jobs.jobs[job_idx];
+    g_in = DecInWords(job.in_addr);
+    g_out = DecOutBytes(job.out_addr);
+    g_tok = DecTokens(job.tok_addr);
+    g_blk = DecBlocks(job.blk_addr);
+    g_tok_cap = job.tok_cap;
+    g_lit_base = job.lit_base;
+    s.out_capacity = job.out_capacity;  // all lanes: chase_pair's memo bound
+
+    if (leader) {
+      if (resumed != 0u) {
+        dec_restore(slice);
+      } else {
+        dec_init(job.in_size, job.out_capacity);
+      }
+    }
+
+    // Leader parses until it finishes, suspends, or yields a cooperative step: an input copy of
+    // an uncompressed meta-block into LiteralBuf, or a p1 / p2 chase.
+    uint susp = 0u;
+    for (;;) {
+      uint fin = 0u;
+      uint pdst = 0u;
+      uint psrc = 0u;
+      uint plen = 0u;
+      uint chase = 0u;
+      uint total = 0u;
+      uint ntok = 0u;
+      if (leader) {
+        g_pend_len = 0u;
+        g_chase = 0u;
+        fin = dec_run() ? 1u : 0u;
+        susp = g_suspend;
+        pdst = g_pend_dst;
+        psrc = g_pend_src;
+        plen = g_pend_len;
+        chase = g_chase;
+        total = s.total;
+        ntok = g_ntok;
+      }
+      fin = subgroupBroadcastFirst(fin);
+      susp = subgroupBroadcastFirst(susp);
+      plen = subgroupBroadcastFirst(plen);
+      chase = subgroupBroadcastFirst(chase);
+      if (plen != 0u || chase != 0u) {
+        // The leader's token / index / LiteralBuf / out writes become visible to all lanes.
+        subgroupMemoryBarrierBuffer();
+        subgroupBarrier();
+      }
+      if (plen != 0u) {
+        pdst = subgroupBroadcastFirst(pdst);
+        psrc = subgroupBroadcastFirst(psrc);
+        const uint lend = job.lit_base + job.out_capacity;
+        const uint lim = pdst < lend ? min(plen, lend - pdst) : 0u;
+        for (uint k = rank; k < lim; k += lanes) g_lit.b[pdst + k] = uint8_t(in_byte(psrc + k));
+        subgroupMemoryBarrierBuffer();
+        subgroupBarrier();
+      }
+      if (chase != 0u) {
+        total = subgroupBroadcastFirst(total);
+        ntok = subgroupBroadcastFirst(ntok);
+        const uint steps0 = g_st_hops;
+        uvec4 cache = uvec4(subgroupBroadcastFirst(g_last_tok.x),
+                            subgroupBroadcastFirst(g_last_tok.y),
+                            subgroupBroadcastFirst(g_last_tok.z),
+                            subgroupBroadcastFirst(g_last_tok.w));
+        uvec2 v = chase_pair(total - 1u, total - 2u, chase, ntok, cache);
+        uint v1 = v.x;
+        uint v2 = v.y;
+        if (leader) {
+          if ((chase & 1u) != 0u) g_p1 = v1;
+          if ((chase & 2u) != 0u) g_p2 = v2;
+          g_pok |= chase;
+          // Work budget: ~8 units per chase step (two dependent loads + a subgroup round).
+          g_budget -= min(g_budget, 4u + 8u * (g_st_hops - steps0));
+        }
+        subgroupMemoryBarrierBuffer();
+        subgroupBarrier();
+      }
+      if (fin != 0u || susp != 0u) break;
+    }
+
+    if (leader) {
+      Tier2Result r;
+      r.status = s.status;
+      r.out_size = s.total;
+      r.in_consumed = br_consumed();
+      r.detail = s.detail;
+      r.tokens = g_ntok;
+      r.tokens_total = g_ntok;
+      r.literals = g_nlit;
+      r.chases = g_st_chases;
+      r.hops = g_st_hops;
+      r.max_hops = g_st_max_hops;
+      r.pad0 = 0u;
+      r.pad1 = 0u;
+      if (susp != 0u) {
+        dec_save(slice);
+        control.data[resume_word] = i;
+        atomicAdd(control.data[1], 1u);
+        r.status = VBR_DEC_IN_PROGRESS;
+        r.detail = 0u;
+      } else {
+        if (r.status == VBR_DEC_OK && r.in_consumed < job.in_size) {
+          r.status = VBR_DEC_ERR_TRAILING_DATA;
+          r.detail = job.in_size - r.in_consumed;
+        }
+        // Flush the pending literal run; the tokens now cover exactly [0, total).
+        if (g_run_lit != 0u) tok_emit(0u, 0u);
+        r.tokens = g_ntok;
+        if (g_tok_o != s.total) {  // bug guard: token coverage must equal the output size
+          r.status = VBR_DEC_ERR_SCRATCH;
+          r.detail = VBR_T2_DETAIL_TOKENS + 1u;
+        }
+        // Filler literal-only tokens up to region_size (no block index needed).
+        uint o = g_tok_o;
+        uint nt = g_ntok;
+        while (o < job.region_size && nt < job.tok_cap) {
+          uint take = min(job.region_size - o, 65535u);
+          g_tok.t[nt] = uvec4(o, job.filler_lit, take, 0u);
+          nt += 1u;
+          o += take;
+        }
+        r.tokens_total = nt;
+        if (o != job.region_size) {
+          r.status = VBR_DEC_ERR_SCRATCH;
+          r.detail = VBR_T2_DETAIL_TOKENS + 2u;
+        }
+      }
+      results.results[job_idx] = r;
+    }
+    if (susp != 0u) break;
+  }
+}

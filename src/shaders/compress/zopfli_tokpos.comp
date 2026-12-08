@@ -1,0 +1,38 @@
+// q10/q11 optimal parse: tokpos[tokidx[p]] = p for every token marker p in [0, n]
+// (tokidx = exclusive scan of the marker flags). Push constants (32 bytes):
+// vbr::ZopfliTokposPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_shared.h"
+#include "vbr_zopfli_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ZpU2RO {
+  uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer ZpU32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer ZpU32WO {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t fin;
+  uint64_t tokidx;
+  uint64_t tokpos;
+  uint n;
+  uint cap;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  const uint p = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u +
+                 gl_LocalInvocationID.x;
+  if (p > pc.n) return;
+  if (!vbr_zp_is_mark(ZpU2RO(pc.fin).v[p].x, p, pc.n)) return;
+  const uint k = ZpU32RO(pc.tokidx).v[p];
+  if (k < pc.cap) ZpU32WO(pc.tokpos).v[k] = p;
+}

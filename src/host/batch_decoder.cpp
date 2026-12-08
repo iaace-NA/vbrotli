@@ -2,10 +2,18 @@
 // contract and vbr_decode_abi.h (src/common) for the on-device structures.
 #include "batch_decoder.h"
 
+#include "../refdec/refdec_layout.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
+
+// dec_driver.glsl keeps a saved-state area (256 words) and the token-mode chase memo list
+// (65536 words) past the refdec layout in every worker's scratch slice.
+static_assert((VBR_SCR_TOTAL_WORDS + 256u + 65536u) * 4u <= VBR_DEC_SCRATCH_BYTES,
+              "decoder save area / memo list do not fit the scratch slice");
+static_assert(VBR_SCR_TOTAL_WORDS % 2u == 0u, "save area must be 8-byte aligned");
 
 namespace vbr {
 namespace {
@@ -27,17 +35,21 @@ void ensure_device_buffer(Context& ctx, Buffer& b, VkDeviceSize need) {
 }
 
 // Same for persistently mapped host-visible buffers.
-void ensure_host_buffer(Context& ctx, Buffer& b, VkDeviceSize need) {
+void ensure_host_buffer(Context& ctx, Buffer& b, VkDeviceSize need, bool readback = false) {
   if (b.buffer != VK_NULL_HANDLE && b.size >= need) return;
   ctx.destroy_buffer(b);
-  b = ctx.create_host_buffer(need);
+  b = ctx.create_host_buffer(need, readback);
 }
 
 }  // namespace
 
 BatchDecoder::BatchDecoder(Context& ctx, const DecodeTables& tables, std::string spirv,
-                           uint32_t subgroup_size, uint32_t max_workers)
-    : ctx_(&ctx), tables_(tables), subgroup_size_(subgroup_size), max_workers_(max_workers) {
+                           uint32_t subgroup_size, uint32_t max_workers, uint32_t budget)
+    : ctx_(&ctx),
+      tables_(tables),
+      subgroup_size_(subgroup_size),
+      max_workers_(max_workers),
+      budget_(budget != 0 ? budget : kDefaultBudget) {
   // `ctx` must outlive this BatchDecoder (buffers/pipeline are created there).
   spirv_ = spirv.empty() ? shader_path("parse_subgroup.spv") : std::move(spirv);
 
@@ -141,7 +153,8 @@ std::vector<BatchOutput> BatchDecoder::decode(std::span<const BatchInput> inputs
                        static_cast<uint64_t>(workers) * static_cast<uint64_t>(VBR_DEC_SCRATCH_BYTES));
   ensure_host_buffer(ctx, jobs_buf_, n * sizeof(DecodeJob));
   ensure_host_buffer(ctx, order_buf_, n * sizeof(uint32_t));
-  ensure_host_buffer(ctx, counter_buf_, sizeof(uint32_t));
+  ensure_host_buffer(ctx, counter_buf_, VBR_DEC_CONTROL_WORDS(workers) * sizeof(uint32_t),
+                     /*readback=*/true);
 
   // --- pack inputs + control data ----------------------------------------------
   std::vector<uint8_t> packed(in_total, 0);  // zero padding included
@@ -170,7 +183,10 @@ std::vector<BatchOutput> BatchDecoder::decode(std::span<const BatchInput> inputs
   ctx.upload(results_buf_, results_init.data(), n * sizeof(DecodeResult));
   std::memcpy(jobs_buf_.mapped, jobs.data(), n * sizeof(DecodeJob));
   std::memcpy(order_buf_.mapped, order.data(), n * sizeof(uint32_t));
-  std::memset(counter_buf_.mapped, 0, sizeof(uint32_t));
+  uint32_t* control = static_cast<uint32_t*>(counter_buf_.mapped);
+  control[0] = 0;
+  control[1] = 0;
+  for (uint32_t w = 0; w < workers; ++w) control[2 + w] = VBR_DEC_NO_RESUME;
   const auto t_upload_end = Clock::now();
 
   // --- one dispatch of `workers` workgroups ------------------------------------
@@ -183,10 +199,26 @@ std::vector<BatchOutput> BatchDecoder::decode(std::span<const BatchInput> inputs
   push.counter_addr = counter_buf_.address;
   push.job_count = static_cast<uint32_t>(n);
   push.worker_count = workers;
+  push.budget = budget_;
 
-  ctx.submit_and_wait([&](VkCommandBuffer cmd) {
-    ctx.cmd_dispatch(cmd, pipeline_, &push, workers);
-  });
+  // One submission per dispatch until no job is suspended and the queue is drained. Progress:
+  // every dispatch either finishes or advances each suspended job by its full budget.
+  uint32_t dispatches = 0;
+  double max_dispatch_ms = 0.0;
+  for (;;) {
+    control[1] = 0;
+    vmaFlushAllocation(ctx.allocator(), counter_buf_.allocation, 0, VK_WHOLE_SIZE);
+    const auto td = Clock::now();
+    ctx.submit_and_wait([&](VkCommandBuffer cmd) {
+      ctx.cmd_dispatch(cmd, pipeline_, &push, workers);
+    });
+    max_dispatch_ms = std::max(max_dispatch_ms, ms_between(td, Clock::now()));
+    ++dispatches;
+    // submit_and_wait waited for the queue (its fence/semaphore wait makes device writes
+    // available); invalidate in case the memory type is not host-coherent.
+    vmaInvalidateAllocation(ctx.allocator(), counter_buf_.allocation, 0, VK_WHOLE_SIZE);
+    if (control[1] == 0 && control[0] >= static_cast<uint32_t>(n)) break;
+  }
   const auto t_gpu_end = Clock::now();
 
   // --- download results + each stream's out_size bytes --------------------------
@@ -228,6 +260,8 @@ std::vector<BatchOutput> BatchDecoder::decode(std::span<const BatchInput> inputs
     stats->gpu_ms = ms_between(t_upload_end, t_gpu_end);
     stats->download_ms = ms_between(t_gpu_end, t_download_end);
     stats->worker_count = workers;
+    stats->dispatches = dispatches;
+    stats->max_dispatch_ms = max_dispatch_ms;
     stats->in_bytes = in_bytes;
     stats->out_bytes = out_bytes;
   }

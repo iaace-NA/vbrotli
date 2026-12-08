@@ -30,11 +30,29 @@ void decode_block_switch(uint t) {
   s.block_type_rb[2u * t + 1u] = block_type;
 }
 
-// Decodes `count` literals (count <= mb_remaining <= out_capacity - total, checked).
-void decode_literals(uint count) {
+// Decodes the remaining g_lit_rem literals of the current command (count <= mb_remaining <=
+// out_capacity - total, checked by the caller). Resumable: every iteration starts with the
+// dispatch work-budget check (g_suspend, see dec_driver.glsl), before anything is consumed.
+//
+// M1 mode: p1 / p2 are re-read from out[] on (re-)entry, exactly as the refdec does once per call
+// (out[] holds every byte produced so far), and literals go to out[].
+// Token mode: literals go to LiteralBuf (lit_push), p1 / p2 come from g_p1 / g_p2. When the
+// context of the next literal needs a byte that is still unknown (it was produced by a
+// back-reference), the loop stops BEFORE reading that literal's symbol (after its block switch, if
+// any, which leaves block_length[0] >= 1 so it is not redone) and requests a chase (g_chase);
+// parse_tokens.comp resolves the bytes with the whole subgroup and the loop resumes here. Trivial
+// context maps never need p1 / p2 (no chase), and the LSB6 / MSB6 modes (0 / 1) never need p2:
+// their p2 half of context_lut is all zero.
+void decode_literals() {
+#ifndef VBR_DEC_TOKENS
   uint p1 = s.total >= 1u ? out_at(s.total - 1u) : 0u;
   uint p2 = s.total >= 2u ? out_at(s.total - 2u) : 0u;
-  for (uint k = 0u; k < count; ++k) {
+#endif
+  while (g_lit_rem != 0u) {
+    if (g_budget == 0u) {
+      g_suspend = 1u;
+      return;
+    }
     if (s.block_length[0] == 0u) {
       decode_block_switch(0u);
       if (s.status != VBR_DEC_OK) return;
@@ -42,17 +60,32 @@ void decode_literals(uint count) {
     }
     uint tree = s.lit_tree;
     if (s.lit_trivial == 0u) {
-      uint context = uint(g_pre.lut.context_lut[s.lit_lut_off + p1]) |
-                     uint(g_pre.lut.context_lut[s.lit_lut_off + 256u + p2]);
-      tree = scr(VBR_SCR_OFF_HTREE_LIT + scr(s.lit_cmap_off + context));
+#ifdef VBR_DEC_TOKENS
+      uint need = (s.lit_lut_off >> 9) >= 2u ? 3u : 1u;
+      uint missing = need & ~g_pok;
+      if (missing != 0u) {
+        g_chase = missing;
+        return;
+      }
+      uint p1 = g_p1;
+      uint p2 = (need & 2u) != 0u ? g_p2 : 0u;
+#endif
+      uint context = lds_context(s.lit_lut_off, p1, p2);
+      tree = lit_tree_of_context(context);
     }
     uint literal = read_symbol(tree);
     if (s.status != VBR_DEC_OK) return;
+#ifdef VBR_DEC_TOKENS
+    lit_push(literal);
+#else
     out_set(s.total, literal);
-    s.total += 1u;
     p2 = p1;
     p1 = literal;
+#endif
+    s.total += 1u;
     s.block_length[0] -= 1u;
+    g_lit_rem -= 1u;
+    g_budget -= 1u;
   }
 }
 
@@ -182,10 +215,27 @@ void copy_dictionary_word(uint max_distance) {
     }
   }
   for (uint k = 0u; k < te_suffix_len; ++k) out_set(wend + k, uint(g_aff.b[te_suffix_off + k]));
+#ifdef VBR_DEC_TOKENS
+  // The word stays in out[] (Pass 2 rewrites the same bytes from the static tables): chases read
+  // dictionary bytes there. One token (pending literals + word); an empty word emits nothing.
+  if (n != 0u) {
+    tok_emit(n, 0x80000000u | (transform_idx << 24) | (word_len << 16) | word_idx);
+    uint last = out_at(o + n - 1u);
+    if (n >= 2u) {
+      g_p2 = out_at(o + n - 2u);
+      g_pok = 3u;
+    } else {
+      g_p2 = g_p1;
+      g_pok = ((g_pok & 1u) << 1) | 1u;
+    }
+    g_p1 = last;
+  }
+#endif
   s.total += n;
   s.mb_remaining -= n;
 }
 
+#ifndef VBR_DEC_TOKENS
 // LZ77 back-reference: distance <= min(total, window - 16). The byte copy is deferred to the
 // whole subgroup (DEC_PEND_BACKREF); the state is updated exactly as in the refdec. (Measured:
 // even 2..16-byte copies are faster as one cooperative round than as serial loads on the leader.)
@@ -205,44 +255,95 @@ void copy_back_reference() {
   g_pend_len = len;
   g_pend_dist = s.distance;
   s.total += len;
+  g_budget -= min(g_budget, 8u + (len >> 6));
 }
+#else   // VBR_DEC_TOKENS
+// Token mode: the back-reference becomes token(s) {pending literals, len, distance}; nothing is
+// copied. Lengths > 65535 are split into several tokens with the same distance (each piece's
+// distance still reaches only bytes produced before it). Both context bytes become unknown.
+void copy_back_reference() {
+  uint len = s.copy_length;
+  if (len > s.mb_remaining) {
+    fail_format(VBR_REFDEC_DETAIL_FORMAT_BLOCK_LENGTH);
+    return;
+  }
+  s.dist_rb[s.dist_rb_idx & 3u] = s.distance;
+  s.dist_rb_idx += 1u;
+  s.mb_remaining -= len;
+  uint rem = len;
+  while (rem != 0u) {  // len >= 2 (insert&copy lengths start at 2)
+    uint piece = min(rem, 65535u);
+    tok_emit(piece, s.distance);
+    rem -= piece;
+  }
+  g_pok = 0u;
+  s.total += len;
+  g_budget -= min(g_budget, 8u + (len >> 6));
+}
+#endif  // VBR_DEC_TOKENS
 
 // libbrotli ProcessCommandsInternal: insert&copy commands until MLEN bytes are produced.
-// Resumable: returns after every back-reference (g_pend_len != 0) so the subgroup can perform
-// the copy; calling it again continues with the next command (all loop state is in `s`).
+// Resumable (all loop state is in `s`, g_cmd_stage and g_lit_rem): returns
+//   - after every back-reference in M1 mode (g_pend_len != 0) so the subgroup performs the copy,
+//   - inside the literal loop in token mode when a chase is needed (g_chase != 0),
+//   - at a command boundary or inside the literal loop when the dispatch work budget is used up
+//     (g_suspend != 0; the state is then saved and the job continues in the next dispatch);
+// calling it again continues exactly where it stopped. Same reads / checks / order as the refdec.
 void process_commands() {
-  while (s.status == VBR_DEC_OK && s.mb_remaining != 0u) {
-    if (s.block_length[1] == 0u) {
-      decode_block_switch(1u);
-      if (s.status != VBR_DEC_OK) return;
-      s.cmd_tree = scr(VBR_SCR_OFF_HTREE_CMD + s.block_type_rb[3]);
-    }
-    uint cmd_code = read_symbol(s.cmd_tree);
+  for (;;) {
     if (s.status != VBR_DEC_OK) return;
-    uint cmd_insert_extra = uint(g_pre.lut.cmd[cmd_code].insert_extra);
-    uint cmd_copy_extra = uint(g_pre.lut.cmd[cmd_code].copy_extra);
-    uint cmd_dist_code = uint(g_pre.lut.cmd[cmd_code].dist_code);
-    uint cmd_context = uint(g_pre.lut.cmd[cmd_code].context);
-    uint cmd_insert_off = uint(g_pre.lut.cmd[cmd_code].insert_off);
-    uint cmd_copy_off = uint(g_pre.lut.cmd[cmd_code].copy_off);
-    uint insert_len = cmd_insert_off + br_read(cmd_insert_extra);
-    s.copy_length = cmd_copy_off + br_read(cmd_copy_extra);
-    if (s.status != VBR_DEC_OK) return;
-    s.dist_context = cmd_context;
-    s.block_length[1] -= 1u;
-
-    if (insert_len != 0u) {
-      if (insert_len > s.mb_remaining) {
-        fail_format(VBR_REFDEC_DETAIL_FORMAT_BLOCK_LENGTH);
+    if (g_cmd_stage == DEC_CMD_READ) {
+      if (s.mb_remaining == 0u) return;
+      if (g_budget == 0u) {
+        g_suspend = 1u;
         return;
       }
-      s.mb_remaining -= insert_len;
-      decode_literals(insert_len);
+      if (s.block_length[1] == 0u) {
+        decode_block_switch(1u);
+        if (s.status != VBR_DEC_OK) return;
+        s.cmd_tree = scr(VBR_SCR_OFF_HTREE_CMD + s.block_type_rb[3]);
+      }
+      uint cmd_code = read_symbol(s.cmd_tree);
       if (s.status != VBR_DEC_OK) return;
-      if (s.mb_remaining == 0u) return;  // the meta-block ends after the literals
+      uint cmd_insert_extra = uint(g_pre.lut.cmd[cmd_code].insert_extra);
+      uint cmd_copy_extra = uint(g_pre.lut.cmd[cmd_code].copy_extra);
+      uint cmd_dist_code = uint(g_pre.lut.cmd[cmd_code].dist_code);
+      uint cmd_context = uint(g_pre.lut.cmd[cmd_code].context);
+      uint cmd_insert_off = uint(g_pre.lut.cmd[cmd_code].insert_off);
+      uint cmd_copy_off = uint(g_pre.lut.cmd[cmd_code].copy_off);
+      uint insert_len = cmd_insert_off + br_read(cmd_insert_extra);
+      s.copy_length = cmd_copy_off + br_read(cmd_copy_extra);
+      if (s.status != VBR_DEC_OK) return;
+      s.dist_context = cmd_context;
+      s.block_length[1] -= 1u;
+      g_budget -= min(g_budget, 2u);
+      // Bit 2 of g_cmd_stage carries "explicit distance code" across a yield in the literals.
+      uint dist_flag = cmd_dist_code == 0u ? 0u : 4u;
+      g_cmd_stage = DEC_CMD_COPY | dist_flag;
+      if (insert_len != 0u) {
+        if (insert_len > s.mb_remaining) {
+          fail_format(VBR_REFDEC_DETAIL_FORMAT_BLOCK_LENGTH);
+          return;
+        }
+        s.mb_remaining -= insert_len;
+        g_lit_rem = insert_len;
+        g_cmd_stage = DEC_CMD_LITS | dist_flag;
+      }
     }
-
-    if (cmd_dist_code == 0u) {
+    if ((g_cmd_stage & 3u) == DEC_CMD_LITS) {
+      decode_literals();
+      if (s.status != VBR_DEC_OK) return;
+      if (g_lit_rem != 0u) return;  // yield (chase / budget), resumed in the literal loop
+      if (s.mb_remaining == 0u) {   // the meta-block ends after the literals
+        g_cmd_stage = DEC_CMD_READ;
+        return;
+      }
+      g_cmd_stage = DEC_CMD_COPY | (g_cmd_stage & 4u);
+    }
+    // DEC_CMD_COPY
+    bool explicit_dist = (g_cmd_stage & 4u) != 0u;
+    g_cmd_stage = DEC_CMD_READ;
+    if (!explicit_dist) {
       // Implicit distance code 0: reuse the last distance without pushing it.
       s.dist_context = 1u;
       s.dist_rb_idx -= 1u;
@@ -262,7 +363,9 @@ void process_commands() {
       copy_dictionary_word(max_distance);
     } else {
       copy_back_reference();
+#ifndef VBR_DEC_TOKENS
       if (g_pend_len != 0u) return;  // yield: the subgroup performs the copy
+#endif
     }
   }
 }

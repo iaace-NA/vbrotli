@@ -1,0 +1,62 @@
+// q10/q11 optimal parse: final path edge per position p in [0, n] (src/common/vbr_zopfli_abi.h):
+//   t = p / T; p >= x_{t+1} -> tile t+1's warm-up path; T*t <= p < y_t -> seam gap (copy at
+//   T*t + interior, or literals); else main[p].
+// Writes fin[p] = (info, dist), mark[p] (token marker flag) and litf[p] (literal node flag);
+// fin[n] = 0, mark[n] = 1, litf[n] = 0.
+// Push constants (56 bytes): vbr::ZopfliFinalPush.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "vbr_shared.h"
+#include "vbr_zopfli_abi.h"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ZpU2RO {
+  uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer ZpU2WO {
+  uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ZpU4RO {
+  uvec4 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer ZpU32WO {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t main_in;
+  uint64_t warm_in;
+  uint64_t join;
+  uint64_t fin;
+  uint64_t mark;
+  uint64_t litf;
+  uint n;
+  uint tiles;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main() {
+  const uint p = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u +
+                 gl_LocalInvocationID.x;
+  if (p > pc.n) return;
+  uvec2 e = uvec2(0u);
+  if (p < pc.n) {
+    ZpU4RO jo = ZpU4RO(pc.join);
+    const uint t = p / VBR_ZP_TILE;
+    if (t + 1u < pc.tiles && p >= jo.v[t + 1u].x) {
+      const uint lo = (t + 1u) * VBR_ZP_TILE - VBR_ZP_WARM;
+      e = ZpU2RO(pc.warm_in).v[(t + 1u) * VBR_ZP_WARM + (p - lo)];
+    } else if (t >= 1u && p < jo.v[t].y) {
+      const uvec4 j = jo.v[t];
+      if (j.z == 0u) e = uvec2(VBR_ZP_LIT_INFO, 0u);
+      else if (p == t * VBR_ZP_TILE) e = j.zw;
+    } else {
+      e = ZpU2RO(pc.main_in).v[p];
+    }
+  }
+  ZpU2WO(pc.fin).v[p] = e;
+  ZpU32WO(pc.mark).v[p] = vbr_zp_is_mark(e.x, p, pc.n) ? 1u : 0u;
+  ZpU32WO(pc.litf).v[p] = vbr_zp_is_lit(e.x) ? 1u : 0u;
+}
