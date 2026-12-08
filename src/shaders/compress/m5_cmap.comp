@@ -1,0 +1,79 @@
+// Milestone 5 phase C (vbr_m5_abi.h): context-map encoding (RFC 7932 §7.3, as libbrotli
+// EncodeContextMap): one workgroup per map (only invocation 0 works) (x = 0 literal, 1 distance) with NTREES >= 2.
+// Invocation 0 runs the move-to-front transform and the zero-run coding sequentially
+// (RLEMAX = min(floor(log2(longest zero run)), 6); runs longer than the largest prefix code
+// are split as libbrotli RunLengthCodeZeros does) into rle[] (symbol | extra << 9), stores
+// rlemax / nrle in M5Map and the alphabet size NTREES + RLEMAX into the map's HuffmanJob and
+// TreeSerJob, and histograms the RLE symbols into counts[h_map ...] (zeroed before).
+// Push: M5Push.
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 256) in;
+
+shared uint sh_mtf[256];
+
+void main() {
+  const uint k = gl_WorkGroupID.x;
+  const uint lid = gl_LocalInvocationID.x;
+  M5DescRef dr = M5DescRef(BUFS.desc);
+  M5U32 area = M5U32(BUFS.desc + VBR_M5_DESC_BYTES);
+  const M5Map mp = dr.d.map[k];
+  if (mp.ntrees < 2u) return;
+  if (lid == 0u) {
+    for (uint i = 0u; i < 256u; ++i) sh_mtf[i] = i;
+    // Pass 1: MTF indices into rle[], longest zero run.
+    uint maxrun = 0u, run = 0u;
+    for (uint i = 0u; i < mp.size; ++i) {
+      const uint v = area.v[mp.map + i];
+      uint idx = 0u;
+      while (idx < 255u && sh_mtf[idx] != v) ++idx;
+      for (uint j = idx; j > 0u; --j) sh_mtf[j] = sh_mtf[j - 1u];
+      sh_mtf[0] = v;
+      area.v[mp.rle + i] = idx;
+      if (idx == 0u) {
+        ++run;
+        maxrun = max(maxrun, run);
+      } else {
+        run = 0u;
+      }
+    }
+    const uint maxp = maxrun > 0u ? min(uint(findMSB(maxrun)), VBR_M5_MAX_RLEMAX) : 0u;
+    // Pass 2: zero runs -> prefix codes (in place: output never overtakes input).
+    uint o = 0u;
+    uint i = 0u;
+    while (i < mp.size) {
+      const uint v = area.v[mp.rle + i];
+      if (v != 0u) {
+        area.v[mp.rle + o] = v + maxp;
+        ++o;
+        ++i;
+        continue;
+      }
+      uint reps = 1u;
+      while (i + reps < mp.size && area.v[mp.rle + i + reps] == 0u) ++reps;
+      i += reps;
+      while (reps != 0u) {
+        if (reps < (2u << maxp)) {
+          const uint p = uint(findMSB(reps));
+          area.v[mp.rle + o] = p | ((reps - (1u << p)) << 9u);
+          ++o;
+          break;
+        }
+        area.v[mp.rle + o] = maxp | (((1u << maxp) - 1u) << 9u);
+        ++o;
+        reps -= (2u << maxp) - 1u;
+      }
+    }
+    dr.d.map[k].rlemax = maxp;
+    dr.d.map[k].nrle = o;
+    const uint alpha = mp.ntrees + maxp;
+    M5HJobs(BUFS.hjobs).j[mp.job].alphabet_size = alpha;
+    M5TsJobs(BUFS.tsjobs).j[mp.job].alphabet_size = alpha;
+    M5TsJobs(BUFS.tsjobs).j[mp.job].alphabet_bits = uint(findMSB(alpha - 1u) + 1);
+    M5U32 cnt = M5U32(BUFS.counts);
+    for (uint j = 0u; j < o; ++j) {
+      const uint at = mp.h_map + (area.v[mp.rle + j] & 0x1FFu);
+      if (at < VBR_M5_MAX_SYMS) cnt.v[at] += 1u;
+    }
+  }
+}

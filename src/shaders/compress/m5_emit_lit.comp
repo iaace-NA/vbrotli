@@ -1,0 +1,42 @@
+// Milestone 5 phase C (vbr_m5_abi.h): literal code entries (+ literal block switches) of one
+// meta-block. x < num_literals: owner token u = the last token with lit_offset <= x (binary
+// search), inserting command c = CR[u] (first command token >= u); entry K(c) + 3 + x +
+// 3 LSW(x) = code of the literal in tree lit map[type * 64 + ctx]. Push: M5Push (b, cap).
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 256) in;
+
+void main() {
+  M5DescRef dr = M5DescRef(BUFS.desc);
+  M5U32 area = M5U32(BUFS.desc + VBR_M5_DESC_BYTES);
+  M5Entries e = M5Entries(BUFS.entries);
+  M5U16 codes = M5U16(BUFS.codes);
+  M5U8 depths = M5U8(BUFS.depths);
+  M5U32 btab = M5U32(BUFS.blen_tab);
+  M5Tok tok = M5Tok(BUFS.tokens);
+  M5U32 scr = M5U32(BUFS.ce_scratch);
+  M5U32 dscan = M5U32(BUFS.dscan);
+  M5U16 lsym = M5U16(BUFS.lsym);
+  M5U16 lpp = M5U16(BUFS.lpp);
+  M5U8 lut = M5U8(BUFS.ctx_lut);
+  const M5Desc d = dr.d;
+  const uint nt = M5Q9Counts(BUFS.qcounts).v[pc.b].x;
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint x = gl_GlobalInvocationID.x; x < d.num_lits; x += stride) {
+    uint lo = 0u, hi = nt;
+    while (hi - lo > 1u) {
+      const uint mid = (lo + hi) >> 1u;
+      if (tok.t[mid].y <= x) lo = mid; else hi = mid;
+    }
+    const uint c = scr.v[VBR_CE_SCR_CR * (pc.cap + 1u) + lo];
+    const uint K = m5_cmd_base(d, area, c, dscan.v[c]);
+    const uint lb = m5_block_of(area, d.cat[0].starts, d.cat[0].nblocks, x);
+    const uint at = K + 3u + x + 3u * lb;
+    if (lb >= 1u && area.v[d.cat[0].starts + lb] == x) m5_put_switch(e, d.num_entries, d.cat[0], lb, at - 3u, area, btab, codes, depths);
+    const uint t = area.v[d.cat[0].types + lb];
+    const uint pp = uint(lpp.v[x]);
+    const uint tree = area.v[d.map[0].map + (t << 6u) + m5_lit_ctx(lut, d.ctx_mode, pp & 0xFFu, pp >> 8u)];
+    const uint h = min(d.h_lit + (tree << 8u) + uint(lsym.v[x]), VBR_M5_MAX_SYMS - 1u);
+    m5_put(e, d.num_entries, at, BitpackEntry(uint(codes.v[h]), uint(depths.v[h])));
+  }
+}

@@ -150,11 +150,19 @@ struct BlockSplitter::Impl {
     return s;
   }
 
-  BlockSplitResult run(VkDeviceAddress sym_addr, uint32_t n, const BlockSplitOptions& opts);
+  BlockSplitResult run(VkDeviceAddress sym_addr, uint32_t n, const BlockSplitOptions& opts) {
+    return run_common(sym_addr, n, opts, nullptr, {});
+  }
+  // hists != nullptr: cluster-only mode (BlockSplitter::cluster). Slot i's histogram is copied
+  // from hists at histogram index index[i]; stages 1-2 are skipped (every histogram is one
+  // "block" of VBR_BS_MICRO nominal symbols).
+  BlockSplitResult run_common(VkDeviceAddress sym_addr, uint32_t n, const BlockSplitOptions& opts,
+                              const Buffer* hists, std::span<const uint32_t> index);
 };
 
-BlockSplitResult BlockSplitter::Impl::run(VkDeviceAddress sym_addr, uint32_t n,
-                                          const BlockSplitOptions& opts) {
+BlockSplitResult BlockSplitter::Impl::run_common(VkDeviceAddress sym_addr, uint32_t n,
+                                                 const BlockSplitOptions& opts, const Buffer* hists,
+                                                 std::span<const uint32_t> index) {
   const uint32_t A = opts.alphabet_size;
   if (A == 0 || A > VBR_BS_MAX_ALPHABET) {
     throw std::invalid_argument("block split: alphabet size must be 1.." +
@@ -211,6 +219,10 @@ BlockSplitResult BlockSplitter::Impl::run(VkDeviceAddress sym_addr, uint32_t n,
   st0.merge_args[1] = st0.merge_args[2] = 1;
   st0.num_blocks = m;
   st0.converged = m >= 2 ? 0 : 1;
+  if (hists != nullptr) {  // cluster-only: no adjacent merging
+    st0.pair_args[0] = 0;
+    st0.converged = 1;
+  }
 
   // Size clustering buffers for the worst case of this m up front (so desc is uploaded once).
   {
@@ -249,6 +261,20 @@ BlockSplitResult BlockSplitter::Impl::run(VkDeviceAddress sym_addr, uint32_t n,
     }
   };
   submit([&](VkCommandBuffer cmd) {
+    if (hists != nullptr) {
+      std::vector<VkBufferCopy> regions(m);
+      for (uint32_t i = 0; i < m; ++i) {
+        regions[i].srcOffset = VkDeviceSize(index[i]) * A * 4;
+        regions[i].dstOffset = VkDeviceSize(i) * A * 4;
+        regions[i].size = VkDeviceSize(A) * 4;
+      }
+      vkCmdCopyBuffer(cmd, hists->buffer, hist_b.buf.buffer, m, regions.data());
+      Context::cmd_barrier(cmd);
+      const BsPush p = push(1);
+      Context::cmd_dispatch(cmd, hist, &p, groups_for(m));
+      cs_barrier(cmd);
+      return;
+    }
     const BsPush p = push();
     Context::cmd_dispatch(cmd, hist, &p, groups_for(m));
     cs_barrier(cmd);
@@ -397,6 +423,34 @@ BlockSplitter::~BlockSplitter() { delete impl_; }
 BlockSplitResult BlockSplitter::run(const Buffer& symbols, uint32_t n, const BlockSplitOptions& opts) {
   if (n != 0 && symbols.size < VkDeviceSize(n) * 2) throw std::invalid_argument("block split: symbol buffer too small");
   return impl_->run(symbols.address, n, opts);
+}
+
+HistClusterResult BlockSplitter::cluster(const Buffer& hists, std::span<const uint32_t> index,
+                                         uint32_t alphabet_size) {
+  HistClusterResult out;
+  const uint64_t k = index.size();
+  if (k == 0) return out;
+  if (k > kBlockSplitMaxSymbols / VBR_BS_MICRO) throw std::invalid_argument("block split: too many histograms");
+  for (uint32_t i : index) {
+    if ((VkDeviceSize(i) + 1) * alphabet_size * 4 > hists.size) {
+      throw std::invalid_argument("block split: histogram index out of range");
+    }
+  }
+  BlockSplitOptions o;
+  o.alphabet_size = alphabet_size;
+  o.switch_cost_q16 = 0;
+  const BlockSplitResult r = impl_->run_common(0, uint32_t(k) * VBR_BS_MICRO, o, &hists, index);
+  out.num_clusters = r.num_types;
+  out.cluster_of.assign(k, 0);
+  for (size_t b = 0; b < r.block_start.size(); ++b) {
+    const uint32_t i0 = r.block_start[b] / VBR_BS_MICRO;
+    const uint32_t i1 = (r.block_start[b] + r.block_len[b]) / VBR_BS_MICRO;
+    for (uint32_t i = i0; i < i1 && i < k; ++i) out.cluster_of[i] = r.block_type[b];
+  }
+  out.cluster_hist = r.type_hist;
+  out.bits_q16 = r.total_bits_q16;
+  out.stats = r.stats;
+  return out;
 }
 
 BlockSplitResult BlockSplitter::run(std::span<const uint16_t> symbols, const BlockSplitOptions& opts) {

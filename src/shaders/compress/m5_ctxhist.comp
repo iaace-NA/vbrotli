@@ -1,0 +1,32 @@
+// Milestone 5 (vbr_m5_abi.h): literal histograms per (literal block type, context id), the
+// input of the context-map clustering. Grid-stride over literals x in [p0, num_lits) (p0 = the
+// literals of a self-contained block's context-free first block, not clustered):
+//   chist[((type * 64) + ctx) * 256 + lit] += 1, ctot[type * 64 + ctx] += 1
+// type from M5Desc cat[0] (block of x), ctx = RFC 7932 context of M5Desc ctx_mode.
+// chist / ctot zeroed before. Push: M5Push (p0).
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 256) in;
+
+void main() {
+  M5DescRef dr = M5DescRef(BUFS.desc);
+  M5U32 area = M5U32(BUFS.desc + VBR_M5_DESC_BYTES);  // uint32 area after M5Desc
+  M5U16 lsym = M5U16(BUFS.lsym);
+  M5U16 lpp = M5U16(BUFS.lpp);
+  M5U8 lut = M5U8(BUFS.ctx_lut);
+  M5U32 chist = M5U32(BUFS.chist);
+  M5U32 ctot = M5U32(BUFS.ctot);
+  const uint nl = dr.d.num_lits;
+  const uint nbl = dr.d.cat[0].nblocks;
+  const uint starts = dr.d.cat[0].starts;
+  const uint types = dr.d.cat[0].types;
+  const uint mode = dr.d.ctx_mode;
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint x = pc.p0 + gl_GlobalInvocationID.x; x < nl; x += stride) {
+    const uint t = area.v[types + m5_block_of(area, starts, nbl, x)];
+    const uint pp = uint(lpp.v[x]);
+    const uint h = (t << 6u) + m5_lit_ctx(lut, mode, pp & 0xFFu, pp >> 8u);
+    atomicAdd(chist.v[h * 256u + uint(lsym.v[x])], 1u);
+    atomicAdd(ctot.v[h], 1u);
+  }
+}

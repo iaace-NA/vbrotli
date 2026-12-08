@@ -1,0 +1,41 @@
+// Milestone 5 phase A (vbr_m5_abi.h): per literal x < num_literals of one meta-block:
+//   lsym[x] = LiteralBuf[x] (uint16 for the block splitter),
+//   lpp[x]  = p1 | p2 << 8, the two stream bytes before the literal (0 before the stream start;
+//             the decoder's context bytes, RFC 7932 §7.1),
+//   mode_hist[(m * 64 + ctx_m(p1, p2)) * 256 + lit] += 1 for the 4 context modes m.
+// The literal's stream position comes from its owner token u (the last token with
+// lit_offset <= x, binary search): out_offset[u] (absolute) + x - lit_offset[u].
+// mode_hist must be zeroed before. Push: M5Push (b, cap).
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 256) in;
+
+void main() {
+  M5Tok tok = M5Tok(BUFS.tokens);
+  M5U8 lits = M5U8(BUFS.lits);
+  M5U8 inp = M5U8(BUFS.in_bytes);
+  M5U16 lsym = M5U16(BUFS.lsym);
+  M5U16 lpp = M5U16(BUFS.lpp);
+  M5U32 mh = M5U32(BUFS.mode_hist);
+  M5U8 lut = M5U8(BUFS.ctx_lut);
+  const uvec4 qc = M5Q9Counts(BUFS.qcounts).v[pc.b];
+  const uint nt = qc.x, nl = qc.y;
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint x = gl_GlobalInvocationID.x; x < nl; x += stride) {
+    uint lo = 0u, hi = nt;
+    while (hi - lo > 1u) {
+      const uint mid = (lo + hi) >> 1u;
+      if (tok.t[mid].y <= x) lo = mid; else hi = mid;
+    }
+    const uvec4 k = tok.t[lo];
+    const uint pos = k.x + (x - k.y);
+    const uint p1 = pos >= 1u ? uint(inp.v[pos - 1u]) : 0u;
+    const uint p2 = pos >= 2u ? uint(inp.v[pos - 2u]) : 0u;
+    const uint lit = uint(lits.v[x]);
+    lsym.v[x] = uint16_t(lit);
+    lpp.v[x] = uint16_t(p1 | (p2 << 8u));
+    for (uint m = 0u; m < 4u; ++m) {
+      atomicAdd(mh.v[((m << 6u) + m5_lit_ctx(lut, m, p1, p2)) * 256u + lit], 1u);
+    }
+  }
+}

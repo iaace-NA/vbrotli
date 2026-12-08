@@ -1,4 +1,5 @@
-// Milestone 3 gate: GPU quality-9 compressor (vbr::Compressor) end to end.
+// Milestones 3 + 5 gate: GPU quality-9 compressor (vbr::Compressor, with M5 block splitting,
+// literal context modeling and NPOSTFIX / NDIRECT selection) end to end.
 //
 // For every input (edge cases, libbrotli testdata files, Silesia) and both stream kinds
 // (normal, --self-contained):
@@ -19,7 +20,9 @@
 // Options: --quick (edge cases + testdata only), --no-silesia, --no-gpu-decode,
 //          --lgwin N, --block N, --only NAME (substring filter), --iters N (best-of-N timing of
 //          the normal-mode compression, also checks the output is deterministic), --profile
-//          (per-stage GPU timestamps).
+//          (per-stage GPU timestamps), --verbose (M5 statistics per file), --q11 (also report
+//          libbrotli q10 / q11 sizes; slow), --max-bytes N (truncate inputs), --no-block-split /
+//          --no-context / --no-dist-params (disable one M5 feature, for comparisons).
 #include "batch_decoder.h"
 #include "brotli_oracle.h"
 #include "brotli_refdec.h"
@@ -30,6 +33,7 @@
 #include "vk_context.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -59,6 +63,10 @@ struct Opts {
   uint32_t lgwin = 22;
   uint32_t block = 1u << 20;
   std::string only;
+  bool block_split = true, context_modeling = true, distance_params = true;
+  bool q10 = false;  // also report BrotliEncoderCompress q10 / q11 sizes
+  bool verbose = false;
+  size_t max_bytes = 0;  // > 0: truncate every input to this many bytes
 };
 
 std::vector<uint8_t> gen_text(size_t n, uint32_t seed) {
@@ -182,7 +190,8 @@ std::vector<uint8_t> isolated_stream(const std::vector<uint8_t>& br, const vbr::
 }
 
 // Diagnostics for a failing stream: where the CPU reference decoder stops and why.
-void report_refdec(const std::vector<uint8_t>& br, size_t expect) {
+void report_refdec(const std::vector<uint8_t>& br, size_t expect,
+                   const std::vector<uint8_t>* original = nullptr) {
   std::vector<uint32_t> words((br.size() + 3) / 4 + 4, 0);
   std::memcpy(words.data(), br.data(), br.size());
   std::vector<uint8_t> out(std::max<size_t>(expect, 1) + 64);
@@ -194,6 +203,20 @@ void report_refdec(const std::vector<uint8_t>& br, size_t expect) {
   std::printf("  refdec: status %u detail %u in_consumed %u/%zu out_size %u/%zu metablocks %llu\n",
               r.status, r.detail, r.in_consumed, br.size(), r.out_size, expect,
               (unsigned long long)ds.metablocks);
+  if (original) {
+    size_t i = 0;
+    const size_t lim = std::min<size_t>(r.out_size, original->size());
+    while (i < lim && out[i] == (*original)[i]) ++i;
+    std::printf("  refdec: first mismatch at byte %zu (of %u decoded)\n", i, r.out_size);
+    if (i < lim) {
+      const size_t a = i >= 24 ? i - 24 : 0, b = std::min(lim, i + 24);
+      std::printf("  want:");
+      for (size_t q = a; q < b; ++q) std::printf("%c", std::isprint((*original)[q]) ? (*original)[q] : '.');
+      std::printf("\n  got: ");
+      for (size_t q = a; q < b; ++q) std::printf("%c", std::isprint(out[q]) ? out[q] : '.');
+      std::printf("\n");
+    }
+  }
 }
 
 }  // namespace
@@ -210,6 +233,12 @@ int main(int argc, char** argv) {
     else if (a == "--lgwin" && i + 1 < argc) o.lgwin = uint32_t(std::stoul(argv[++i]));
     else if (a == "--block" && i + 1 < argc) o.block = uint32_t(std::stoul(argv[++i]));
     else if (a == "--only" && i + 1 < argc) o.only = argv[++i];
+    else if (a == "--no-block-split") o.block_split = false;
+    else if (a == "--no-context") o.context_modeling = false;
+    else if (a == "--no-dist-params") o.distance_params = false;
+    else if (a == "--q11") o.q10 = true;
+    else if (a == "--verbose") o.verbose = true;
+    else if (a == "--max-bytes" && i + 1 < argc) o.max_bytes = std::stoull(argv[++i]);
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
       return 2;
@@ -235,6 +264,11 @@ int main(int argc, char** argv) {
   if (!o.only.empty()) {
     std::erase_if(cases, [&](const Case& c) { return c.name.find(o.only) == std::string::npos; });
   }
+  if (o.max_bytes > 0) {
+    for (Case& c : cases) {
+      if (c.data.size() > o.max_bytes) c.data.resize(o.max_bytes);
+    }
+  }
 
   vbr::Compressor comp(ctx);
   // Warm-up (pipeline creation / first-use allocation out of the timings).
@@ -254,7 +288,7 @@ int main(int argc, char** argv) {
   };
   std::vector<Item> items;
   int failures = 0;
-  uint64_t tot_in = 0, tot_gpu = 0, tot_sc = 0, tot_ref = 0;
+  uint64_t tot_in = 0, tot_gpu = 0, tot_sc = 0, tot_ref = 0, tot_q10 = 0, tot_q11 = 0;
   double tot_ms = 0.0, tot_gpu_ms = 0.0;
   uint64_t iso_blocks = 0;
 
@@ -276,6 +310,9 @@ int main(int argc, char** argv) {
       co.block_size = o.block;
       co.self_contained = mode == 1;
       co.profile = o.profile;
+      co.block_split = o.block_split;
+      co.context_modeling = o.context_modeling;
+      co.distance_params = o.distance_params;
       vbr::Compressor::Stats st;
       std::vector<uint8_t> br;
       try {
@@ -298,6 +335,16 @@ int main(int argc, char** argv) {
         tot_ms += st.total_ms;
         tot_gpu_ms += st.gpu_ms;
         unc = st.uncompressed_blocks;
+        if (o.verbose) {
+          std::printf("  m5 %s: blocks %u types L/I/D %u/%u/%u switches %u/%u/%u lit trees %u ctx "
+                      "modes lsb/msb/utf8/signed %u/%u/%u/%u npostfix %u ndirect %u split %.0f ms "
+                      "cluster %.0f ms\n",
+                      c.name.c_str(), st.blocks, st.block_types[0], st.block_types[1],
+                      st.block_types[2], st.block_switches[0], st.block_switches[1],
+                      st.block_switches[2], st.lit_trees, st.ctx_mode_blocks[0],
+                      st.ctx_mode_blocks[1], st.ctx_mode_blocks[2], st.ctx_mode_blocks[3],
+                      st.npostfix_blocks, st.ndirect_blocks, st.split_ms, st.cluster_ms);
+        }
         if (o.profile) {
           std::printf("  profile %s:", c.name.c_str());
           for (uint32_t k = 0; k < vbr::Compressor::kNumStages; ++k) {
@@ -310,7 +357,7 @@ int main(int argc, char** argv) {
       if (!dec || *dec != in) {
         std::printf("FAIL %s (%s): libbrotli decode %s\n", c.name.c_str(), mode ? "sc" : "normal",
                     dec ? "mismatch" : "rejected the stream");
-        report_refdec(br, in.size());
+        report_refdec(br, in.size(), &in);
         ++failures;
         continue;
       }
@@ -347,7 +394,14 @@ int main(int argc, char** argv) {
           ok = ok && uo == in.size();
         }
         if (!ok) {
-          std::printf("FAIL %s (sc): bad block index\n", c.name.c_str());
+          std::printf("FAIL %s (sc): bad block index (index %s, %zu entries)\n", c.name.c_str(),
+                      idx ? "present" : "missing", idx ? idx->entries.size() : size_t(0));
+          if (idx) {
+            for (const auto& e : idx->entries) {
+              std::printf("  entry comp %u+%u uncomp %u+%u (stream %zu bytes)\n", e.comp_offset,
+                          e.comp_size, e.uncomp_offset, e.uncomp_len, br.size());
+            }
+          }
           ++failures;
         }
       }
@@ -362,7 +416,26 @@ int main(int argc, char** argv) {
                 ref.empty() ? 0.0 : 100.0 * double(sizes[0]) / double(ref.size()),
                 (unsigned long long)sizes[1],
                 ref.empty() ? 0.0 : 100.0 * double(sizes[1]) / double(ref.size()), mbps, unc);
+    if (o.q10) {  // libbrotli q10 / q11 (BrotliEncoderCompress qualities, same lgwin)
+      vbr::oracle::EncodeParams e10 = ep, e11 = ep;
+      e10.quality = 10;
+      e11.quality = 11;
+      const size_t s10 = vbr::oracle::compress(in, e10).size();
+      const size_t s11 = vbr::oracle::compress(in, e11).size();
+      tot_q10 += s10;
+      tot_q11 += s11;
+      std::printf("  %-26s libbrotli q10 %10zu (gpu-q9 = %.2f%%)  q11 %10zu (gpu-q9 = %.2f%%)\n",
+                  c.name.c_str(), s10, s10 ? 100.0 * double(sizes[0]) / double(s10) : 0.0, s11,
+                  s11 ? 100.0 * double(sizes[0]) / double(s11) : 0.0);
+    }
     std::fflush(stdout);
+  }
+  if (o.q10) {
+    std::printf("  %-26s libbrotli q10 %10llu (gpu-q9 = %.2f%%)  q11 %10llu (gpu-q9 = %.2f%%)\n",
+                "TOTAL", (unsigned long long)tot_q10,
+                100.0 * double(tot_gpu) / double(std::max<uint64_t>(tot_q10, 1)),
+                (unsigned long long)tot_q11,
+                100.0 * double(tot_gpu) / double(std::max<uint64_t>(tot_q11, 1)));
   }
   std::printf("%-28s %10llu %10llu %10llu %8.2f %10llu %8.2f %9.1f\n", "TOTAL",
               (unsigned long long)tot_in, (unsigned long long)tot_ref,
@@ -429,8 +502,8 @@ int main(int argc, char** argv) {
                       r.result.out_size, it.original->size(),
                       r.result.status == VBR_DEC_OK ? " mismatch" : "");
         }
-        std::printf("GPU batch decode: %zu streams, %.1f MiB out, gpu %.1f ms\n",
-                    j - i, double(out) / 1048576.0, bst.gpu_ms);
+        std::printf("GPU batch decode: %zu streams, %.1f MiB out, %u dispatches, gpu %.1f ms\n",
+                    j - i, double(out) / 1048576.0, bst.dispatches, bst.gpu_ms);
         i = j;
       }
     }

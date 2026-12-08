@@ -1,27 +1,42 @@
-// vbr::Compressor — Milestone 3 end-to-end GPU Brotli compressor (quality 9): input bytes ->
-// complete RFC 7932 .br stream. Built as the static lib vbr_compress (tests/compress).
+// vbr::Compressor — GPU Brotli compressor (quality 9 parse + Milestone 5 entropy coding): input
+// bytes -> complete RFC 7932 .br stream. Built as the static lib vbr_compress (tests/compress).
 //
-// Everything after the input upload runs on the GPU, in a few command buffers (one per group of
-// meta-blocks, so no single submission runs long enough to trip the amdgpu job timeout):
+// Everything after the input upload runs on the GPU; the CPU orchestrates (a few submissions
+// per meta-block, see below), sizes buffers and reads back small per-block summaries.
 //
 //   once   MatchFinder index over the whole input (radix-sorted 4-byte buckets)
 //          [self-contained: per meta-block index instead, so no reference leaves the block]
 //   per meta-block b (block start bs, length len <= block_size):
+//   phase A (one submission)
 //     MatchFinder candidates [bs, bs+len) (R = 16, K = 4)    DictMatcher on the block
 //     m3_score        best reference per position (block frame; refs may reach before bs)
 //     Q9Parser        lazy parse -> BrotliToken[] + LiteralBuf (block frame)
 //     m3_tokfix       absolute out_offset + padding to the fixed token capacity
-//     CmdEncoder      command / distance symbols, ring_init chained across blocks on the GPU
-//     m3_hist         literal / command / distance histograms (one tree each)
-//     HuffmanBuilderGpu   optimal length-limited codes (15 bits)
-//     m3_header       fixed header fields as BitpackEntry; TreeSerJob.single_symbol
-//     TreeSerializerGpu   the three prefix codes as BitpackEntry
-//     m3_emit / m3_emit_lit   command, extra-bit, distance and literal entries in RFC order
-//     BitPackerGpu    the block's bits into its own region
-//     m3_blockfin     compressed vs. uncompressed decision, next block's distance ring
+//     CmdEncoder      command / distance symbols (NPOSTFIX = NDIRECT = 0), ring_init chained
+//                     across blocks on the GPU
+//     m5_prep / m5_lit / GpuScan / m5_dparam / m5_achoose / m5_drewrite
+//                     per-command and per-literal symbol streams, literal context bytes, the
+//                     literal context mode (LSB6 / MSB6 / UTF8 / signed, cheapest estimate) and
+//                     NPOSTFIX / NDIRECT (64 candidates, cheapest estimate; distances re-encoded)
+//   block splitting (vbr::BlockSplitter, GPU, its own submissions): literals, insert-and-copy
+//     commands and distances are split into block types independently
+//   literal context modeling: m5_ctxhist histograms per (literal block type, context id),
+//     clustered into <= 256 literal trees with BlockSplitter::cluster (same PopulationCost
+//     greedy clustering) -> literal context map; distance context map trivial (tree = type)
+//   phase C (one submission)
+//     m5_hist + m5_cmap     histograms of every prefix code; context maps MTF + RLE coded
+//     HuffmanBuilderGpu     all codes (trees, block-type / block-count codes, context-map codes)
+//     m5_header             header fields (block-split headers, NPOSTFIX/NDIRECT, CMODEs,
+//                           context maps) as BitpackEntry
+//     TreeSerializerGpu     every prefix code as BitpackEntry
+//     m5_emit / m5_emit_lit command, extra-bit, distance, literal and block-switch entries in
+//                           RFC order (fixed layout, vbr_m5_abi.h)
+//     BitPackerGpu          the block's bits into its own region
+//     m3_blockfin           compressed vs. uncompressed decision, next block's distance ring
 //   once   m3_layout (stream header, [index metadata block], per-block offsets, uncompressed
 //          headers, alignment, final ISLAST) -> m3_concat (bit-shifted copy of every block)
-// The CPU only orchestrates, sizes buffers and reads back the final byte count + bytes.
+// Self-contained blocks: the literals at block positions 0 and 1 (whose context bytes lie
+// before the block) get a literal block type of their own that maps every context to tree 0.
 #pragma once
 
 #include "vbr_index_abi.h"
@@ -44,12 +59,17 @@ class Compressor {
     bool self_contained = false;     // independent, byte-aligned, indexed meta-blocks
     bool dictionary = true;          // static-dictionary references
     bool profile = false;            // GPU timestamps per stage -> Stats::stage_ms
+    // Milestone 5 entropy coding (each can be disabled for comparisons):
+    bool block_split = true;         // block types for literals / commands / distances
+    bool context_modeling = true;    // clustered literal context map (else 1 tree per type)
+    bool distance_params = true;     // NPOSTFIX / NDIRECT selection (else 0 / 0)
   };
 
   // Stage ids of Stats::stage_ms (profile only).
   enum Stage : uint32_t {
-    kStIndex, kStCands, kStDict, kStScore, kStParse, kStTokFix, kStCmdEnc, kStHist, kStHuffman,
-    kStTrees, kStEmit, kStEmitLit, kStBitpack, kStBlockFin, kStLayout, kStConcat, kNumStages
+    kStIndex, kStCands, kStDict, kStScore, kStParse, kStTokFix, kStCmdEnc, kStAnalysis,
+    kStCtxHist, kStHist, kStHuffman, kStTrees, kStEmit, kStEmitLit, kStBitpack, kStBlockFin,
+    kStLayout, kStConcat, kNumStages
   };
   static const char* stage_name(uint32_t s);
 
@@ -65,6 +85,16 @@ class Compressor {
     uint64_t literals = 0;
     uint64_t copies = 0;
     double stage_ms[kNumStages] = {};  // GPU time per stage (Options::profile)
+    // Milestone 5 (sums over meta-blocks).
+    double split_ms = 0.0;             // host wall time in BlockSplitter::run
+    double cluster_ms = 0.0;           // ... context histograms + clustering
+    uint32_t block_types[3] = {};      // NBLTYPES literal / command / distance
+    uint32_t block_switches[3] = {};
+    uint32_t lit_trees = 0;            // NTREESL
+    uint32_t clustered_blocks = 0;
+    uint32_t npostfix_blocks = 0;      // blocks with NPOSTFIX != 0
+    uint32_t ndirect_blocks = 0;       // blocks with NDIRECT != 0
+    uint32_t ctx_mode_blocks[4] = {};  // blocks per literal context mode
   };
 
   static constexpr uint32_t kMaxInput = (1u << 28) - (1u << 20);
@@ -94,6 +124,7 @@ class Compressor {
 struct BlockIndex {
   VbrIndexHeader header{};
   std::vector<VbrIndexEntry> entries;
+  std::vector<uint32_t> prev;  // version 2: context bytes before each block (0 for version 1)
 };
 std::optional<BlockIndex> read_block_index(std::span<const uint8_t> br);
 

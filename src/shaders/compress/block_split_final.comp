@@ -61,16 +61,18 @@ void main() {
     U32Ref clist = U32Ref(pc.p0 == 0u ? BS_D.clist0 : BS_D.clist1);
     const uint c = min(pc.p1, VBR_BS_MAX_TYPES);
     if (lid < c) {
-      const uint s = clist.v[lid];
+      // Slots are clamped to the micro-block range: lavapipe's LLVM may load the NEXT list entry
+      // speculatively and dereference it, so an index read past c must still be in range.
+      const uint s = min(clist.v[lid], BS_D.num_micro - 1u);
       const uint fk = firstkey.v[s];
       uint rank = 0u;
-      for (uint t = 0u; t < c; ++t) rank += firstkey.v[clist.v[t]] > fk ? 1u : 0u;
+      for (uint t = 0u; t < c; ++t) rank += firstkey.v[min(clist.v[t], BS_D.num_micro - 1u)] > fk ? 1u : 0u;
       type_of.v[s] = rank;
       sh_slot_by_rank[rank] = s;
     }
     if (lid == 0u) {
       int64_t tb = 0;
-      for (uint t = 0u; t < c; ++t) tb += cost.v[clist.v[t]];
+      for (uint t = 0u; t < c; ++t) tb += cost.v[min(clist.v[t], BS_D.num_micro - 1u)];
       sh_types_bits = tb;
     }
     barrier();
@@ -119,7 +121,7 @@ void main() {
         const uint start = out_blocks.v[2u * r];
         const uint next = r + 1u < runs ? out_blocks.v[2u * (r + 1u)] : n;
         out_blocks.v[2u * r + 1u] = next - start;
-        out_types.v[r] = type_of.v[run_label.v[r]];
+        out_types.v[r] = type_of.v[min(run_label.v[r], BS_D.num_micro - 1u)];
       }
     }
   }

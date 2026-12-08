@@ -1,0 +1,36 @@
+// Milestone 5 phase A (vbr_m5_abi.h): grid-stride over command ranks c < num_cmds with an
+// explicit distance: re-encodes the distance with the chosen NPOSTFIX / NDIRECT (M5AInfo) in
+// place in the command encoder's result (dist_sym, dist_extra, distance nbits), and writes the
+// distance-rank arrays dsym[D(c)] and dctx[D(c)] = min(copy code, 3) (RFC 7932 §7.2 distance
+// context: copy length 2, 3, 4, >= 5). Push: M5Push (b, cap).
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 256) in;
+
+void main() {
+  M5Res res = M5Res(BUFS.results);
+  M5U32 ctok = M5U32(BUFS.ctok);
+  M5U32 dscan = M5U32(BUFS.dscan);
+  M5U16 csym = M5U16(BUFS.csym);
+  M5U16 dsym = M5U16(BUFS.dsym);
+  M5U8 dctx = M5U8(BUFS.dctx);
+  const M5AInfo a = M5AInfoRef(BUFS.ainfo).v;
+  const bool rewrite = a.npostfix != 0u || a.ndirect != 0u;
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint c = gl_GlobalInvocationID.x; c < a.num_cmds; c += stride) {
+    const uint d = dscan.v[c];
+    if (dscan.v[c + 1u] == d) continue;
+    const uint t = min(ctok.v[c], pc.cap - 1u);
+    CmdEncResult r = res.r[t];
+    if (rewrite) {
+      const CeDistEnc e = vbr_ce_prefix_encode(m5_dist_code00(r.dist_sym, r.dist_extra),
+                                               a.ndirect, a.npostfix);
+      r.dist_sym = e.sym;
+      r.dist_extra = e.extra;
+      r.nbits = (r.nbits & 0xFF00FFFFu) | (e.nbits << 16u);
+      res.r[t] = r;
+    }
+    dsym.v[d] = uint16_t(r.dist_sym);
+    dctx.v[d] = uint8_t(min(m5_copy_code(uint(csym.v[c])), 3u));
+  }
+}

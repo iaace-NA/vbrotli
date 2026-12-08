@@ -1,0 +1,48 @@
+// Milestone 5 phase C (vbr_m5_abi.h): histograms of every prefix code of one meta-block
+// (counts zeroed before), grid-stride over i < max(num_lits, cap):
+//   literal x      tree = lit map[type * 64 + ctx]          counts[h_lit + 256 tree + lit]
+//   command c      type of its command block                counts[h_cmd + 704 type + sym]
+//   distance k     tree = dist map[type * 4 + dctx[k]]      counts[h_dist + DA tree + dsym]
+//   block i of each category with NBLTYPES >= 2: block type code (i >= 1) and block count code.
+// Push: M5Push (cap).
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 256) in;
+
+void main() {
+  M5DescRef dr = M5DescRef(BUFS.desc);
+  M5U32 area = M5U32(BUFS.desc + VBR_M5_DESC_BYTES);
+  M5U16 lsym = M5U16(BUFS.lsym);
+  M5U16 lpp = M5U16(BUFS.lpp);
+  M5U16 csym = M5U16(BUFS.csym);
+  M5U16 dsym = M5U16(BUFS.dsym);
+  M5U8 dctx = M5U8(BUFS.dctx);
+  M5U8 lut = M5U8(BUFS.ctx_lut);
+  M5U32 cnt = M5U32(BUFS.counts);
+  M5U32 btab = M5U32(BUFS.blen_tab);
+  const M5Desc d = dr.d;
+  const uint items = max(d.num_lits, pc.cap);
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint i = gl_GlobalInvocationID.x; i < items; i += stride) {
+    if (i < d.num_lits) {
+      const uint t = area.v[d.cat[0].types + m5_block_of(area, d.cat[0].starts, d.cat[0].nblocks, i)];
+      const uint pp = uint(lpp.v[i]);
+      const uint tree = area.v[d.map[0].map + (t << 6u) + m5_lit_ctx(lut, d.ctx_mode, pp & 0xFFu, pp >> 8u)];
+      m5_count(cnt, d.h_lit + (tree << 8u) + uint(lsym.v[i]));
+    }
+    if (i < d.num_cmds) {
+      const uint t = area.v[d.cat[1].types + m5_block_of(area, d.cat[1].starts, d.cat[1].nblocks, i)];
+      m5_count(cnt, d.h_cmd + t * 704u + uint(csym.v[i]));
+    }
+    if (i < d.num_dists) {
+      const uint t = area.v[d.cat[2].types + m5_block_of(area, d.cat[2].starts, d.cat[2].nblocks, i)];
+      const uint tree = area.v[d.map[1].map + (t << 2u) + uint(dctx.v[i])];
+      m5_count(cnt, d.h_dist + tree * d.dist_alphabet + uint(dsym.v[i]));
+    }
+    for (uint k = 0u; k < 3u; ++k) {
+      if (d.cat[k].ntypes < 2u || i >= d.cat[k].nblocks) continue;
+      if (i >= 1u) m5_count(cnt, d.cat[k].h_type + m5_type_code(area, d.cat[k].types, i));
+      m5_count(cnt, d.cat[k].h_len + m5_len_code(btab, area.v[d.cat[k].lens + i]));
+    }
+  }
+}

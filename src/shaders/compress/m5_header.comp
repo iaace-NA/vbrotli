@@ -1,0 +1,68 @@
+// Milestone 5 phase C (vbr_m5_abi.h): the meta-block header entries that are not prefix codes,
+// after HuffmanBuilderGpu (needs the block-count and context-map codes):
+//   [0] ISLAST = 0 + MNIBBLES - 4, [1] MLEN - 1, [2] ISUNCOMPRESSED = 0;
+//   per category: NBLTYPES - 1 (VarLenUint8) and, if NBLTYPES >= 2, the first block count
+//   (code + extra bits; the two codes themselves are tree-serializer jobs);
+//   NPOSTFIX + NDIRECT >> NPOSTFIX; CMODE of every literal block type;
+//   per context map: NTREES - 1 and, if NTREES >= 2, RLEMAX, the RLE symbols (code + extra;
+//   the map's own code is a tree-serializer job) and IMTF = 1;
+// and copies HuffmanResult.single_symbol into every TreeSerJob. Grid-stride over
+// max(num_jobs, map 0 RLE symbols, map 1 RLE symbols); invocation 0 writes the fixed fields.
+// Push: M5Push.
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 256) in;
+
+void put_first_count(M5Entries e, uint ne, M5Cat c, M5U32 area, M5U32 btab, M5U16 codes, M5U8 depths) {
+  m5_put(e, ne, c.e_nbl, m5_varlen8(c.ntypes - 1u));
+  if (c.ntypes < 2u) return;
+  const uint len = area.v[c.lens];
+  const uint lc = m5_len_code(btab, len);
+  m5_put(e, ne, c.e_first, BitpackEntry(uint(codes.v[c.h_len + lc]), uint(depths.v[c.h_len + lc])));
+  m5_put(e, ne, c.e_first + 1u, BitpackEntry(len - btab.v[lc], btab.v[26u + lc]));
+}
+
+void main() {
+  M5DescRef dr = M5DescRef(BUFS.desc);
+  M5U32 area = M5U32(BUFS.desc + VBR_M5_DESC_BYTES);
+  M5Entries e = M5Entries(BUFS.entries);
+  M5U16 codes = M5U16(BUFS.codes);
+  M5U8 depths = M5U8(BUFS.depths);
+  M5U32 btab = M5U32(BUFS.blen_tab);
+  const M5Desc d = dr.d;
+  if (gl_GlobalInvocationID.x == 0u) {
+    const uint m = d.len - 1u;
+    const uint nib = m < (1u << 16) ? 4u : (m < (1u << 20) ? 5u : 6u);
+    m5_put(e, d.num_entries, 0u, BitpackEntry((nib - 4u) << 1u, 3u));
+    m5_put(e, d.num_entries, 1u, BitpackEntry(m, 4u * nib));
+    m5_put(e, d.num_entries, 2u, BitpackEntry(0u, 1u));
+    for (uint k = 0u; k < 3u; ++k) put_first_count(e, d.num_entries, d.cat[k], area, btab, codes, depths);
+    m5_put(e, d.num_entries, d.e_dparams, BitpackEntry(d.npostfix | ((d.ndirect >> d.npostfix) << 2u), 6u));
+    for (uint t = 0u; t < d.cat[0].ntypes; ++t) m5_put(e, d.num_entries, d.e_cmode + t, BitpackEntry(d.ctx_mode, 2u));
+    for (uint k = 0u; k < 2u; ++k) {
+      const M5Map mp = d.map[k];
+      m5_put(e, d.num_entries, mp.e_ntrees, m5_varlen8(mp.ntrees - 1u));
+      if (mp.ntrees < 2u) continue;
+      e.e[mp.e_rlemax] = mp.rlemax > 0u ? BitpackEntry(1u | ((mp.rlemax - 1u) << 1u), 5u)
+                                        : BitpackEntry(0u, 1u);
+      m5_put(e, d.num_entries, mp.e_imtf, BitpackEntry(1u, 1u));
+    }
+  }
+  M5HRes hr = M5HRes(BUFS.hres);
+  M5TsJobs tj = M5TsJobs(BUFS.tsjobs);
+  const uint n0 = d.map[0].ntrees >= 2u ? d.map[0].nrle : 0u;
+  const uint n1 = d.map[1].ntrees >= 2u ? d.map[1].nrle : 0u;
+  const uint items = max(d.num_jobs, max(n0, n1));
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint i = gl_GlobalInvocationID.x; i < items; i += stride) {
+    if (i < d.num_jobs) tj.j[i].single_symbol = hr.r[i].single_symbol;
+    for (uint k = 0u; k < 2u; ++k) {
+      const M5Map mp = d.map[k];
+      if (i >= (k == 0u ? n0 : n1)) continue;
+      const uint v = area.v[mp.rle + i];
+      const uint s = v & 0x1FFu;
+      m5_put(e, d.num_entries, mp.e_syms + 2u * i, BitpackEntry(uint(codes.v[mp.h_map + s]), uint(depths.v[mp.h_map + s])));
+      if (s > 0u && s <= mp.rlemax) m5_put(e, d.num_entries, mp.e_syms + 2u * i + 1u, BitpackEntry(v >> 9u, s));
+    }
+  }
+}

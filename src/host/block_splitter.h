@@ -102,6 +102,15 @@ struct BlockSplitResult {
 
 constexpr uint32_t kBlockSplitMaxSymbols = 1u << 28;
 
+// Result of BlockSplitter::cluster (stage 3 + 4 only, on given histograms).
+struct HistClusterResult {
+  uint32_t num_clusters = 0;           // <= 256, ids by first appearance in input order
+  std::vector<uint32_t> cluster_of;    // per input histogram
+  std::vector<uint32_t> cluster_hist;  // num_clusters * alphabet_size
+  int64_t bits_q16 = 0;                // sum of the clusters' PopulationCost
+  BlockSplitStats stats;
+};
+
 // libbrotli's block switch cost constants in Q16 (see header comment).
 int64_t default_switch_cost_q16(uint32_t alphabet_size);
 // The Q16 log2 table both the GPU and the CPU references use (VBR_BS_LOG_TABLE_SIZE entries).
@@ -120,6 +129,14 @@ class BlockSplitter {
   BlockSplitResult run(const Buffer& symbols, uint32_t n, const BlockSplitOptions& opts);
   // Convenience: uploads the symbols first (upload time excluded from stats.gpu_ms).
   BlockSplitResult run(std::span<const uint16_t> symbols, const BlockSplitOptions& opts);
+
+  // Histogram clustering only (stages 3 + 4 with C_switch = 0): clusters the histograms
+  // hists[index[i] * alphabet_size ...] (uint32 counts, device buffer) into <= 256 clusters
+  // exactly as stage 3 clusters blocks (greedy PopulationCost merging, forced down to 256),
+  // falling back to one cluster when that is cheaper than the clustering. Used for literal
+  // context-map clustering (vbr::Compressor).
+  HistClusterResult cluster(const Buffer& hists, std::span<const uint32_t> index,
+                            uint32_t alphabet_size);
 
  private:
   struct Impl;

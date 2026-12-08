@@ -1,0 +1,76 @@
+// Milestone 5 phase A (vbr_m5_abi.h): one workgroup. Chooses
+//   - the literal context mode: per mode, the sum over its 64 context histograms (mode_hist) of
+//     the Shannon cost + 2 bits per used symbol; the cheapest wins (ties: UTF8, signed, LSB6,
+//     MSB6 order);
+//   - NPOSTFIX / NDIRECT: the cheapest dcost (ties: lowest candidate index, (0, 0) first);
+// and writes M5AInfo (+ the counts the host needs) and the block's CmdEncMeta npostfix /
+// ndirect. Push: M5Push (b, cap, mode 1 = keep NPOSTFIX = NDIRECT = 0).
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 256) in;
+
+shared float sh_cost[256];
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  M5U32 mh = M5U32(BUFS.mode_hist);
+  {
+    const uint base = lid * 256u;  // lid = mode * 64 + ctx
+    float s = 0.0, total = 0.0;
+    for (uint i = 0u; i < 256u; ++i) {
+      const uint c = mh.v[base + i];
+      if (c != 0u) {
+        s += 2.0 - float(c) * log2(float(c));
+        total += float(c);
+      }
+    }
+    if (total > 0.0) s += total * log2(total);
+    sh_cost[lid] = s;
+  }
+  barrier();
+  if (lid != 0u) return;
+  float mc[4];
+  for (uint m = 0u; m < 4u; ++m) {
+    float s = 0.0;
+    for (uint c = 0u; c < 64u; ++c) s += sh_cost[m * 64u + c];
+    mc[m] = s;
+  }
+  const uint order[4] = uint[4](2u, 3u, 0u, 1u);
+  uint mode = 2u;
+  for (uint k = 1u; k < 4u; ++k) {
+    if (mc[order[k]] < mc[mode]) mode = order[k];
+  }
+  M5F32 dcost = M5F32(BUFS.dcost);
+  uint best = 0u;
+  const uint ncand = pc.mode == 1u ? 1u : VBR_M5_NUM_DPARAMS;  // mode 1: parameters disabled
+  for (uint g = 1u; g < ncand; ++g) {
+    if (dcost.v[g] < dcost.v[best]) best = g;
+  }
+  const uint np = best >> 4u;
+  const uint nd = (best & 15u) << np;
+
+  M5U32 scr = M5U32(BUFS.ce_scratch);
+  M5U32 dscan = M5U32(BUFS.dscan);
+  const uvec4 qc = M5Q9Counts(BUFS.qcounts).v[pc.b];
+  M5AInfo a;
+  a.num_cmds = min(m5_num_cmds(), pc.cap);
+  a.num_dists = dscan.v[pc.cap];
+  a.num_lits = qc.y;
+  a.first_lit_run = qc.x > 0u ? (M5Tok(BUFS.tokens).t[0].z & 0xFFFFu) : 0u;
+  a.npostfix = np;
+  a.ndirect = nd;
+  a.dist_alphabet = 16u + nd + (48u << np);
+  a.ctx_mode = mode;
+  a.mode_cost[0] = mc[0];
+  a.mode_cost[1] = mc[1];
+  a.mode_cost[2] = mc[2];
+  a.mode_cost[3] = mc[3];
+  a.dist_cost0 = dcost.v[0];
+  a.dist_cost = dcost.v[best];
+  a.pad0 = 0u;
+  a.pad1 = 0u;
+  M5AInfoRef(BUFS.ainfo).v = a;
+  M5Meta meta = M5Meta(BUFS.metas);
+  meta.m[pc.b].npostfix = np;
+  meta.m[pc.b].ndirect = nd;
+}

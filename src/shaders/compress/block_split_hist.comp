@@ -4,6 +4,8 @@
 // by one subgroup) to cost[slot], marks the block dirty and initialises the block list
 // (blist0[slot] = slot).
 // Symbols >= alphabet are clamped to alphabet - 1 (the CPU reference does the same).
+// pc.mode == 1 (BlockSplitter::cluster): the histograms are already in hist[slot] (no symbol
+// stream); only the cost / dirty / blist0 outputs are produced.
 #include "blocksplit_common.glsl"
 
 shared uint sh_hist[VBR_BS_MAX_ALPHABET];
@@ -24,16 +26,23 @@ void main() {
 
   for (uint slot = gl_WorkGroupID.x; slot < m; slot += gl_NumWorkGroups.x) {
     barrier();
-    for (uint i = lid; i < VBR_BS_MAX_ALPHABET; i += VBR_BS_WG) sh_hist[i] = 0u;
-    barrier();
-    const uint begin = slot * VBR_BS_MICRO;
-    const uint end = min(begin + VBR_BS_MICRO, n);
-    for (uint i = begin + lid; i < end; i += VBR_BS_WG) {
-      const uint s = min(uint(sym.v[i]), alphabet - 1u);
-      atomicAdd(sh_hist[s], 1u);
+    if (pc.mode == 1u) {
+      for (uint i = lid; i < VBR_BS_MAX_ALPHABET; i += VBR_BS_WG) {
+        sh_hist[i] = i < alphabet ? hist.v[slot * alphabet + i] : 0u;
+      }
+      barrier();
+    } else {
+      for (uint i = lid; i < VBR_BS_MAX_ALPHABET; i += VBR_BS_WG) sh_hist[i] = 0u;
+      barrier();
+      const uint begin = slot * VBR_BS_MICRO;
+      const uint end = min(begin + VBR_BS_MICRO, n);
+      for (uint i = begin + lid; i < end; i += VBR_BS_WG) {
+        const uint s = min(uint(sym.v[i]), alphabet - 1u);
+        atomicAdd(sh_hist[s], 1u);
+      }
+      barrier();
+      for (uint i = lid; i < alphabet; i += VBR_BS_WG) hist.v[slot * alphabet + i] = sh_hist[i];
     }
-    barrier();
-    for (uint i = lid; i < alphabet; i += VBR_BS_WG) hist.v[slot * alphabet + i] = sh_hist[i];
     if (gl_SubgroupID == 0u) {  // one subgroup costs the histogram (barrier-free routine)
       const int64_t h = bs_team_cost(tab, alphabet, hist, 0u, 0u);
       if (subgroupElect()) {

@@ -1,0 +1,26 @@
+// Milestone 5 phase A (vbr_m5_abi.h): per-command-rank arrays of one meta-block, after the
+// command encoder. Grid-stride over tokens t < cap: a non-SKIP result is command c = CR[t]
+// (exclusive command-rank scan of the encoder, scratch array VBR_CE_SCR_CR):
+//   csym[c] = command symbol, ctok[c] = t, dscan[c] = 1 if an explicit distance follows.
+// dscan must be zeroed (cap + 1 entries) before; it is scanned in place afterwards.
+// Push: M5Push (b, cap).
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 256) in;
+
+void main() {
+  M5Res res = M5Res(BUFS.results);
+  M5U32 scr = M5U32(BUFS.ce_scratch);
+  M5U16 csym = M5U16(BUFS.csym);
+  M5U32 ctok = M5U32(BUFS.ctok);
+  M5U32 dscan = M5U32(BUFS.dscan);
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint t = gl_GlobalInvocationID.x; t < pc.cap; t += stride) {
+    const uint cmd = res.r[t].cmd;
+    if ((cmd & (VBR_CE_F_SKIP | VBR_CE_F_ERROR)) != 0u) continue;
+    const uint c = scr.v[VBR_CE_SCR_CR * (pc.cap + 1u) + t];
+    csym.v[c] = uint16_t(cmd & VBR_CE_CMD_MASK);
+    ctok.v[c] = t;
+    dscan.v[c] = (cmd & VBR_CE_F_HAS_DIST) != 0u ? 1u : 0u;
+  }
+}

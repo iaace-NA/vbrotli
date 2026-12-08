@@ -1,0 +1,61 @@
+// Milestone 5 phase A (vbr_m5_abi.h): distance-parameter candidates of one meta-block. One
+// workgroup per candidate g < 64: NPOSTFIX = g >> 4, NDIRECT = (g & 15) << NPOSTFIX (libbrotli
+// BrotliBuildMetaBlock's candidate set). Every explicit distance of the block (encoded by the
+// command encoder with NPOSTFIX = NDIRECT = 0) is turned back into its intermediate code and
+// re-encoded (vbr_ce_prefix_encode); the estimate is the Shannon cost of the symbol histogram
+// + 2 bits per used symbol (code-length estimate) + the extra bits:
+//   dcost[g] (float bits).
+// Needs dscan already scanned (exclusive). Push: M5Push (b, cap).
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 256) in;
+
+shared uint sh_hist[520];
+shared uint sh_extra;
+shared float sh_part[256];
+
+void main() {
+  const uint g = gl_WorkGroupID.x;
+  const uint lid = gl_LocalInvocationID.x;
+  const uint np = g >> 4u;
+  const uint nd = (g & 15u) << np;
+  const uint alpha = 16u + nd + (48u << np);
+  for (uint i = lid; i < 520u; i += 256u) sh_hist[i] = 0u;
+  if (lid == 0u) sh_extra = 0u;
+  barrier();
+  M5Res res = M5Res(BUFS.results);
+  M5U32 scr = M5U32(BUFS.ce_scratch);
+  M5U32 ctok = M5U32(BUFS.ctok);
+  M5U32 dscan = M5U32(BUFS.dscan);
+  const uint ncmd = min(m5_num_cmds(), pc.cap);
+  uint extra = 0u;
+  for (uint c = lid; c < ncmd; c += 256u) {
+    if (dscan.v[c + 1u] == dscan.v[c]) continue;
+    const CmdEncResult r = res.r[min(ctok.v[c], pc.cap - 1u)];
+    const uint code = m5_dist_code00(r.dist_sym, r.dist_extra);
+    const CeDistEnc e = vbr_ce_prefix_encode(code, nd, np);
+    atomicAdd(sh_hist[min(e.sym, alpha - 1u)], 1u);
+    extra += e.nbits;
+  }
+  atomicAdd(sh_extra, extra);
+  barrier();
+  float part = 0.0;
+  uint tot = 0u;
+  for (uint i = lid; i < alpha; i += 256u) {
+    const uint c = sh_hist[i];
+    if (c != 0u) {
+      part += 2.0 - float(c) * log2(float(c));
+      tot += c;
+    }
+  }
+  sh_part[lid] = part;
+  barrier();
+  if (lid == 0u) {
+    float s = 0.0;
+    for (uint i = 0u; i < 256u; ++i) s += sh_part[i];
+    float total = 0.0;
+    for (uint i = 0u; i < alpha; ++i) total += float(sh_hist[i]);
+    if (total > 0.0) s += total * log2(total);
+    M5F32(BUFS.dcost).v[g] = s + float(sh_extra);
+  }
+}

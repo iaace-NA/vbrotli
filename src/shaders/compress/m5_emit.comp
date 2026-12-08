@@ -1,0 +1,59 @@
+// Milestone 5 phase C (vbr_m5_abi.h): entries of every command of one meta-block (command
+// symbol + extra bits, command / distance block switches, distance symbol + extra bits) at
+// the positions of the entry layout in vbr_m5_abi.h. Grid-stride over command ranks
+// c < num_cmds. Push: M5Push (b, cap).
+#version 460
+#include "m5_common.glsl"
+layout(local_size_x = 256) in;
+
+void main() {
+  M5DescRef dr = M5DescRef(BUFS.desc);
+  M5U32 area = M5U32(BUFS.desc + VBR_M5_DESC_BYTES);
+  M5Entries e = M5Entries(BUFS.entries);
+  M5U16 codes = M5U16(BUFS.codes);
+  M5U8 depths = M5U8(BUFS.depths);
+  M5U32 btab = M5U32(BUFS.blen_tab);
+  M5Tok tok = M5Tok(BUFS.tokens);
+  M5Res res = M5Res(BUFS.results);
+  M5Meta meta = M5Meta(BUFS.metas);
+  M5U32 ctok = M5U32(BUFS.ctok);
+  M5U32 dscan = M5U32(BUFS.dscan);
+  M5U8 dctx = M5U8(BUFS.dctx);
+  const M5Desc d = dr.d;
+  const uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint c = gl_GlobalInvocationID.x; c < d.num_cmds; c += stride) {
+    const uint t = min(ctok.v[c], pc.cap - 1u);
+    const CmdEncResult r = res.r[t];
+    const uint sym = r.cmd & VBR_CE_CMD_MASK;
+    const uint ins = meta.m[pc.b].ins_base[m5_insert_code(sym)] + r.ins_extra;
+    const uvec4 k = tok.t[t];
+    const uint L = k.y + (k.z & 0xFFFFu) - ins;  // literals before c
+    const uint D = dscan.v[c];
+    const uint K = m5_cmd_base(d, area, c, D);
+    const uint ls = L == 0u ? 0u : m5_block_of(area, d.cat[0].starts, d.cat[0].nblocks, L - 1u);
+    const uint P = K + L + 3u * ls;
+    // Command block switch.
+    const uint cb = m5_block_of(area, d.cat[1].starts, d.cat[1].nblocks, c);
+    if (cb >= 1u && area.v[d.cat[1].starts + cb] == c) m5_put_switch(e, d.num_entries, d.cat[1], cb, P - 3u, area, btab, codes, depths);
+    const uint ct = area.v[d.cat[1].types + cb];
+    const uint ch = min(d.h_cmd + ct * 704u + sym, VBR_M5_MAX_SYMS - 1u);
+    m5_put(e, d.num_entries, P, BitpackEntry(uint(codes.v[ch]), uint(depths.v[ch])));
+    m5_put(e, d.num_entries, P + 1u, BitpackEntry(r.ins_extra, r.nbits & 0xFFu));
+    m5_put(e, d.num_entries, P + 2u, BitpackEntry(r.copy_extra, (r.nbits >> 8u) & 0xFFu));
+    if ((r.cmd & VBR_CE_F_HAS_DIST) != 0u) {
+      const uint Lend = L + ins;
+      const uint lse = Lend == 0u ? 0u : m5_block_of(area, d.cat[0].starts, d.cat[0].nblocks, Lend - 1u);
+      uint Q = K + 3u + Lend + 3u * lse;
+      const uint db = m5_block_of(area, d.cat[2].starts, d.cat[2].nblocks, D);
+      if (db >= 1u && area.v[d.cat[2].starts + db] == D) {
+        m5_put_switch(e, d.num_entries, d.cat[2], db, Q, area, btab, codes, depths);
+        Q += 3u;
+      }
+      const uint dt = area.v[d.cat[2].types + db];
+      const uint tree = area.v[d.map[1].map + (dt << 2u) + uint(dctx.v[D])];
+      const uint dh = min(d.h_dist + tree * d.dist_alphabet + r.dist_sym, VBR_M5_MAX_SYMS - 1u);
+      m5_put(e, d.num_entries, Q, BitpackEntry(uint(codes.v[dh]), uint(depths.v[dh])));
+      m5_put(e, d.num_entries, Q + 1u, BitpackEntry(r.dist_extra, (r.nbits >> 16u) & 0xFFu));
+    }
+  }
+}
