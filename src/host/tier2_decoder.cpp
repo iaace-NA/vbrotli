@@ -72,7 +72,18 @@ Tier2Decoder::Tier2Decoder(Context& ctx, const DecodeTables& tables, const Optio
     : ctx_(&ctx), tables_(tables), opts_(opts) {
   budget_ = opts_.budget != 0 ? opts_.budget : kDefaultBudget;
   if (opts_.spirv.empty()) opts_.spirv = shader_path("parse_tokens.spv");
-  if (opts_.batch_out_bytes == 0) opts_.batch_out_bytes = 128ull << 20;
+  if (opts_.batch_out_bytes == 0) {
+    constexpr uint64_t kMiB = 1ull << 20;
+    const uint64_t budget = ctx.memory_budget_bytes();
+    if (budget == 0) {
+      opts_.batch_out_bytes = 128ull * kMiB;
+    } else {
+      uint64_t pow2 = budget / 64;  // largest power of two <= budget / 64 (clamped below)
+      uint64_t p = 1;
+      while (p * 2 <= pow2) p *= 2;
+      opts_.batch_out_bytes = std::clamp<uint64_t>(p, 16 * kMiB, 128 * kMiB);
+    }
+  }
 
   const DeviceInfo& info = ctx.info();
   const uint32_t size = opts_.subgroup_size != 0 ? opts_.subgroup_size : info.subgroup_size;
@@ -97,6 +108,13 @@ Tier2Decoder::Tier2Decoder(Context& ctx, const DecodeTables& tables, const Optio
   const uint64_t by_alloc =
       max_alloc == 0 ? 1024 : std::max<uint64_t>(1, max_alloc / VBR_DEC_SCRATCH_BYTES);
   scratch_worker_cap_ = static_cast<uint32_t>(std::min<uint64_t>(by_alloc, 1024));
+  // Budget-aware: also cap the scratch arena at 1/8 of the VRAM budget (0 budget = no cap).
+  if (const uint64_t budget = ctx.memory_budget_bytes(); budget != 0) {
+    scratch_worker_cap_ = std::min<uint32_t>(
+        scratch_worker_cap_,
+        static_cast<uint32_t>(std::max<uint64_t>(
+            1, (budget / 8) / static_cast<uint64_t>(VBR_DEC_SCRATCH_BYTES))));
+  }
   ts_period_ns_ = props2.properties.limits.timestampPeriod;
 
   VkQueryPoolCreateInfo qi{};

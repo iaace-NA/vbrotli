@@ -77,7 +77,9 @@ class Tier2Decoder {
     uint32_t budget = 0;            // Pass 1 work units per worker per dispatch (0 = default)
     // Output-region bytes per batch. Device memory per batch ~ 21 bytes per region byte (tokens
     // 16, LiteralBuf 1, out 1, block index 0.25, materializer scratch ~4) + worker scratch.
-    uint64_t batch_out_bytes = 128ull << 20;
+    // 0 = auto: 128 MiB without a memory cap, otherwise clamp(round_down_pow2(cap / 64), 16 MiB,
+    // 128 MiB) from Context::memory_budget_bytes().
+    uint64_t batch_out_bytes = 0;
   };
   static constexpr uint32_t kDefaultBudget = BatchDecoder::kDefaultBudget;
 

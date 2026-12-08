@@ -91,6 +91,13 @@ BatchDecoder::BatchDecoder(Context& ctx, const DecodeTables& tables, std::string
                                 : std::max<uint64_t>(
                                       1, max_alloc / static_cast<uint64_t>(VBR_DEC_SCRATCH_BYTES));
   scratch_worker_cap_ = static_cast<uint32_t>(std::min<uint64_t>(by_alloc, 1024));
+  // Budget-aware: also cap the scratch arena at 1/8 of the VRAM budget (0 budget = no cap).
+  if (const uint64_t budget = ctx_->memory_budget_bytes(); budget != 0) {
+    scratch_worker_cap_ = std::min<uint32_t>(
+        scratch_worker_cap_,
+        static_cast<uint32_t>(std::max<uint64_t>(
+            1, (budget / 8) / static_cast<uint64_t>(VBR_DEC_SCRATCH_BYTES))));
+  }
 }
 
 BatchDecoder::~BatchDecoder() {
