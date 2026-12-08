@@ -30,10 +30,11 @@ struct ZopfliDpProfPush {
 };
 static_assert(sizeof(ZopfliDpProfPush) == 104);
 // zopfli_dp SPIR-V suffix of the fast mask / prof flag (default geometry and NCACHE only).
-std::string fast_suffix(uint32_t fast, bool prof) {
+std::string fast_suffix(uint32_t fast, uint32_t prof) {
   std::string s;
   if (fast != 0) s += "_f" + std::to_string(fast);
-  if (prof) s += "_prof";
+  if (prof == 1) s += "_prof";
+  if (prof == 2) s += "_profc";
   return s;
 }
 
@@ -75,10 +76,11 @@ void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
       (!v.same_geometry_as_default() || v.ncache != 0 || v.counters || v.litpos || v.fast > kZpFastAll)) {
     throw std::invalid_argument("ZopfliParser: fast / prof variants need the default geometry and NCACHE");
   }
-  if (v.prof && !ctx_->info().shader_device_clock) {
-    throw std::invalid_argument("ZopfliParser: prof variant needs shaderDeviceClock (VBR_SHADER_CLOCK=1)");
+  if (v.prof > 2 || (v.prof == 1 && !ctx_->info().shader_device_clock) ||
+      (v.prof == 2 && !ctx_->info().shader_subgroup_clock)) {
+    throw std::invalid_argument("ZopfliParser: prof variant needs the shader clock (VBR_SHADER_CLOCK=1)");
   }
-  if ((v.fast & kZpFastSgProbe) != 0 &&
+  if ((v.fast & (kZpFastSgProbe | kZpFastUni)) != 0 &&
       (ctx_->info().subgroup_size < 8 || ctx_->info().subgroup_size > 128 ||
        ctx_->info().min_subgroup_size < 8 || ctx_->info().max_subgroup_size > 128)) {
     throw std::invalid_argument("ZopfliParser: fast sgprobe variant needs subgroup sizes 8..128");

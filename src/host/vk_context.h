@@ -120,6 +120,7 @@ struct DeviceInfo {
   // VK_KHR_shader_clock shaderDeviceClock: enabled only when VBR_SHADER_CLOCK=1 is set and the
   // device supports it (diagnostic shader clocks, e.g. the zopfli_dp "prof" variant).
   bool shader_device_clock = false;
+  bool shader_subgroup_clock = false;  // (same condition) shaderSubgroupClock
   // Total device-local memory; clamped to the VBR_MAX_VRAM_MB cap when a cap is set.
   VkDeviceSize device_local_bytes = 0;
 };

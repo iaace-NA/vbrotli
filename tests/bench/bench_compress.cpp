@@ -792,7 +792,7 @@ void apply_copts(const Opts& o, vbr::Compressor::Options& co) {
     else if (k == "zopfli_ncache") co.zopfli_ncache = u;
     else if (k == "zopfli_counters") co.zopfli_counters = u != 0;
     else if (k == "zopfli_dp_fast") co.zopfli_dp_fast = u;
-    else if (k == "zopfli_prof") co.zopfli_prof = u != 0;
+    else if (k == "zopfli_prof") co.zopfli_prof = u;
     else if (k == "zopfli_litctx") co.zopfli_litctx = u;
     else if (k == "zopfli_litctx_alpha") co.zopfli_litctx_alpha = std::stof(v);
     else if (k == "short_mask") co.short_mask = u;

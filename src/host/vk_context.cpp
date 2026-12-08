@@ -638,7 +638,7 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
   // Optional diagnostic: shader realtime clocks (VBR_SHADER_CLOCK=1 only; off by default).
   VkPhysicalDeviceShaderClockFeaturesKHR clock_features{};
   clock_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR;
-  bool shader_device_clock = false;
+  bool shader_device_clock = false, shader_subgroup_clock = false;
   if (const char* sc = std::getenv("VBR_SHADER_CLOCK");
       sc != nullptr && std::strcmp(sc, "1") == 0 &&
       has_device_extension(impl.physical_device, VK_KHR_SHADER_CLOCK_EXTENSION_NAME)) {
@@ -655,6 +655,7 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
       clock_features.pNext = features_2.pNext;
       features_2.pNext = &clock_features;
       shader_device_clock = true;
+      shader_subgroup_clock = supported.shaderSubgroupClock == VK_TRUE;
     }
   }
 
@@ -711,6 +712,7 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
     impl.info.device_local_bytes = device_local_bytes(impl.physical_device);
     impl.info.shared_int64_atomics = shared_int64_atomics;
     impl.info.shader_device_clock = shader_device_clock;
+    impl.info.shader_subgroup_clock = shader_subgroup_clock;
     if (impl.memory_budget_bytes != 0) {
       // Report the budgeted size so code that sizes itself from it (e.g.
       // BatchDecoder::auto_worker_count) automatically stays inside the cap.

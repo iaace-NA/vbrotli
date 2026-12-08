@@ -53,9 +53,10 @@ foreach(_dp zopfli_dp zopfli_dp_i64)
   # literal-cost oracle (Compressor::Options::zopfli_litctx): per-position literal costs in the DP
   vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
                          NAME ${_dp}_lit DEFINES -DVBR_ZP_LITPOS)
-  # M7 Phase D Track 1 (ZopfliVariant::fast mask f: 1 NOSHORT, 2 NODIST, 4 SGPROBE) and the
+  # M7 Phase D Track 1 (ZopfliVariant::fast mask f: 1 NOSHORT, 2 NODIST, 4 SGPROBE, 8 UNI;
+  # compiled: 1..7, 8, 9) and the
   # per-phase clock profile (ZopfliVariant::prof, -DVBR_ZP_PROF), of the production kernel too
-  foreach(_f 0 1 2 3 4 5 6 7)
+  foreach(_f 0 1 2 3 4 5 6 7 8 9)
     set(_defs)
     math(EXPR _b "${_f} & 1")
     if(_b)
@@ -69,6 +70,10 @@ foreach(_dp zopfli_dp zopfli_dp_i64)
     if(_b)
       list(APPEND _defs -DVBR_ZP_SGPROBE)
     endif()
+    math(EXPR _b "${_f} & 8")
+    if(_b)
+      list(APPEND _defs -DVBR_ZP_UNI)
+    endif()
     if(NOT _f EQUAL 0)
       vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
                              NAME ${_dp}_f${_f} DEFINES ${_defs})
@@ -78,6 +83,8 @@ foreach(_dp zopfli_dp zopfli_dp_i64)
     endif()
     vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
                            NAME ${_pn} DEFINES ${_defs} -DVBR_ZP_PROF)
+    vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
+                           NAME ${_pn}c DEFINES ${_defs} -DVBR_ZP_PROF -DVBR_ZP_PROF_CYC)
   endforeach()
 endforeach()
 foreach(_s zp_ctxlit zp_ctxcost)

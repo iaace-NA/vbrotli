@@ -43,12 +43,15 @@ namespace vbr {
 //     fused, no barrier 1; only valid with short_mask == 0, so record_dp uses it only for
 //     short_mask == 0 and the variant without this bit otherwise), kZpFastNoDist (-DVBR_ZP_NODIST:
 //     no s_dist / phase C / barrier 4), kZpFastSgProbe (-DVBR_ZP_SGPROBE: per-subgroup ring probes
-//     and short copies, no barrier 2; needs subgroup size 8..128);
+//     and short copies, no barrier 2; needs subgroup size 8..128), kZpFastUni (-DVBR_ZP_UNI:
+//     wave-uniform LDS reads broadcast into scalar registers; compiled alone and with NoShort only);
 //   prof: -DVBR_ZP_PROF per-phase realtime clocks per subgroup (ZopfliParser::read_prof; needs
 //     DeviceInfo::shader_device_clock, VBR_SHADER_CLOCK=1), default geometry / NCACHE only.
 // Every DP variant exists in both flavours (zopfli_dp<suffix> / zopfli_dp_i64<suffix>); the parser
 // uses the flavour of its production DP (dp_int64(), VBR_ZP_NO_INT64).
-enum ZopfliFast : uint32_t { kZpFastNoShort = 1, kZpFastNoDist = 2, kZpFastSgProbe = 4, kZpFastAll = 7 };
+enum ZopfliFast : uint32_t {
+  kZpFastNoShort = 1, kZpFastNoDist = 2, kZpFastSgProbe = 4, kZpFastUni = 8, kZpFastAll = 15
+};
 struct ZopfliVariant {
   uint32_t tile = VBR_ZP_TILE;
   uint32_t warm = VBR_ZP_WARM;
@@ -56,7 +59,7 @@ struct ZopfliVariant {
   bool counters = false;
   bool litpos = false;
   uint32_t fast = 0;    // ZopfliFast mask
-  bool prof = false;
+  uint32_t prof = 0;    // 1 realtime clock ("_prof"), 2 subgroup cycle clock ("_profc")
   bool is_default() const {
     return tile == VBR_ZP_TILE && warm == VBR_ZP_WARM && ncache == 0 && !counters && !litpos &&
            fast == 0 && !prof;

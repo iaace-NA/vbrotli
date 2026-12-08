@@ -28,7 +28,9 @@
 // -DVBR_ZP_NODIST (no s_dist / phase C / barrier 4: the winning edge's distance is derived from
 // its key = (src chunk, len, cand, sub) when the node is resolved and again in the backtrack),
 // -DVBR_ZP_SGPROBE (ring probes + short copies of nodes 2, 3 per subgroup: no barrier 2; the
-// resolved info of chunk c is stored one chunk later, chunk c - 1 is read from registers).
+// resolved info of chunk c is stored one chunk later, chunk c - 1 is read from registers),
+// -DVBR_ZP_UNI (wave-uniform reads via subgroupBroadcastFirst: phase X and the edge-segment scans
+// on scalar registers; no barrier change).
 // Frames: positions are frame positions [0, n) (candidates, dictionary candidates, output);
 // input bytes are read at absolute position abs_base + p from pc.data (the whole input), so
 // ring probes may reach back_base bytes before the frame (a meta-block parsed on its own with
@@ -40,14 +42,24 @@
 #extension GL_EXT_shader_atomic_int64 : require
 #endif
 #ifdef VBR_ZP_PROF
-#extension GL_EXT_shader_realtime_clock : require
 #extension GL_KHR_shader_subgroup_basic : require
-#define PROF_T(k) { const uint64_t now_ = clockRealtimeEXT(); prof[k] += uint(now_ - prof_t); prof_t = now_; }
+#ifdef VBR_ZP_PROF_CYC
+// subgroup-scope shader clock (cycles; cheap on RDNA) instead of the device realtime clock
+#extension GL_ARB_shader_clock : require
+#define ZP_CLOCK() clockARB()
+#else
+#extension GL_EXT_shader_realtime_clock : require
+#define ZP_CLOCK() clockRealtimeEXT()
+#endif
+#define PROF_T(k) { const uint64_t now_ = ZP_CLOCK(); prof[k] += uint(now_ - prof_t); prof_t = now_; }
 #else
 #define PROF_T(k)
 #endif
-#if defined(VBR_ZP_NOSHORT) || defined(VBR_ZP_NODIST) || defined(VBR_ZP_SGPROBE)
+#if defined(VBR_ZP_NOSHORT) || defined(VBR_ZP_NODIST) || defined(VBR_ZP_SGPROBE) || defined(VBR_ZP_UNI)
 #define ZP_FAST 1
+#endif
+#ifdef VBR_ZP_UNI
+#extension GL_KHR_shader_subgroup_ballot : require
 #endif
 #ifdef VBR_ZP_NOSHORT
 #define ZP_SHORT 0
@@ -474,7 +486,7 @@ void main() {
 #ifdef VBR_ZP_PROF
   uint prof[16];
   for (uint k = 0u; k < 16u; ++k) prof[k] = 0u;
-  uint64_t prof_t = clockRealtimeEXT();
+  uint64_t prof_t = ZP_CLOCK();
 #endif
 
   // ---- domain bytes + cost tables ------------------------------------------------------------
@@ -909,6 +921,14 @@ void main() {
 // ============================================================================================
 // Phase D Track 1 variants (see the top): same DP, same output, fewer barriers per chunk.
 // ============================================================================================
+#ifdef VBR_ZP_UNI
+// Wave-uniform values (phase X is identical in every thread; a subgroup lies inside one chunk
+// node's lanes, so node-q data is uniform too): read once into scalar registers, so the serial
+// chains and the segment scans run on the SALU instead of 64 identical VALU lanes.
+#define ZU(x) subgroupBroadcastFirst(x)
+#else
+#define ZU(x) (x)
+#endif
 #ifdef VBR_ZP_NODIST
 // Order-isomorphic key with room for the edge's sub index (ring probe r / short candidate idx):
 // tag = chunk of src (10 bits; domains < 4096 nodes), len (12 bits), cand (4), sub (6). For a
@@ -935,7 +955,7 @@ void main() {
 #define FRLEN(r) ring_len(b, q, hit, cap, r)
 #define FRL_ARG hit
 uint ring_len(uint b, uint q, uint hit, uint cap, uint r) {
-  return ((hit >> r) & 1u) != 0u ? min(s_plen[b][q][r], cap) : 0u;
+  return ((hit >> r) & 1u) != 0u ? min(ZU(s_plen[b][q][r]), cap) : 0u;
 }
 #endif
 // best short copy of the node per length 2 / 3 (cost << 8 | cand, INF = none)
@@ -950,7 +970,7 @@ uint ring_len(uint b, uint q, uint hit, uint cap, uint r) {
 uvec2 f_edge_at(uint b, uint q, uint maxl, FRL_DECL, uint cap FSB_DECL, uint e) {
   uint prev = 3u, e0 = 0u;
   for (uint k = 0u; k < 8u; ++k) {
-    const uint L = min(s_clen[b][q][k], maxl);
+    const uint L = min(ZU(s_clen[b][q][k]), maxl);
     if (L <= prev) continue;
     const bool longm = L > pc.max_zopfli_len;
     const uint cnt = longm ? 1u : (L - prev);
@@ -958,7 +978,7 @@ uvec2 f_edge_at(uint b, uint q, uint maxl, FRL_DECL, uint cap FSB_DECL, uint e) 
     e0 += cnt;
     prev = L;
   }
-  const uint dl = s_clen[b][q][8];
+  const uint dl = ZU(s_clen[b][q][8]);
   if (dl >= VBR_ZP_MIN_LEN && dl <= maxl) {
     if (e == e0) return uvec2(dl, VBR_ZP_CAND_DICT);
     ++e0;
@@ -986,7 +1006,7 @@ uint f_edge_scan(uint b, uint q, uint maxl, FRL_DECL, uint cap FSB_DECL, uint wa
                  inout uvec2 lc[NCACHE]) {
   uint prev = 3u, e0 = 0u;
   for (uint k = 0u; k < 8u; ++k) {
-    const uint L = min(s_clen[b][q][k], maxl);
+    const uint L = min(ZU(s_clen[b][q][k]), maxl);
     if (L <= prev) continue;
     const bool longm = L > pc.max_zopfli_len;
     const uint cnt = longm ? 1u : (L - prev);
@@ -998,7 +1018,7 @@ uint f_edge_scan(uint b, uint q, uint maxl, FRL_DECL, uint cap FSB_DECL, uint wa
     e0 += cnt;
     prev = L;
   }
-  const uint dl = s_clen[b][q][8];
+  const uint dl = ZU(s_clen[b][q][8]);
   if (dl >= VBR_ZP_MIN_LEN && dl <= maxl) {
     for (uint kk = 0u; kk < NCACHE; ++kk) {
       if (want[kk] == e0) lc[kk] = uvec2(dl, VBR_ZP_CAND_DICT);
@@ -1106,7 +1126,7 @@ void main() {
 #ifdef VBR_ZP_PROF
   uint prof[16];
   for (uint k = 0u; k < 16u; ++k) prof[k] = 0u;
-  uint64_t prof_t = clockRealtimeEXT();
+  uint64_t prof_t = ZP_CLOCK();
 #endif
 
   // ---- domain bytes + cost tables ------------------------------------------------------------
@@ -1202,7 +1222,7 @@ void main() {
 
   // ---- forward DP ----------------------------------------------------------------------------
   const uint nchunks = D / 4u + 1u;
-  const uint q = tid / LPN;
+  const uint q = ZU(tid) / LPN;
   const uint lane = tid % LPN;
   uint pcost = 0u, pins = 0u, pL = 0u, pP = VBR_ZP_PNONE;  // node 4c - 1
 #ifdef VBR_ZP_SGPROBE
@@ -1241,19 +1261,19 @@ void main() {
       const uint j = c4 + r;
       djv[r] = 0u;
       if (j == 0u || j > D) continue;
-      const uint key = ck_get(j).x;
+      const uint key = ZU(ck_get(j).x);
       if (key == VBR_ZP_INF) continue;
       const uint src = j - ZKLEN(key);
       const uint cand = ZKCAND(key);
       const uint sub = ZKSUB(key);
       if (cand < 8u) {
-        djv[r] = ZpU2RO(pc.cands).v[(a + src - pc.cand_base) * pc.K + cand].y;
+        djv[r] = ZU(ZpU2RO(pc.cands).v[(a + src - pc.cand_base) * pc.K + cand].y);
       } else if (cand == VBR_ZP_CAND_DICT) {
         djv[r] = 0x80000000u;
       } else if (cand == VBR_ZP_CAND_SHORT && sub >= 16u) {
         djv[r] = sub - 15u;
       } else {
-        uvec2 v = RES_GET(src);
+        uvec2 v = ZU(RES_GET(src));
         uint base = v.y;
         for (uint k = vbr_zp_ring_idx(sub); k > 0u; --k) {
           const uint pp = vbr_zp_unpack_p(v.x);
@@ -1261,7 +1281,7 @@ void main() {
             base = 0u;
             break;
           }
-          v = RES_GET(pp);
+          v = ZU(RES_GET(pp));
           base = v.y;
         }
         djv[r] = base == 0u ? 0u : uint(int(base) + vbr_zp_ring_off(sub));
@@ -1275,15 +1295,15 @@ void main() {
       if (j == 0u) {
         nc[r] = 0u;
       } else {
-        const uint lit = pcost + LIT_COST(a, j);
-        const uvec2 kc = ck_get(j);
+        const uint lit = pcost + ZU(LIT_COST(a, j));
+        const uvec2 kc = ZU(ck_get(j));
         const uint ci = kc.y;
         if (ci <= lit) {
           const uint key = kc.x;
-          const uint dj = DJ(r, j);
+          const uint dj = ZU(DJ(r, j));
           const uint len = ZKLEN(key);
           const uint src = j - len;
-          const uvec2 vs = RES_GET(src);
+          const uvec2 vs = ZU(RES_GET(src));
           const uint Ls = vs.y;
           nc[r] = ci;
           if ((dj & 0x80000000u) != 0u || dj == Ls) {
@@ -1313,7 +1333,7 @@ void main() {
       rg.x = nL[q];
       uint pp = nP[q];
       for (uint k = 1u; k < 4u && pp != VBR_ZP_PNONE; ++k) {
-        const uvec2 v = RES_GET(pp);  // pp < 4c
+        const uvec2 v = ZU(RES_GET(pp));  // pp < 4c
         rg[k] = v.y;
         pp = vbr_zp_unpack_p(v.x);
       }
@@ -1348,15 +1368,15 @@ void main() {
     for (uint r = 2u; r < 4u; ++r) {
       const uint j = c4 + r;
       if (j > D) break;
-      const uint lit = pcost + LIT_COST(a, j);
-      const uvec2 kc = ck_get(j);
+      const uint lit = pcost + ZU(LIT_COST(a, j));
+      const uvec2 kc = ZU(ck_get(j));
       uint ci = kc.y;
       uint key = kc.x;
       uint sq = 4u, sl = 0u;
       for (uint l = 2u; l <= 3u; ++l) {
         if (r < l) continue;
         const uint qs = r - l;
-        const uint pk = s_sb[buf][qs][l - 2u];
+        const uint pk = ZU(s_sb[buf][qs][l - 2u]);
         if (pk == VBR_ZP_INF) continue;
         const uint sc = nc[qs] + (pk >> 8u);
         const uint sk = ZKEY(c4 + qs, l, VBR_ZP_CAND_SHORT, pk & 0xFFu);
@@ -1371,17 +1391,17 @@ void main() {
         uint src, dj, Ls, Ps;
         if (sq < 4u) {
           src = c4 + sq;
-          dj = vbr_zp_short_cand_dist(s_sb[buf][sq][sl - 2u] & 0xFFu, s_rg[sq].x, s_rg[sq].y,
-                                      s_rg[sq].z, s_rg[sq].w);
+          const uvec4 rgs = ZU(s_rg[sq]);
+          dj = vbr_zp_short_cand_dist(ZU(s_sb[buf][sq][sl - 2u]) & 0xFFu, rgs.x, rgs.y, rgs.z, rgs.w);
           Ls = nL[sq];
           Ps = nP[sq];
 #ifndef VBR_ZP_NODIST
           if (tid == r) s_dist[j] = dj;
 #endif
         } else {
-          dj = DJ(r, j);
+          dj = ZU(DJ(r, j));
           src = j - ZKLEN(key);
-          const uvec2 vs = RES_GET(src);
+          const uvec2 vs = ZU(RES_GET(src));
           Ls = vs.y;
           Ps = vbr_zp_unpack_p(vs.x);
         }
@@ -1416,7 +1436,7 @@ void main() {
           rg[k] = nL[pp - c4];
           pp = nP[pp - c4];
         } else {
-          const uvec2 v = RES_GET(pp);
+          const uvec2 v = ZU(RES_GET(pp));
           rg[k] = v.y;
           pp = vbr_zp_unpack_p(v.x);
         }
@@ -1469,7 +1489,7 @@ void main() {
 #if ZP_SHORT
     uvec2 sb;
     if (q < 2u) {
-      sb = uvec2(s_sb[buf][q][0], s_sb[buf][q][1]);  // final since barrier 1
+      sb = ZU(uvec2(s_sb[buf][q][0], s_sb[buf][q][1]));  // final since barrier 1
     } else {
       uint m2 = VBR_ZP_INF, m3 = VBR_ZP_INF;
       if (j < D) {
@@ -1515,9 +1535,9 @@ void main() {
     PROF_T(5)
     barrier();
     PROF_T(6)
-    const uint hit = s_hit[buf][q];
+    const uint hit = ZU(s_hit[buf][q]);
 #if ZP_SHORT
-    const uvec2 sb = uvec2(s_sb[buf][q][0], s_sb[buf][q][1]);
+    const uvec2 sb = ZU(uvec2(s_sb[buf][q][0], s_sb[buf][q][1]));
 #endif
     if (tid < 4u && c4 + tid <= D) {
       ck_set(c4 + tid, nL[tid], nI[tid] | vbr_zp_pack_p(nP[tid]));

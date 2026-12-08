@@ -48,7 +48,7 @@ struct Options {
   std::vector<uint32_t> bench_mib = {16, 64};
   int iters = 3;
   bool check = true;         // --no-check: benchmark only (no synthetic / per-file checks)
-  bool prof = false;         // DP phase clocks (ZopfliVariant::prof; VBR_SHADER_CLOCK=1)
+  uint32_t prof = 0;         // DP phase clocks (ZopfliVariant::prof: 1 realtime, 2 cycles)
   // DP configuration (defaults: the original test setup; production q10 = --K 4 --maxz10 64
   // --smask10 0, q11 = --R 512 --maxz11 150 --smask11 0xFFFFFFFF)
   uint32_t K = 8;
@@ -557,8 +557,8 @@ int main(int argc, char** argv) {
     else if (a == "--silesia-cap") o.silesia_cap = std::strtoull(next(), nullptr, 0);
     else if (a == "--no-silesia") o.silesia = false;
     else if (a == "--dir") o.dir = next();
-    else if (a == "--prof") {
-      o.prof = true;
+    else if (a == "--prof" || a == "--profc") {
+      o.prof = a == "--prof" ? 1 : 2;
       setenv("VBR_SHADER_CLOCK", "1", 1);  // shaderDeviceClock for the DP clocks
     }
     else if (a == "--K") o.K = uint32_t(std::atoi(next()));

@@ -149,7 +149,7 @@ class Compressor {
     // short_mask == 0, 2 no s_dist / phase C, 4 per-subgroup ring probes); zopfli_prof = the DP's
     // per-phase realtime clocks (BatchStats::zp_prof; needs VBR_SHADER_CLOCK=1).
     uint32_t zopfli_dp_fast = 0;
-    bool zopfli_prof = false;
+    uint32_t zopfli_prof = 0;  // 1 realtime clock, 2 subgroup cycle clock
     // Literal-cost ORACLE (diagnostic, q10 / q11 with >= 2 passes): DP passes >= 2 cost every
     // literal edge per position from context statistics of the previous pass's literals
     // (zp_ctxlit / zp_ctxcost -> zopfli_dp_lit): 0 = off (region order-0 tables), 1..4 = RFC 7932
