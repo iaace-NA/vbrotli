@@ -14,8 +14,22 @@
 #include <iterator>
 #include <vector>
 
+#include <unistd.h>  // getpid (pipeline cache temporary file)
+
 #ifndef VBR_SHADER_DIR
 #define VBR_SHADER_DIR ""
+#endif
+
+#ifdef VBR_EMBED_SHADERS
+// Build-time embedded SPIR-V (CMake option VBR_EMBED_SHADERS: generated embedded_spv.S +
+// embedded_spv_table.cpp, one entry per shader registered with vbr_add_shaders()).
+struct VbrEmbeddedSpv {
+  const char* name;  // file name, e.g. "bitpack.spv"
+  const unsigned char* begin;
+  const unsigned char* end;
+};
+extern "C" const VbrEmbeddedSpv vbr_embedded_spv[];
+extern "C" const unsigned vbr_embedded_spv_count;
 #endif
 
 namespace vbr {
@@ -360,10 +374,32 @@ Buffer allocate_buffer(VkDevice device, VmaAllocator allocator, VkDeviceSize siz
   return out;
 }
 
+// Embedded copy of `path`'s file name, or false (not embedded / embedding off).
+bool read_embedded_spirv([[maybe_unused]] const std::string& path,
+                         [[maybe_unused]] std::vector<uint32_t>& code) {
+#ifdef VBR_EMBED_SHADERS
+  const std::string name = std::filesystem::path(path).filename().string();
+  for (unsigned i = 0; i < vbr_embedded_spv_count; ++i) {
+    const VbrEmbeddedSpv& e = vbr_embedded_spv[i];
+    if (name != e.name) continue;
+    const size_t bytes = static_cast<size_t>(e.end - e.begin);
+    if (bytes % 4 != 0) throw std::runtime_error("embedded SPIR-V size is not a multiple of 4: " + name);
+    code.resize(bytes / 4);
+    std::memcpy(code.data(), e.begin, bytes);
+    return true;
+  }
+#endif
+  return false;
+}
+
 std::vector<uint32_t> read_spirv(const std::string& path) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) {
-    throw std::runtime_error("cannot open SPIR-V file: " + path);
+    std::vector<uint32_t> code;
+    if (read_embedded_spirv(path, code)) return code;
+    throw std::runtime_error("cannot open SPIR-V file: " + path +
+                             " (shader directory: set VBR_SHADER_DIR, or install the shaders next to "
+                             "the executable in shaders/ or ../share/vbrotli/shaders/)");
   }
   const std::streamoff end = file.tellg();
   if (end < 0 || static_cast<uint64_t>(end) % 4 != 0) {
@@ -399,6 +435,7 @@ struct Context::Impl {
   VkSemaphore timeline = VK_NULL_HANDLE;
   uint64_t timeline_value = 0;
   VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+  size_t pipeline_cache_loaded_bytes = 0;  // bytes read from pipeline_cache_path (0: none)
 
   std::unique_ptr<StagingRing> upload_ring;
   std::unique_ptr<StagingRing> readback_ring;
@@ -499,15 +536,28 @@ Context::~Context() {
   }
   if (impl.pipeline_cache != VK_NULL_HANDLE) {
     if (!impl.opts.pipeline_cache_path.empty()) {
-      // Save the pipeline cache; ignore all I/O errors.
+      // Save the pipeline cache when it grew (new pipelines were compiled); ignore all I/O
+      // errors. Written to a per-process temporary file, then renamed over the cache file, so
+      // concurrent processes never see a partly written cache.
       size_t size = 0;
       if (vkGetPipelineCacheData(impl.device, impl.pipeline_cache, &size, nullptr) == VK_SUCCESS &&
-          size > 0) {
+          size > 0 && size != impl.pipeline_cache_loaded_bytes) {
         std::vector<char> data(size);
         if (vkGetPipelineCacheData(impl.device, impl.pipeline_cache, &size, data.data()) ==
             VK_SUCCESS) {
-          std::ofstream out(impl.opts.pipeline_cache_path, std::ios::binary);
-          if (out) out.write(data.data(), static_cast<std::streamsize>(size));
+          namespace fs = std::filesystem;
+          std::error_code ec;
+          const fs::path target(impl.opts.pipeline_cache_path);
+          if (target.has_parent_path()) fs::create_directories(target.parent_path(), ec);
+          fs::path tmp = target;
+          tmp += ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+          bool ok = false;
+          {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            ok = static_cast<bool>(out.write(data.data(), static_cast<std::streamsize>(size)));
+          }
+          if (ok) fs::rename(tmp, target, ec);
+          if (!ok || ec) fs::remove(tmp, ec);
         }
       }
     }
@@ -770,6 +820,7 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
     if (!opts.pipeline_cache_path.empty() && std::filesystem::exists(opts.pipeline_cache_path)) {
       std::ifstream file(opts.pipeline_cache_path, std::ios::binary);
       cache_data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+      impl.pipeline_cache_loaded_bytes = cache_data.size();
       cache_info.initialDataSize = cache_data.size();
       cache_info.pInitialData = cache_data.data();
     }
@@ -1263,10 +1314,47 @@ void Context::cmd_barrier(VkCommandBuffer cmd) {
 // ---------------------------------------------------------------------------
 // shader_path
 // ---------------------------------------------------------------------------
+namespace {
+
+// True when `dir` is a directory holding at least one *.spv file.
+bool has_spirv_files(const std::filesystem::path& dir) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec)) return false;
+  for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    if (it->path().extension() == ".spv") return true;
+  }
+  return false;
+}
+
+// Shader directory when VBR_SHADER_DIR is not set, resolved once per process: the first of
+// <executable dir>/shaders, <executable dir>/../share/vbrotli/shaders (an installed tree) and the
+// build tree's directory (compiled in) that holds *.spv files; the build tree's directory when
+// none does (read_spirv() then falls back to the embedded copies, if built in).
+const std::string& default_shader_dir() {
+  static const std::string dir = [] {
+    std::vector<std::filesystem::path> candidates;
+    std::error_code ec;
+    const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !exe.empty()) {
+      candidates.push_back(exe.parent_path() / "shaders");
+      candidates.push_back(exe.parent_path() / ".." / "share" / "vbrotli" / "shaders");
+    }
+    const std::string built_in = VBR_SHADER_DIR;
+    if (!built_in.empty()) candidates.push_back(built_in);
+    for (const std::filesystem::path& c : candidates) {
+      if (has_spirv_files(c)) return c.lexically_normal().string();
+    }
+    return built_in;
+  }();
+  return dir;
+}
+
+}  // namespace
+
 std::string shader_path(const std::string& spv_name) {
   const char* env = std::getenv("VBR_SHADER_DIR");
-  const std::string dir =
-      (env != nullptr && *env != '\0') ? std::string(env) : std::string(VBR_SHADER_DIR);
+  const std::string& dir =
+      (env != nullptr && *env != '\0') ? std::string(env) : default_shader_dir();
   if (dir.empty()) return spv_name;
   if (dir.back() == '/') return dir + spv_name;
   return dir + "/" + spv_name;

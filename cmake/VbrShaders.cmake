@@ -37,6 +37,10 @@ function(vbr_add_shaders)
   endforeach()
 
   add_custom_target(${VBR_SHADERS_TARGET} ALL DEPENDS ${_spvs})
+  # Registry for install() / VBR_EMBED_SHADERS (top-level CMakeLists.txt). Diagnostic variants
+  # (vbr_add_shader_variant) are not registered.
+  set_property(GLOBAL APPEND PROPERTY VBR_SHADER_TARGETS ${VBR_SHADERS_TARGET})
+  set_property(GLOBAL APPEND PROPERTY VBR_SHADER_SPVS ${_spvs})
 endfunction()
 
 # vbr_add_shader_variant(OUT_LIST <var> SOURCE <file> NAME <basename> DEFINES <-D...>...)
