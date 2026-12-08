@@ -27,8 +27,12 @@
 #include "vk_context.h"
 
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -42,7 +46,14 @@
 
 namespace fs = std::filesystem;
 
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+
 namespace {
+
+// Process umask, read once at startup (umask(0)/umask(old)); used to set output permissions.
+mode_t g_umask_value = 0;
 
 enum class Mode { kDecompress, kCompress, kSelftest };
 
@@ -217,6 +228,101 @@ bool check_targets(std::vector<fs::path>& targets, const Options& opts) {
   return true;
 }
 
+// Writes `data` (n bytes) to `target` atomically, never through a symlink:
+//   - creates a temp file in the SAME directory as target with mkstemp (O_CREAT|O_EXCL: never
+//     follows or reuses an existing path) and writes all bytes (handling short writes / EINTR);
+//   - chmods it to 0666 & ~umask and closes it;
+//   - with force: rename(tmp, target), which replaces a symlink AT target itself;
+//   - without force: publishes without replacing anything (renameat2 RENAME_NOREPLACE, falling
+//     back to link()+unlink() on kernels/glibc without it), so an existing file or a raced
+//     symlink at target is never overwritten or written through.
+// On any failure the temp file is unlinked and false is returned with a message in *err.
+bool write_output_atomically(const std::string& target, const uint8_t* data, size_t n, bool force,
+                             std::string* err) {
+  const fs::path p(target);
+  std::string tmpl = (p.parent_path() / ("." + p.filename().string() + ".XXXXXX")).string();
+  std::vector<char> tbuf(tmpl.begin(), tmpl.end());
+  tbuf.push_back('\0');
+  const int fd = ::mkstemp(tbuf.data());
+  if (fd < 0) {
+    *err = strerror(errno);
+    return false;
+  }
+  const std::string tmp = tbuf.data();
+
+  bool ok = true;
+  size_t off = 0;
+  while (off < n) {
+    const ssize_t w = ::write(fd, data + off, n - off);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      *err = strerror(errno);
+      ok = false;
+      break;
+    }
+    off += static_cast<size_t>(w);
+  }
+  bool fd_closed = false;
+  if (ok) {
+    if (::fchmod(fd, static_cast<mode_t>(0666 & ~g_umask_value)) != 0) {
+      *err = strerror(errno);
+      ok = false;
+    } else if (::close(fd) != 0) {
+      *err = strerror(errno);
+      ok = false;
+    }
+    fd_closed = true;
+  }
+  if (!ok) {
+    if (!fd_closed) ::close(fd);
+    ::unlink(tmp.c_str());
+    return false;
+  }
+
+  if (force) {
+    // rename() replaces the directory entry itself; a symlink at target is never followed.
+    if (::rename(tmp.c_str(), target.c_str()) != 0) {
+      *err = strerror(errno);
+      ::unlink(tmp.c_str());
+      return false;
+    }
+    return true;
+  }
+
+#ifdef SYS_renameat2
+  if (::syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, target.c_str(), RENAME_NOREPLACE) ==
+      0) {
+    return true;
+  }
+  if (errno == EEXIST) {
+    *err = "already exists (use -f to overwrite)";
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  if (errno != EINVAL && errno != ENOSYS) {
+    *err = strerror(errno);
+    ::unlink(tmp.c_str());
+    return false;
+  }
+#endif
+  // Fallback (no renameat2 / no RENAME_NOREPLACE): link() fails with EEXIST if target exists
+  // (including a symlink planted by a race); then remove the temp file.
+  if (::link(tmp.c_str(), target.c_str()) != 0) {
+    if (errno == EEXIST) {
+      *err = "already exists (use -f to overwrite)";
+    } else {
+      *err = strerror(errno);
+    }
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  if (::unlink(tmp.c_str()) != 0) {
+    *err = strerror(errno);
+    return false;
+  }
+  return true;
+}
+
 int run_decompress(vbr::Context& ctx, const Tables& tb, Options& opts) {
   if (opts.files.empty()) {
     std::fprintf(stderr, "error: no input files\n");
@@ -307,18 +413,11 @@ int run_decompress(vbr::Context& ctx, const Tables& tb, Options& opts) {
       }
       std::fflush(stdout);
     } else {
-      FILE* f = std::fopen(targets[i].c_str(), "wb");
-      if (f == nullptr) {
+      std::string err;
+      if (!write_output_atomically(targets[i].string(), it.out.bytes.data(), it.out.bytes.size(),
+                                   opts.force, &err)) {
         ++failures;
-        std::fprintf(stderr, "error: cannot write %s\n", targets[i].c_str());
-        continue;
-      }
-      const size_t n =
-          it.out.bytes.empty() ? 0 : std::fwrite(it.out.bytes.data(), 1, it.out.bytes.size(), f);
-      std::fclose(f);
-      if (n != it.out.bytes.size()) {
-        ++failures;
-        std::fprintf(stderr, "error: short write to %s\n", targets[i].c_str());
+        std::fprintf(stderr, "error: cannot write %s: %s\n", targets[i].c_str(), err.c_str());
       }
     }
   }
@@ -426,17 +525,10 @@ int run_compress(vbr::Context& ctx, const Options& opts) {
       if (!br.empty()) std::fwrite(br.data(), 1, br.size(), stdout);
       std::fflush(stdout);
     } else {
-      FILE* f = std::fopen(targets[i].c_str(), "wb");
-      if (f == nullptr) {
+      std::string err;
+      if (!write_output_atomically(targets[i].string(), br.data(), br.size(), opts.force, &err)) {
         ++failures;
-        std::fprintf(stderr, "error: cannot write %s\n", targets[i].c_str());
-        continue;
-      }
-      const size_t n = br.empty() ? 0 : std::fwrite(br.data(), 1, br.size(), f);
-      std::fclose(f);
-      if (n != br.size()) {
-        ++failures;
-        std::fprintf(stderr, "error: short write to %s\n", targets[i].c_str());
+        std::fprintf(stderr, "error: cannot write %s: %s\n", targets[i].c_str(), err.c_str());
       }
     }
   }
@@ -537,6 +629,12 @@ int run_selftest(vbr::Context& ctx, const Tables& tb, const std::string& dir) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Read the process umask once (and restore it) so output files get 0666 & ~umask.
+  {
+    const mode_t old = ::umask(0);
+    ::umask(old);
+    g_umask_value = old;
+  }
   Options opts;
   std::vector<std::string> positional;
   for (int i = 1; i < argc; ++i) {
