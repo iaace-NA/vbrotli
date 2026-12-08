@@ -824,7 +824,7 @@ struct Compressor::Impl {
     mk("enc_scan_status", s ? s->enc_status : dummy, GpuScan::status_bytes(uint64_t(cap) + 1));
     mk("m5_scan_status", s ? s->m5_status : dummy, GpuScan::status_bytes(uint64_t(cap) + 1));
     mk("mode_hist", s ? s->mode_hist : dummy, 4 * 64 * 256 * 4);
-    mk("dcost", s ? s->dcost : dummy, VBR_M5_NUM_DPARAMS * 4);
+    mk("dcost", s ? s->dcost : dummy, VBR_M5_NUM_DPARAMS * 8);
     mk("ainfo", s ? s->ainfo : dummy, sizeof(M5AInfo));
     mk("ctot", s ? s->ctot : dummy, 256 * 64 * 4);
     mk("counts", s ? s->counts : dummy, VkDeviceSize(VBR_M5_MAX_SYMS) * 4);
@@ -915,11 +915,13 @@ struct Compressor::Impl {
 
   // Per-slot device + host bytes beyond layout(): block-split / cluster jobs (grow-only,
   // data dependent) and the wave buffer strides.
-  static uint64_t extra_bytes(const SlotSize& z) {
+  // dp: Options::block_refine (DP splitter: labels + block list of up to one block per symbol,
+  // 13 B per literal / command / distance symbol).
+  static uint64_t extra_bytes(const SlotSize& z, bool dp) {
     return (4u << 20) + 3 * uint64_t(std::max(z.blk, 4096u)) + al(VkDeviceSize(z.n) + 64) +
-           al(out_bound(z.n, z.nb) + 16);
+           al(out_bound(z.n, z.nb) + 16) + (dp ? 26 * uint64_t(std::max(z.blk, 4096u)) : 0);
   }
-  uint64_t slot_footprint(const SlotSize& z) { return layout(nullptr, z) + extra_bytes(z); }
+  uint64_t slot_footprint(const SlotSize& z, bool dp) { return layout(nullptr, z) + extra_bytes(z, dp); }
 
   uint64_t held_bytes(size_t from) const {
     uint64_t t = 0;
@@ -947,7 +949,7 @@ struct Compressor::Impl {
       if (parser) parser_extra = parser_extra > uint64_t(parser_n) * 36 ? parser_extra - uint64_t(parser_n) * 36 : 0;
     }
     const uint64_t headroom = std::max<uint64_t>(64ull << 20, budget / 16);
-    const uint64_t fp = slot_footprint(z) + al(VkDeviceSize(z.n) + 64);  // + staging of its input
+    const uint64_t fp = slot_footprint(z, o.block_refine != 0 && o.quality >= 10) + al(VkDeviceSize(z.n) + 64);  // + staging of its input
     const uint64_t used = fixed + parser_extra + headroom;
     const uint64_t avail = budget > used ? budget - used : 0;
     const uint64_t w = fp != 0 ? avail / fp : want;
@@ -1815,6 +1817,13 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
     const auto t_split = std::chrono::steady_clock::now();
     {
       std::vector<BlockSplitJob*> jobs;
+      // Options::block_refine: the DP splitter at q10 / q11.
+      BlockSplitOptions dpo;
+      if (o.block_refine != 0 && o.quality >= 10) {
+        dpo.dp_passes_pre = o.block_refine_pre != 0 ? o.block_refine_pre : 5u;
+        dpo.dp_passes_post = o.block_refine_post != 0 ? o.block_refine_post : 2u;
+        dpo.dp_max_codes = o.block_refine_codes != 0 ? o.block_refine_codes : 32u;
+      }
       for (Slot* s : A) {
         const M5AInfo& a = s->a;
         // Self-contained blocks: the literals at block positions 0 and 1 have context bytes from
@@ -1825,13 +1834,13 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
         const uint32_t rest = a.num_lits - s->k0;
         s->lit_split = rest > 0 && o.block_split;
         if (s->lit_split) {
-          BlockSplitOptions bo;
+          BlockSplitOptions bo = dpo;
           bo.alphabet_size = 256;
           s->jobs[0]->start_split(s->lsym.address + VkDeviceSize(s->k0) * 2, rest, bo, false);
           jobs.push_back(s->jobs[0].get());
         }
         if (o.block_split) {
-          BlockSplitOptions bo;
+          BlockSplitOptions bo = dpo;
           bo.alphabet_size = 704;
           s->jobs[1]->start_split(s->csym.address, a.num_cmds, bo, false);
           jobs.push_back(s->jobs[1].get());

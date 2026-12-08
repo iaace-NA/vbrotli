@@ -16,7 +16,10 @@
 
 #include "vbr_blocksplit_abi.h"
 
-layout(local_size_x = VBR_BS_WG) in;
+#ifndef BS_LOCAL_SIZE
+#define BS_LOCAL_SIZE VBR_BS_WG
+#endif
+layout(local_size_x = BS_LOCAL_SIZE) in;
 
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer BsDescRef {
   BsDesc d;
@@ -56,6 +59,7 @@ uint bs_log2(U32Ref tab, uint x) {
 
 // Exclusive scan of one uint per lane over the workgroup (serial over VBR_BS_WG partials;
 // these kernels run as a single workgroup and the scan is not the bottleneck).
+#ifndef BS_NO_WG_SCAN
 shared uint bs_scan[VBR_BS_WG];
 shared uint bs_scan_total;
 uint bs_wg_exclusive_scan(uint v) {
@@ -75,3 +79,4 @@ uint bs_wg_exclusive_scan(uint v) {
   barrier();
   return bs_scan[lid];
 }
+#endif  // BS_NO_WG_SCAN
