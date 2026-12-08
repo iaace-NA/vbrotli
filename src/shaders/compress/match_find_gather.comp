@@ -1,7 +1,8 @@
 // Match finder stage 1a': after the sort, gather for every sorted entry s the 8 bytes following
 // its 4-byte key: ext[s] = LE64(data + vals[s] + 4) (bytes past the n + 8 readable ones read as
-// 0), stored as uvec2 (one 8-byte load per entry in match_find). match_find compares these in sorted order (coalesced) and only reads
-// `data` at random for matches of 12 bytes or more. 2-D grid of 256-thread workgroups.
+// 0), stored as uvec2 (one 8-byte load per entry in match_find). match_find compares these in
+// sorted order (coalesced) and only reads `data` at random for matches of 12 bytes or more.
+// 2-D grid of 256-thread workgroups.
 //
 // Push constants (32 bytes), mirrored by vbr::MatchGatherPush:
 //   0: vals    uint64  sorted uint32 positions[n]
