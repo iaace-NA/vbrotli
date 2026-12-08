@@ -85,6 +85,8 @@
 //            golden lines (golden-check compares only the streams that ran). Apply the same corpus
 //            flags, --only and --match-sample* to every shard; json-batch needs all match streams
 //            (use --no-batch)
+//          VBR_PROGRESS_SEC=N (default 15, 0 = off): long phases (libbrotli 1T / NT passes, GPU
+//            batches) print a progress line on stderr every N seconds, and a closing line
 //          --prod-dir DIR (or VBR_PROD_DIR): corpus match-v5-new = every DIR/*.json.br decompressed
 //            with libbrotli (already-packed production streams, text mode, one stream per pair)
 //          --match-filter: the match corpora keep only the streams inside --batch-range (so match-v4 +
@@ -121,6 +123,8 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <condition_variable>
 #include <memory>
 #include <random>
 #include <span>
@@ -143,6 +147,108 @@ namespace {
 double ms_since(Clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
+
+// ---- live progress on stderr (VBR_PROGRESS_SEC, default 15; 0 = off) ----------------------------
+// Long phases (libbrotli passes, GPU batches) print a line every interval while they run, plus a
+// closing line when they printed at least one, so a phase shorter than the interval stays silent.
+double progress_interval_s() {
+  static const double s = [] {
+    const char* e = std::getenv("VBR_PROGRESS_SEC");
+    return (e != nullptr && *e != '\0') ? std::atof(e) : 15.0;
+  }();
+  return s;
+}
+
+std::string fmt_secs(double s) {
+  char b[32];
+  if (s < 90.0) std::snprintf(b, sizeof b, "%.0f s", s);
+  else std::snprintf(b, sizeof b, "%dm%02ds", int(s) / 60, int(s) % 60);
+  return b;
+}
+
+// Counted progress (streams + bytes): tick() from one thread after each item.
+class Progress {
+ public:
+  Progress(std::string label, size_t total_n, uint64_t total_b)
+      : label_(std::move(label)), total_n_(total_n), total_b_(total_b), t0_(Clock::now()), last_(t0_) {}
+  ~Progress() { finish(); }
+  void tick(size_t n, uint64_t b) {
+    n_ = n;
+    b_ = b;
+    const double iv = progress_interval_s();
+    if (iv <= 0.0) return;
+    const auto now = Clock::now();
+    if (std::chrono::duration<double>(now - last_).count() < iv) return;
+    last_ = now;
+    const bool all = n_ >= total_n_;
+    print(all ? " done" : "");
+    finished_ = all;
+  }
+  void finish() {
+    if (printed_ && !finished_) print(" done");
+    finished_ = true;
+  }
+
+ private:
+  void print(const char* tag) {
+    printed_ = true;
+    const double el = std::chrono::duration<double>(Clock::now() - t0_).count();
+    const double mbs = el > 0.0 ? double(b_) / 1e6 / el : 0.0;
+    std::string eta;
+    if (b_ > 0 && b_ < total_b_ && el > 0.0) eta = ", ETA " + fmt_secs(el * double(total_b_ - b_) / double(b_));
+    std::fprintf(stderr, "    %s%s: %zu/%zu streams, %.1f/%.1f MiB, %.2f MB/s, %s elapsed%s\n", label_.c_str(), tag,
+                 n_, total_n_, double(b_) / 1048576.0, double(total_b_) / 1048576.0, mbs, fmt_secs(el).c_str(),
+                 eta.c_str());
+    std::fflush(stderr);
+  }
+  std::string label_;
+  size_t total_n_, n_ = 0;
+  uint64_t total_b_, b_ = 0;
+  Clock::time_point t0_, last_;
+  bool printed_ = false, finished_ = false;
+};
+
+// Uncounted progress (one blocking call, e.g. compress_batch): a watcher thread prints
+// "<label>: running, N elapsed" every interval until destruction, then a closing line.
+class Heartbeat {
+ public:
+  explicit Heartbeat(std::string label) : label_(std::move(label)), t0_(Clock::now()) {
+    const double iv = progress_interval_s();
+    if (iv <= 0.0) return;
+    th_ = std::thread([this, iv] {
+      std::unique_lock<std::mutex> lk(m_);
+      while (!cv_.wait_for(lk, std::chrono::duration<double>(iv), [this] { return stop_; })) {
+        printed_ = true;
+        std::fprintf(stderr, "    %s: running, %s elapsed\n", label_.c_str(), fmt_secs(elapsed()).c_str());
+        std::fflush(stderr);
+      }
+    });
+  }
+  ~Heartbeat() {
+    if (!th_.joinable()) return;
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    th_.join();
+    if (printed_) {
+      std::fprintf(stderr, "    %s: done in %s\n", label_.c_str(), fmt_secs(elapsed()).c_str());
+      std::fflush(stderr);
+    }
+  }
+  Heartbeat(const Heartbeat&) = delete;
+  Heartbeat& operator=(const Heartbeat&) = delete;
+
+ private:
+  double elapsed() const { return std::chrono::duration<double>(Clock::now() - t0_).count(); }
+  std::string label_;
+  Clock::time_point t0_;
+  std::thread th_;
+  std::mutex m_;
+  std::condition_variable cv_;
+  bool stop_ = false, printed_ = false;
+};
 
 // ---- SHA-256 (FIPS 180-4), for the CPU cache keys ---------------------------------------------
 std::string sha256_hex(std::span<const uint8_t> data) {
@@ -1084,11 +1190,12 @@ class Bench {
     t.mt_ms.resize(o_.threads.size(), 0.0);
     t.mt_lat_ms.resize(o_.threads.size(), 0.0);
     for (size_t k = 0; k < o_.threads.size(); ++k) {
-      if (o_.threads[k] > 0 && !data.empty()) cpu_mt_n(data, ents, q, mode, o_.threads[k], t.mt_ms[k], t.mt_lat_ms[k]);
+      if (o_.threads[k] > 0 && !data.empty())
+        cpu_mt_n(data, ents, q, mode, o_.threads[k], t.mt_ms[k], t.mt_lat_ms[k], "[" + t.corpus + " q" + std::to_string(q) + "] ");
     }
   }
   void cpu_mt_n(std::span<const std::span<const uint8_t>> data, std::span<const Entry> ents, int q,
-                int mode, int nthreads, double& t_ms, double& t_lat_ms) {
+                int mode, int nthreads, double& t_ms, double& t_lat_ms, const std::string& where = "") {
     std::string hashes;
     uint64_t bytes = 0;
     for (size_t i = 0; i < data.size(); ++i) {
@@ -1108,7 +1215,8 @@ class Bench {
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(),
               [&](size_t a, size_t b) { return data[a].size() > data[b].size(); });  // big first
-    std::atomic<size_t> next{0};
+    std::atomic<size_t> next{0}, done_n{0};
+    std::atomic<uint64_t> done_b{0};
     std::atomic<bool> err{false};
     std::vector<double> lat_ms(data.size(), 0.0);
     const auto t0 = Clock::now();
@@ -1123,8 +1231,17 @@ class Bench {
           } catch (...) {
             err = true;
           }
+          done_b += data[order[i]].size();
+          ++done_n;
         }
       });
+    }
+    {  // progress from this thread while the workers run (timing unaffected: it only sleeps)
+      Progress prog(where + "libbrotli " + std::to_string(nthreads) + "T", data.size(), bytes);
+      while (done_n.load() < data.size()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        prog.tick(done_n.load(), done_b.load());
+      }
     }
     for (auto& x : th) x.join();
     wall.ms = ms_since(t0);
@@ -1570,6 +1687,11 @@ class Bench {
       const size_t begin = rows.size();
       uint64_t chunk_bytes = 0;
       const bool waves = o_.wave > 1;
+      uint64_t chunk_total = 0;
+      for (const auto& d : data) chunk_total += d.size();
+      const std::string where = "[" + c.name + " q" + std::to_string(q) + "] streams " + std::to_string(i) + ".." +
+                                std::to_string(j - 1);
+      Progress prog(where + (gpu_q && !waves ? " libbrotli 1T + GPU" : " libbrotli 1T"), data.size(), chunk_total);
       for (size_t k = 0; k < data.size(); ++k) {
         const Entry& fe = fents[k];
         const std::span<const uint8_t> in = data[k];
@@ -1585,8 +1707,13 @@ class Bench {
         if (!gpu_q) r.gpu_note = "n/a";
         else if (!waves) gpu_one(in, q, r);
         rows.push_back(std::move(r));
+        prog.tick(k + 1, chunk_bytes);
       }
-      if (gpu_q && waves) gpu_batch(data, q, begin, t, true);
+      prog.finish();
+      if (gpu_q && waves) {
+        Heartbeat hb(where + " GPU compress_batch (" + fmt("%.1f MiB", double(chunk_total) / 1048576.0) + ")");
+        gpu_batch(data, q, begin, t, true);
+      }
       for (size_t k = begin; k < rows.size(); ++k) {
         Row& r = rows[k];
         if (o_.tier2) r.v_t2 = r.gpu ? "pending" : "n/a";
