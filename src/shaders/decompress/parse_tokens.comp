@@ -48,7 +48,10 @@
 // for adversarial chains (up to VBR_DEC_MEMO_WORDS / 2 positions per chain and chase are
 // memoized; a longer single chase memoizes its first 32768 positions only). The loop additionally
 // stops after 2 * ntok + 4 steps (unreachable). Chase steps are charged to the dispatch work
-// budget (8 units each), so chase-heavy streams also stay within the per-dispatch time bound.
+// budget (8 units each), and one chase yield runs at most VBR_T2_CHASE_STEPS steps (an unfinished
+// chase continues at the next yield, possibly in the next dispatch: security audit, a crafted
+// chain of N 2-byte copies is ONE chase of N / 2 steps), so chase-heavy streams also stay within
+// the per-dispatch time bound.
 //
 // Push constants (72 bytes, mirror: Tier2Push in src/host/tier2_decoder.cpp).
 
@@ -199,19 +202,33 @@ void memo_store(uint memo_base, uint nmemo, uint v) {
   }
 }
 
-// Resolves out[qa] (mask bit 0) and out[qb] (mask bit 1), qa / qb < total, every byte before the
-// pending literal run being covered by emitted tokens. Called by the whole subgroup with uniform
-// arguments; returns the same values on every lane. Both chains are walked together: each step
-// finds the token of one pending position (the `cache` token = the last emitted token first, so
-// the step out of the copy that just ended needs no load) and advances every pending position
-// lying in that token, so p1 / p2 share their steps while their chains run side by side.
-uvec2 chase_pair(uint qa, uint qb, uint mask, uint ntok, uvec4 cache) {
-  bool pa = (mask & 1u) != 0u;
-  bool pb = (mask & 2u) != 0u;
-  uint va = 0u, vb = 0u, na = 0u, nb = 0u;
-  uint steps = 0u;
+// Chase steps per chase yield (security audit): a single chase can be ~ntok / 2 steps long (a
+// crafted chain of 2-byte copies: millions of steps, seconds of GPU time), so a chase runs at most
+// this many steps per yield and an unfinished one continues at the next yield (its state is kept
+// in g_ch_* and saved across dispatches; the memo list lives in the worker's scratch slice).
+// ~2 ms on the RX 9060 XT; the steps are charged to the work budget after each yield.
+#define VBR_T2_CHASE_STEPS 4096u
+
+// Resolves out[qa] (pend bit 0) and out[qb] (pend bit 1), qa / qb < total, every byte before the
+// pending literal run being covered by emitted tokens, for at most max_steps steps. Called by the
+// whole subgroup with uniform arguments; leaves the same values on every lane. Both chains are
+// walked together: each step finds the token of one pending position (the `cache` token = the
+// last emitted token first, so the step out of the copy that just ended needs no load) and
+// advances every pending position lying in that token, so p1 / p2 share their steps while their
+// chains run side by side. Returns true when the chase is complete (then the memo is written);
+// false: the state (qa, qb, pend, va, vb, na, nb, steps) is to be continued by the next call.
+bool chase_pair(inout uint qa, inout uint qb, inout uint pend, inout uint va, inout uint vb,
+                inout uint na, inout uint nb, inout uint steps, uint max_steps, uint ntok,
+                uvec4 cache) {
+  bool pa = (pend & 1u) != 0u;
+  bool pb = (pend & 2u) != 0u;
   const uint limit = 2u * ntok + 4u;  // unreachable bound (each chain: <= ntok + 1 steps)
-  for (uint it = 0u; it < limit; ++it) {
+  bool done = false;
+  for (uint it = 0u; it < max_steps; ++it) {
+    if (steps >= limit) {
+      done = true;
+      break;
+    }
     if (pa) {
       uvec2 be = g_blk.e[qa >> 5];
       if (((be.y >> (qa & 31u)) & 1u) != 0u) {  // memoized
@@ -232,12 +249,20 @@ uvec2 chase_pair(uint qa, uint qb, uint mask, uint ntok, uvec4 cache) {
         cache = find_token(qb, be.x, ntok);
       }
     }
-    if (!pa && !pb) break;
+    if (!pa && !pb) {
+      done = true;
+      break;
+    }
     steps += 1u;
     bool moved = chase_advance(qa, pa, va, na, 0u, cache);
     moved = chase_advance(qb, pb, vb, nb, MEMO_HALF, cache) || moved;
-    if (!moved) break;  // unreachable guard (find_token always returns q's token)
+    if (!moved) {  // unreachable guard (find_token always returns q's token)
+      done = true;
+      break;
+    }
   }
+  pend = (pa ? 1u : 0u) | (pb ? 2u : 0u);
+  if (!done) return false;
   // Memoize every copy position of both chains.
   if (na + nb != 0u) {
     subgroupMemoryBarrierBuffer();
@@ -245,10 +270,7 @@ uvec2 chase_pair(uint qa, uint qb, uint mask, uint ntok, uvec4 cache) {
     memo_store(0u, na, va);
     memo_store(MEMO_HALF, nb, vb);
   }
-  g_st_chases += 1u;
-  g_st_hops += steps;
-  g_st_max_hops = max(g_st_max_hops, steps);
-  return uvec2(va, vb);
+  return true;
 }
 
 void main() {
@@ -329,11 +351,13 @@ void main() {
       uint chase = 0u;
       uint total = 0u;
       uint ntok = 0u;
+      uint pkind = 0u;
       if (leader) {
         g_pend_len = 0u;
         g_chase = 0u;
         fin = dec_run() ? 1u : 0u;
         susp = g_suspend;
+        pkind = g_pend_kind;
         pdst = g_pend_dst;
         psrc = g_pend_src;
         plen = g_pend_len;
@@ -351,31 +375,70 @@ void main() {
         subgroupBarrier();
       }
       if (plen != 0u) {
+        pkind = subgroupBroadcastFirst(pkind);
         pdst = subgroupBroadcastFirst(pdst);
         psrc = subgroupBroadcastFirst(psrc);
-        const uint lend = job.lit_base + job.out_capacity;
-        const uint lim = pdst < lend ? min(plen, lend - pdst) : 0u;
-        for (uint k = rank; k < lim; k += lanes) g_lit.b[pdst + k] = uint8_t(in_byte(psrc + k));
+        if (pkind == DEC_PEND_IMTF) {
+          // Context map inverse move-to-front (dec_metablock.glsl), scratch[pdst, pdst + plen).
+          dec_imtf_coop(pdst, plen, rank, lanes);
+        } else {
+          const uint lend = job.lit_base + job.out_capacity;
+          const uint lim = pdst < lend ? min(plen, lend - pdst) : 0u;
+          for (uint k = rank; k < lim; k += lanes) g_lit.b[pdst + k] = uint8_t(in_byte(psrc + k));
+        }
         subgroupMemoryBarrierBuffer();
         subgroupBarrier();
       }
       if (chase != 0u) {
         total = subgroupBroadcastFirst(total);
         ntok = subgroupBroadcastFirst(ntok);
-        const uint steps0 = g_st_hops;
-        uvec4 cache = uvec4(subgroupBroadcastFirst(g_last_tok.x),
-                            subgroupBroadcastFirst(g_last_tok.y),
-                            subgroupBroadcastFirst(g_last_tok.z),
-                            subgroupBroadcastFirst(g_last_tok.w));
-        uvec2 v = chase_pair(total - 1u, total - 2u, chase, ntok, cache);
-        uint v1 = v.x;
-        uint v2 = v.y;
+        // A new chase starts at total - 1 / total - 2 with the last emitted token as the cache;
+        // an unfinished one (VBR_T2_CHASE_STEPS reached, possibly in an earlier dispatch)
+        // continues from the leader's g_ch_* state.
+        const uint on = subgroupBroadcastFirst(g_ch_on);
+        uint qa = total - 1u, qb = total - 2u, pend = chase;
+        uint va = 0u, vb = 0u, na = 0u, nb = 0u, steps = 0u;
+        uvec4 cache = uvec4(0xFFFFFFFFu);
+        if (on != 0u) {
+          qa = subgroupBroadcastFirst(g_ch_qa);
+          qb = subgroupBroadcastFirst(g_ch_qb);
+          pend = subgroupBroadcastFirst(g_ch_pend);
+          va = subgroupBroadcastFirst(g_ch_va);
+          vb = subgroupBroadcastFirst(g_ch_vb);
+          na = subgroupBroadcastFirst(g_ch_na);
+          nb = subgroupBroadcastFirst(g_ch_nb);
+          steps = subgroupBroadcastFirst(g_ch_steps);
+        } else {
+          cache = uvec4(subgroupBroadcastFirst(g_last_tok.x), subgroupBroadcastFirst(g_last_tok.y),
+                        subgroupBroadcastFirst(g_last_tok.z), subgroupBroadcastFirst(g_last_tok.w));
+        }
+        const uint steps0 = steps;
+        const bool done =
+            chase_pair(qa, qb, pend, va, vb, na, nb, steps, VBR_T2_CHASE_STEPS, ntok, cache);
+        g_st_hops += steps - steps0;
+        if (done) {
+          g_st_chases += 1u;
+          g_st_max_hops = max(g_st_max_hops, steps);
+        }
         if (leader) {
-          if ((chase & 1u) != 0u) g_p1 = v1;
-          if ((chase & 2u) != 0u) g_p2 = v2;
-          g_pok |= chase;
+          if (done) {
+            if ((chase & 1u) != 0u) g_p1 = va;
+            if ((chase & 2u) != 0u) g_p2 = vb;
+            g_pok |= chase;
+            g_ch_on = 0u;
+          } else {
+            g_ch_on = 1u;
+            g_ch_qa = qa;
+            g_ch_qb = qb;
+            g_ch_pend = pend;
+            g_ch_va = va;
+            g_ch_vb = vb;
+            g_ch_na = na;
+            g_ch_nb = nb;
+            g_ch_steps = steps;
+          }
           // Work budget: ~8 units per chase step (two dependent loads + a subgroup round).
-          g_budget -= min(g_budget, 4u + 8u * (g_st_hops - steps0));
+          g_budget -= min(g_budget, 4u + 8u * (steps - steps0));
         }
         subgroupMemoryBarrierBuffer();
         subgroupBarrier();

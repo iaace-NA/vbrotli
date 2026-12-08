@@ -11,6 +11,11 @@
 //   3. Throughput: GPU time + aggregate decode GB/s of batch 1 (bounded by its slowest ~4 MiB
 //      stream) and of its <= 256 KiB streams; per-stream single-subgroup MB/s of one big stream
 //      (a Silesia file prefix, size capped so one lane finishes in ~2 s).
+//   4. Crafted adversarial streams (tests/decode/crafted.h; security audit): maximal IMTF context
+//      maps at several NTREES / RLEMAX settings, the most expensive meta-block header, a long copy
+//      chain. Output == libbrotli == refdec; each stream is also decoded alone (default budget,
+//      then a tiny budget that suspends at every resumable point) and the longest single
+//      dispatch is reported.
 // Everything runs for subgroup sizes 0 (device default), 32 and 64 (when the device allows).
 // Passing also requires 0 validation errors and no device loss (an exception).
 //
@@ -18,13 +23,17 @@
 // 400), --big-mib M (max big-stream size, default 16, 0 = skip), --big FILE, --each N (also
 // time the N largest valid streams one dispatch each), --corrupt-each (one dispatch per
 // corrupted stream, to localise a fault), --corrupt-range A B (only items [A, B) of the
-// corruption suite), --skip-valid (skip the valid batches).
+// corruption suite), --skip-valid (skip the valid batches), --crafted-only (only suite 4),
+// --crafted-types T (cap NBLTYPESL / NBLTYPESD of the crafted streams, default 256),
+// --crafted-chase N (copies of the copy-chain stream, default 1048576, 0 = none),
+// --crafted-filter S (only crafted streams whose name contains S).
 // Exit 77 = no usable Vulkan device.
 
 #include "batch_decoder.h"
 #include "brotli_oracle.h"
 #include "brotli_refdec.h"
 #include "corpus.h"
+#include "crafted.h"
 #include "gpu_tables.h"
 #include "rfc7932_consts.h"
 #include "rfc7932_tables.h"
@@ -213,6 +222,10 @@ int run(vbr::Context& ctx, int argc, char** argv) {
   size_t each = 0;
   bool corrupt_each = false;
   bool skip_valid = false;
+  bool crafted_only = false;
+  uint32_t crafted_types = 256;
+  uint32_t crafted_chase = 1u << 20;
+  std::string crafted_filter;
   size_t range_lo = 0, range_hi = SIZE_MAX;
   std::string big_file;
   for (int i = 1; i < argc; ++i) {
@@ -225,6 +238,10 @@ int run(vbr::Context& ctx, int argc, char** argv) {
     else if (a == "--each" && i + 1 < argc) each = std::stoull(argv[++i]);
     else if (a == "--corrupt-each") corrupt_each = true;
     else if (a == "--skip-valid") skip_valid = true;
+    else if (a == "--crafted-only") crafted_only = true;
+    else if (a == "--crafted-types" && i + 1 < argc) crafted_types = std::stoul(argv[++i]);
+    else if (a == "--crafted-chase" && i + 1 < argc) crafted_chase = std::stoul(argv[++i]);
+    else if (a == "--crafted-filter" && i + 1 < argc) crafted_filter = argv[++i];
     else if (a == "--corrupt-range" && i + 2 < argc) {
       range_lo = std::stoull(argv[++i]);
       range_hi = std::stoull(argv[++i]);
@@ -255,9 +272,16 @@ int run(vbr::Context& ctx, int argc, char** argv) {
 
   // ---- batch 1: valid streams ------------------------------------------------------------------
   auto t0 = Clock::now();
-  std::vector<vbr::corpus::Case> cases = vbr::corpus::testdata_cases(VBR_BROTLI_TESTDATA_DIR);
+  if (crafted_only) {
+    count = 0;
+    corrupt = 0;
+    big_mib = 0;
+    skip_valid = true;
+  }
+  std::vector<vbr::corpus::Case> cases;
+  if (!crafted_only) cases = vbr::corpus::testdata_cases(VBR_BROTLI_TESTDATA_DIR);
   const size_t n_testdata = cases.size();
-  {
+  if (count != 0) {
     std::vector<vbr::corpus::Case> rnd = vbr::corpus::random_cases(seed, count);
     for (auto& c : rnd) cases.push_back(std::move(c));
   }
@@ -326,7 +350,7 @@ int run(vbr::Context& ctx, int argc, char** argv) {
     }
     // Valid streams with out_capacity = size / 2 (OUTPUT_OVERFLOW somewhere in the stream).
     size_t placed = 0;
-    for (size_t i = 0; i < cases.size() && placed < 24; i += 7) {
+    for (size_t i = 0; i < cases.size() && placed < 24 && corrupt != 0; i += 7) {
       if (cases[i].original.size() < 2) continue;
       Item it;
       it.name = cases[i].name + "/overflow";
@@ -361,6 +385,28 @@ int run(vbr::Context& ctx, int argc, char** argv) {
               "libbrotli acceptance disagreements: %llu; prepared in %.1f s\n",
               bad.size(), std::min(corrupt, bad.size()), bad.size() - std::min(corrupt, bad.size()),
               static_cast<unsigned long long>(accept_mismatch), secs_since(t0));
+
+  // ---- crafted adversarial streams (suite 4) ---------------------------------------------------
+  t0 = Clock::now();
+  std::vector<Item> crafted;
+  {
+    std::vector<vbr::crafted::Stream> cs = vbr::crafted::standard_set(crafted_types, crafted_chase);
+    for (auto& c : cs) {
+      if (!crafted_filter.empty() && c.name.find(crafted_filter) == std::string::npos) continue;
+      Item it;
+      it.name = c.name;
+      it.compressed = std::move(c.compressed);
+      it.original = std::move(c.expected);
+      it.cap = static_cast<uint32_t>(it.original.size());
+      it.oracle_ok = true;
+      it.oracle_out = it.original;  // crafted streams are produced from the oracle's output
+      it.valid = true;
+      crafted.push_back(std::move(it));
+    }
+    parallel_for(crafted.size(), [&](size_t i) { run_refdec(crafted[i]); });
+  }
+  std::printf("crafted: %zu streams (types <= %u, chase copies %u) prepared in %.1f s\n",
+              crafted.size(), crafted_types, crafted_chase, secs_since(t0));
 
   // ---- big stream ------------------------------------------------------------------------------
   std::string big_path = big_file;
@@ -433,8 +479,40 @@ int run(vbr::Context& ctx, int argc, char** argv) {
         }
       }
     }
+    if (!crafted.empty()) {
+      // Suite 4: one batch, then every stream alone (default budget and a tiny budget that
+      // suspends at every resumable point), reporting the longest single dispatch.
+      run_batch(dec, crafted, "crafted", sum);
+      vbr::BatchDecoder tiny(ctx, tables, spv, sg, 0, 61);
+      double worst_ms = 0.0;
+      std::string worst;
+      for (const Item& it : crafted) {
+        std::vector<vbr::BatchInput> in1{{it.compressed, it.cap}};
+        for (int b = 0; b < 2; ++b) {
+          if (b == 1 && it.original.size() > (256u << 10)) continue;  // tiny budget: small only
+          vbr::BatchStats s1;
+          std::vector<vbr::BatchOutput> o1 = (b == 0 ? dec : tiny).decode(in1, &s1);
+          const std::string e = check(it, o1.at(0));
+          if (!e.empty()) {
+            ++sum.errors;
+            std::fprintf(stderr, "MISMATCH crafted-each%s [%s]: %s\n", b ? "-tiny" : "",
+                         it.name.c_str(), e.c_str());
+          }
+          std::printf("    crafted %-28s %s %8zu B -> %9zu B: %s, %6u dispatches, longest %8.2f ms, "
+                      "total %9.2f ms\n",
+                      it.name.c_str(), b ? "budget 61 " : "budget def", it.compressed.size(),
+                      it.original.size(), e.empty() ? "ok" : "MISMATCH", s1.dispatches,
+                      s1.max_dispatch_ms, s1.gpu_ms);
+          if (b == 0 && s1.max_dispatch_ms > worst_ms) {
+            worst_ms = s1.max_dispatch_ms;
+            worst = it.name;
+          }
+        }
+      }
+      std::printf("    crafted: longest single dispatch %.2f ms (%s)\n", worst_ms, worst.c_str());
+    }
     uint64_t hist[8] = {0};
-    run_batch(dec, bad, "corrupt", sum, hist);
+    if (!bad.empty()) run_batch(dec, bad, "corrupt", sum, hist);
     std::printf("    corrupt statuses: OK=%llu FORMAT=%llu TRUNCATED=%llu OUTPUT_OVERFLOW=%llu "
                 "SCRATCH=%llu TRAILING_DATA=%llu NOT_RUN/other=%llu\n",
                 (unsigned long long)hist[0], (unsigned long long)hist[1],

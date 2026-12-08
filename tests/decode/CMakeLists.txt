@@ -1,13 +1,15 @@
 # Milestone 1, phase B: differential decode corpus + GPU batch-decoder plumbing.
 #
 # vbr_corpus: deterministic random corpus + official libbrotli test vectors
-#             (links the libbrotli oracle; every case round-trips at generation).
+#             (links the libbrotli oracle; every case round-trips at generation),
+#             plus crafted.cpp: hand-built adversarial streams (maximal IMTF context maps,
+#             the most expensive meta-block header, Tier-2 copy chains).
 # decode_stub.comp: stub "decoder" implementing the real parse_subgroup ABI
 #             (push constants, job/result layout, persistent-worker loop) that
 #             copies stored bytes — used by test_batch_plumbing to exercise
 #             vbr::BatchDecoder without the real bitstream parser.
 
-add_library(vbr_corpus STATIC corpus.cpp)
+add_library(vbr_corpus STATIC corpus.cpp crafted.cpp)
 target_include_directories(vbr_corpus PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(vbr_corpus PUBLIC vbr_oracle)
 target_compile_options(vbr_corpus PRIVATE -Wall -Wextra)

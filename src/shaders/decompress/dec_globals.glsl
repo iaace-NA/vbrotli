@@ -68,6 +68,8 @@ uint g_job_flags = 0u;
 // the refdec does, and yields; all lanes then copy, then the leader resumes.
 #define DEC_PEND_BACKREF 1u  // out[dst + k] = out[src + k % dist]   (k < len)
 #define DEC_PEND_INPUT 2u    // out[dst + k] = input byte src + k     (k < len)
+#define DEC_PEND_IMTF 3u     // inverse move-to-front of scratch[dst, dst + len) (context map),
+                             // done by the whole subgroup (dec_metablock.glsl dec_imtf_coop)
 uint g_pend_kind;
 uint g_pend_dst;
 uint g_pend_src;
@@ -79,7 +81,14 @@ uint g_pend_dist;
 #define DEC_PH_HEADER 1u
 #define DEC_PH_COMMANDS 2u
 #define DEC_PH_TAIL 3u
+#define DEC_PH_CHEADER 4u  // inside the compressed meta-block header (resumable steps, g_hdr)
 uint g_phase;
+
+// Resumable compressed meta-block header (dec_metablock.glsl decode_compressed_header): step in
+// bits 0..3, tree group in bits 4..5 and tree index in bits 8..16 (step DEC_HS_TREES), and the
+// scratch offset where the next tree of the group goes. Saved across dispatches.
+uint g_hdr;
+uint g_hdr_next;
 
 #ifdef VBR_DEC_TOKENS
 // ---- Tier-2 token mode (parse_tokens.comp, Milestone 2 Pass 1) ------------------------------------
@@ -123,6 +132,18 @@ uint g_pok;       // bit 0: g_p1 valid, bit 1: g_p2 valid
 uint g_chase;     // != 0: yield, resolve out[total - 1] (bit 0) / out[total - 2] (bit 1)
 uvec4 g_last_tok; // copy of the last emitted token (first chase step without a load); a cache:
                   // out_offset 0xFFFFFFFF = none
+// A chase in progress (parse_tokens.comp): a chase runs at most VBR_T2_CHASE_STEPS steps per
+// yield; an unfinished one keeps its state here (saved across dispatches) and continues at the
+// next chase yield, which the literal loop requests again until g_pok has the bytes.
+uint g_ch_on;     // 1: g_ch_* hold an unfinished chase
+uint g_ch_qa;     // current position of chain a (p1) / b (p2)
+uint g_ch_qb;
+uint g_ch_pend;   // bit 0: chain a pending, bit 1: chain b pending
+uint g_ch_va;     // resolved values
+uint g_ch_vb;
+uint g_ch_na;     // memo-list lengths (copy positions visited)
+uint g_ch_nb;
+uint g_ch_steps;  // steps taken so far by this chase
 #define VBR_T2_DETAIL_TOKENS 0x7432u  // token capacity exhausted (VBR_DEC_ERR_SCRATCH; bug)
 #endif  // VBR_DEC_TOKENS
 
@@ -139,6 +160,10 @@ uint g_lit_rem;
 // decoder sets g_suspend and yields, and the job's state is saved for the next dispatch.
 uint g_budget;
 uint g_suspend;
+// Work units charged for the inverse move-to-front transform of a context map of `size` entries
+// (dec_imtf_coop): 64 + size, i.e. 1 unit per entry, the worst case (every MTF index 255).
+// Measured on the RX 9060 XT (RADV, wave32 and wave64): ~0.25-0.3 us per entry, about one literal.
+#define VBR_DEC_IMTF_UNITS(size) (64u + (size))
 
 #define VBR_REFDEC_BLOCK_SIZE_CAP (1u << 24)
 #define VBR_REFDEC_MAX_ALLOWED_DISTANCE 0x7FFFFFFCu
