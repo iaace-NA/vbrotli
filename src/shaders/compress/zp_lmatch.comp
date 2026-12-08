@@ -6,6 +6,12 @@
 // One thread per sorted entry s < m whose position i is in [begin, end):
 //   reg   = the position's K MatchFinder candidates (nearest first, lengths increasing);
 //   rbest = their longest length; positions with rbest >= kSkip return (a long match exists);
+//   cover = (when `cover` != 0) the MatchFinder coverage distance D of the position
+//           (match_find.comp): every occurrence of the position's 4-byte key at distance <= D
+//           was examined there, so none of them is longer than rbest (lengths here are capped
+//           at most as tightly), and an entry whose first 4 bytes differ is never kept: the walk
+//           skips the leading entries with distance <= D (a galloping search over the run),
+//           and D = 0xFFFFFFFF (all examined) returns at once. Output-neutral;
 //   walk  = preceding same-hash entries, nearest first (distance <= window), keeping every
 //           match longer than the best so far (starting at rbest), at most 8, lengths capped at
 //           min(max_len, n - i, kCmpCap);
@@ -39,6 +45,7 @@ layout(push_constant, std430) uniform Push {
   uint max_len;
   uint R;
   uint K;
+  uint64_t cover;  // uint32[end - begin] MatchFinder coverage distances, or 0
 } pc;
 
 layout(local_size_x = 256) in;
@@ -82,11 +89,39 @@ void main() {
 
   const uint cap = min(min(pc.max_len, pc.n - i), kCmpCap);
   const uint key = keys.v[s];
+  const uint steps = min(pc.R, s);
+  // Skip the entries the MatchFinder already examined: t0 = number of leading t >= 1 with
+  // keys[s - t] == key and i - vals[s - t] <= cov (true for a prefix of t: inside the run the
+  // positions decrease, before it the keys differ).
+  uint t0 = 0u;
+  if (pc.cover != 0ul) {
+    const uint cov = ZlU32(pc.cover).v[i - pc.begin];
+    if (cov == 0xFFFFFFFFu) return;
+    if (cov != 0u) {
+      uint hi = steps + 1u;  // first t known false (or steps + 1)
+      for (uint g = 1u; t0 + g <= steps; g <<= 1u) {
+        const uint t = t0 + g;
+        if (keys.v[s - t] == key && i - vals.v[s - t] <= cov) {
+          t0 = t;
+        } else {
+          hi = t;
+          break;
+        }
+      }
+      while (hi - t0 > 1u) {
+        const uint t = (t0 + hi) >> 1u;
+        if (keys.v[s - t] == key && i - vals.v[s - t] <= cov) {
+          t0 = t;
+        } else {
+          hi = t;
+        }
+      }
+    }
+  }
   uvec2 lng[8];
   for (uint k = 0u; k < 8u; ++k) lng[k] = uvec2(0u);
   uint nl = 0u, best = rbest;
-  const uint steps = min(pc.R, s);
-  for (uint t = 1u; t <= steps && best < cap; ++t) {
+  for (uint t = t0 + 1u; t <= steps && best < cap; ++t) {
     const uint s2 = s - t;
     if (keys.v[s2] != key) break;
     const uint j = vals.v[s2];

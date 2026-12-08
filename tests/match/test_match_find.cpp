@@ -106,12 +106,26 @@ void alloc_outputs(Gpu& g, uint32_t n, const MatchFindParams& p, const std::vect
   g.mf.reserve(n);
 }
 
-// Runs index + all ranges in one submission; returns wall seconds.
-double gpu_run(Gpu& g, uint32_t n, const MatchFindParams& p, const std::vector<Range>& ranges) {
+// Runs index + all ranges in one submission; returns wall seconds. sorted_parts > 1 (one output
+// range only): the candidates come from that many ranges of the SORTED index
+// (record_candidates_sorted) + one record_counts instead.
+double gpu_run(Gpu& g, uint32_t n, const MatchFindParams& p, const std::vector<Range>& ranges,
+               uint32_t sorted_parts = 1) {
   alloc_outputs(g, n, p, ranges);
   const auto t0 = std::chrono::steady_clock::now();
   g.ctx.submit_and_wait([&](VkCommandBuffer cmd) {
     g.mf.record_index(cmd, g.data.address, n);
+    if (sorted_parts > 1 && ranges.size() == 1 && ranges[0].begin == 0 && ranges[0].end == n) {
+      const vbr::MatchFinderWorkspace ws = g.mf.own_workspace();
+      for (uint32_t k = 0; k < sorted_parts; ++k) {
+        // Uneven pieces (incl. empty ones) on purpose.
+        const uint32_t a = uint32_t(uint64_t(n) * k * k / (uint64_t(sorted_parts) * sorted_parts));
+        const uint32_t b = uint32_t(uint64_t(n) * (k + 1) * (k + 1) / (uint64_t(sorted_parts) * sorted_parts));
+        g.mf.record_candidates_sorted(cmd, g.data.address, n, p, 0, n, a, b, g.outs[0].address, ws);
+      }
+      g.mf.record_counts(cmd, g.outs[0].address, g.counts.address, n, p.K);
+      return;
+    }
     for (size_t k = 0; k < ranges.size(); ++k) {
       g.mf.record_candidates(cmd, g.data.address, n, p, ranges[k].begin, ranges[k].end,
                              g.outs[k].address, g.counts.address + ranges[k].begin);
@@ -145,7 +159,8 @@ struct Quality {
 // `in` holds n bytes followed by >= 16 zero bytes. min_parts > 1 forces split output ranges.
 uint64_t run_and_verify(Gpu& g, const std::vector<uint8_t>& in, uint32_t n,
                         const std::vector<uint32_t>& prev, const MatchFindParams& p,
-                        uint32_t samples, Quality& q, double* gpu_ms, uint32_t min_parts = 1) {
+                        uint32_t samples, Quality& q, double* gpu_ms, uint32_t min_parts = 1,
+                        uint32_t sorted_parts = 1) {
   const std::vector<Range> ranges = make_ranges(n, p.K, min_parts);
   if (n <= (1u << 20)) {  // poison, so that every slot is proven written
     alloc_outputs(g, n, p, ranges);
@@ -156,7 +171,7 @@ uint64_t run_and_verify(Gpu& g, const std::vector<uint8_t>& in, uint32_t n,
     }
     if (n) g.ctx.upload(g.counts, junk.data(), n);
   }
-  const double sec = gpu_run(g, n, p, ranges);
+  const double sec = gpu_run(g, n, p, ranges, sorted_parts);
   if (gpu_ms) *gpu_ms = sec * 1e3;
 
   // Compare in chunks of positions (each inside one range).
@@ -239,7 +254,10 @@ int check_input(Gpu& g, const std::string& name, std::vector<uint8_t>& in, const
   for (size_t k = 0; k < nps; ++k) {
     Quality q;
     double ms = 0;
-    const uint64_t bad = run_and_verify(g, in, n, prev, ps[k].p, samples, q, &ms, k == 2 ? 3 : 1);
+    // Parameter set 2: 3 position ranges; 1 and 3..5: the sorted index split into pieces.
+    const uint32_t sorted_parts = (k == 1 || k >= 3) ? uint32_t(k + 2) : 1u;
+    const uint64_t bad = run_and_verify(g, in, n, prev, ps[k].p, samples, q, &ms, k == 2 ? 3 : 1,
+                                        sorted_parts);
     if (bad) {
       ++fails;
       std::printf("FAIL %-22s n=%-9u %-28s %llu positions differ\n", name.c_str(), n,

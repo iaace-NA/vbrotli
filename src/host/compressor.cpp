@@ -69,8 +69,9 @@ static_assert(sizeof(ZpLKeysPush) == 40);
 struct ZpLMatchPush {
   uint64_t data, keys, vals, cands;
   uint32_t m, n, begin, end, window, max_len, R, K;
+  uint64_t cover;  // MatchFinder coverage distances of the block (dcands until the dictionary pass)
 };
-static_assert(sizeof(ZpLMatchPush) == 64);
+static_assert(sizeof(ZpLMatchPush) == 72);
 
 struct ZpTokHistPush {  // zp_tokhist.comp
   uint64_t tokens, lits, counts, hist;
@@ -377,10 +378,10 @@ VkDeviceSize al(VkDeviceSize x) { return (x + kAlign - 1) & ~(kAlign - 1); }
 // least one stream). Candidates run at ~12 (q10) / ~22 (q11) ms/MB on the RX 9060 XT.
 constexpr uint64_t kGroupBytes = 2u << 20;
 constexpr uint64_t kIndexGroupBytes = 16u << 20;  // match index (~0.4 ms/MB)
-// Candidates: positions are split into ranges of kCandChunk (each position's candidates depend
-// only on the index and the data, so any split is exact) and packed into submissions of
-// <= kCandSubmitBytes positions: highly repetitive data costs up to ~210 ms per MiB.
-constexpr uint32_t kCandChunk = 128u << 10;
+// Candidates: the index entries (or, for multi-block streams, the positions) are split into
+// ranges (each position's candidates depend only on the index and the data, so any split is
+// exact) and packed into submissions of <= kCandSubmitBytes positions: highly repetitive data
+// costs up to ~210 ms per MiB.
 constexpr uint64_t kCandSubmitBytes = 256u << 10;
 constexpr uint32_t kCandChunkMulti = 512u << 10;
 // DP: <= this many tiles per submission over all streams of the wave (~1 MiB of DP at q11 is
@@ -1071,7 +1072,8 @@ struct Compressor::Impl {
   }
   struct CandItem {
     Slot* s;
-    uint32_t a, b;
+    uint32_t a, b;      // sorted: index entries [a, b); else block-relative positions [a, b)
+    bool sorted, last;  // last: the stream's final sorted range (records its count pass)
   };
   template <class F>
   void run_stage(VkCommandBuffer cmd, const std::vector<CandItem>& xs, uint32_t st, F&& rec) {
@@ -1167,7 +1169,8 @@ struct Compressor::Impl {
                           window,
                           kMaxMatchLen,
                           o.long_match_r != 0 ? o.long_match_r : kLongR,
-                          K};
+                          K,
+                          s.dcands.address};  // coverage written by the candidate pass
     Context::cmd_dispatch(cmd, p_lmatch, &lp, gx, gy);
     Context::cmd_barrier(cmd);
   }
@@ -1449,20 +1452,36 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
       }
     }
     {
-      // Block-relative position ranges [a, b) of every stream, packed into submissions.
+      // Work items packed into submissions of <= kCandSubmitBytes positions each. A stream whose
+      // index covers exactly its block (self-contained, or a single-block stream) is split into
+      // ranges of its SORTED index (every thread does useful work; its count pass follows its last
+      // range); a multi-block stream's whole-input index into block-relative position ranges
+      // [a, b) (every dispatch passes over all n index entries).
       std::vector<std::vector<CandItem>> subs(1);
       uint64_t acc = 0;
       for (Slot* s : A) {
-        // A whole-input index (multi-block stream, not self-contained) costs a pass over all n
-        // index entries per dispatch: larger ranges there (two per 1 MiB block).
-        const uint32_t chunk = (!sc && s->nb > 1) ? kCandChunkMulti : kCandChunk;
+        const bool sorted = sc || s->nb == 1;
+        if (sorted) {
+          for (uint32_t a = 0; a < s->len;) {
+            if (acc >= kCandSubmitBytes) {
+              subs.emplace_back();
+              acc = 0;
+            }
+            const uint32_t e = uint32_t(std::min<uint64_t>(s->len, a + (kCandSubmitBytes - acc)));
+            subs.back().push_back(CandItem{s, a, e, true, e == s->len});
+            acc += e - a;
+            a = e;
+          }
+          continue;
+        }
+        const uint32_t chunk = kCandChunkMulti;
         for (uint32_t a = 0; a < s->len; a += chunk) {
           const uint32_t e = std::min(s->len, a + chunk);
           if (!subs.back().empty() && acc + (e - a) > kCandSubmitBytes) {
             subs.emplace_back();
             acc = 0;
           }
-          subs.back().push_back(CandItem{s, a, e});
+          subs.back().push_back(CandItem{s, a, e, false, false});
           acc += e - a;
         }
       }
@@ -1472,14 +1491,22 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
           run_stage(cmd, items, kStCands, [&](VkCommandBuffer c, const CandItem& it) {
             Slot& s = *it.s;
             const uint32_t K = kK(s);
+            // q10 / q11 long matches: the coverage distances go to dcands (free until the
+            // dictionary pass, which runs after the long-match pass).
+            const uint64_t cover = (zq && o.long_matches) ? s.dcands.address : 0;
+            if (it.sorted) {
+              // Index entries [a, b) of the block's (sc) or the whole single-block input's index.
+              const uint32_t pb = sc ? 0u : s.bs;
+              mf.record_candidates_sorted(c, s.input.address + (sc ? s.bs : 0u), sc ? s.len : s.n,
+                                          mparams(s), pb, pb + s.len, it.a, it.b, s.cands.address,
+                                          s.mfws, cover);
+              if (it.last) mf.record_counts(c, s.cands.address, s.ccounts.address, s.len, K);
+              return;
+            }
             const uint64_t out = s.cands.address + uint64_t(it.a) * K * sizeof(MatchCandidate);
             const uint64_t cnt = s.ccounts.address + it.a;
-            if (sc) {
-              mf.record_candidates(c, s.input.address + s.bs, s.len, mparams(s), it.a, it.b, out, cnt, s.mfws);
-            } else {
-              mf.record_candidates(c, s.input.address, s.n, mparams(s), s.bs + it.a, s.bs + it.b, out, cnt,
-                                   s.mfws);
-            }
+            mf.record_candidates(c, s.input.address, s.n, mparams(s), s.bs + it.a, s.bs + it.b, out, cnt,
+                                 s.mfws, cover != 0 ? cover + uint64_t(it.a) * 4 : 0);
           });
         });
       }
