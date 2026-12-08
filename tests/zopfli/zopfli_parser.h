@@ -96,6 +96,8 @@ class ZopfliParser {
     return t * VBR_ZP_TILE >= VBR_ZP_WARM ? t * VBR_ZP_TILE - VBR_ZP_WARM : 0;
   }
   uint32_t max_n() const { return max_n_; }
+  // True if the DP uses the 64-bit shared-atomics shader (zopfli_dp_i64.comp).
+  bool dp_int64() const { return dp_int64_; }
 
   void record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a) const { record_dp(cmd, a, ws_); }
   void record_finish(VkCommandBuffer cmd, const ZopfliFinishArgs& a) const {
@@ -129,6 +131,7 @@ class ZopfliParser {
   Pipeline dp_, seam_, final_, tokpos_, emit_, litcopy_, costs_p_;
   Buffer main_, warm_, join_, fin_, mark_, litf_, tokpos_b_, hist_, costs_;
   ZopfliWorkspace ws_;  // views of the own buffers (max_n_ == 0: none)
+  bool dp_int64_ = false;
   void create_pipelines(Context& ctx);
 };
 

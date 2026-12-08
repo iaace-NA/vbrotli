@@ -13,6 +13,7 @@ endforeach()
 set(_cmp ${PROJECT_SOURCE_DIR}/src/shaders/compress)
 vbr_add_shaders(TARGET zopfli_shaders SOURCES
   ${_cmp}/zopfli_dp.comp
+  ${_cmp}/zopfli_dp_i64.comp
   ${_cmp}/zopfli_seam.comp
   ${_cmp}/zopfli_final.comp
   ${_cmp}/zopfli_tokpos.comp

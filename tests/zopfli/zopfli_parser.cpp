@@ -1,6 +1,7 @@
 #include "zopfli_parser.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -13,7 +14,12 @@ void grid(uint64_t groups, uint32_t& gx, uint32_t& gy) { GpuScan::grid_for(group
 }  // namespace
 
 void ZopfliParser::create_pipelines(Context& ctx) {
-  dp_ = ctx.create_compute_pipeline(shader_path("zopfli_dp.spv"), sizeof(ZopfliDpPush));
+  // 64-bit shared atomics variant where the device has them (identical results);
+  // VBR_ZP_NO_INT64=1 forces the portable 32-bit variant (tests run both).
+  const char* no64 = std::getenv("VBR_ZP_NO_INT64");
+  dp_int64_ = ctx.info().shared_int64_atomics && !(no64 != nullptr && *no64 != '\0' && *no64 != '0');
+  dp_ = ctx.create_compute_pipeline(shader_path(dp_int64_ ? "zopfli_dp_i64.spv" : "zopfli_dp.spv"),
+                                    sizeof(ZopfliDpPush));
   seam_ = ctx.create_compute_pipeline(shader_path("zopfli_seam.spv"), sizeof(ZopfliSeamPush));
   final_ = ctx.create_compute_pipeline(shader_path("zopfli_final.spv"), sizeof(ZopfliFinalPush));
   tokpos_ =

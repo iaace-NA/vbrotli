@@ -116,6 +116,7 @@ struct DeviceInfo {
   uint32_t max_subgroup_size = 0;
   uint32_t max_compute_workgroup_invocations = 0;
   uint32_t max_compute_shared_memory = 0;
+  bool shared_int64_atomics = false;  // shaderSharedInt64Atomics (enabled when supported)
   // Total device-local memory; clamped to the VBR_MAX_VRAM_MB cap when a cap is set.
   VkDeviceSize device_local_bytes = 0;
 };

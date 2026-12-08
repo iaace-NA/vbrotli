@@ -1,0 +1,6 @@
+// q10/q11 tiled optimal-parse DP for devices with shaderSharedInt64Atomics: one 64-bit
+// atomicMin on (cost << 32 | key) replaces relaxation phases A + B of zopfli_dp.comp (one
+// barrier and one pass less per chunk; identical results). The code is zopfli_dp.glsl.
+#version 460
+#define ZP_I64 1
+#include "zopfli_dp.glsl"
