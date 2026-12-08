@@ -134,14 +134,17 @@ Execute strictly in order. Do not advance until the current milestone's Gate pas
 ### Milestone 3: GPU Match Finder + Quality 9 Compressor (End-to-End GPU Bit-Pack)
 - **Tasks:** Implement `match_find.comp` (radix-sorted 4-byte bucket matcher), q9 lazy parser, basic single-block-type `huffman_build.comp`, and parallel prefix-sum `bitpack.comp`. Add optional `--self-contained` RFC 7932 §11.2/§11.3 metadata-index emitter.
 - **Gate:** Compress Silesia & web corpus on GPU -> decode with BOTH `libbrotli` AND Milestone 2 Vulkan decompressor. Verify byte-identical round-trip and confirm `--self-contained` files decode across parallel subgroups in Tier 1.
+- **Status (2026-12-07): gate CLOSED.** GPU q9/q10/q11 output decodes byte-identically with libbrotli AND the Tier-2 GPU decoder on Silesia, web, and the full match-v4/v5 corpora (q9: all 5653 pairs; q9-q11: 500 + 240 sampled pairs); `--self-contained` blocks decode in isolation and via Tier 1 (test_compress, test_tier1).
 
 ### Milestone 4: GPU Static Dictionary Matcher + Quality 10–11 Zopfli DP
 - **Tasks:** Implement `dict_match.comp` and `zopfli_dp.comp` (both exact per-block batch mode and 4 KB overlapping-tile single-file mode). Upgrade `match_find.comp` to Suffix Array + LCP for q10–11.
 - **Gate:** Compression ratio on Enwik8 / JS-HTML-CSS corpus lands within ≤ 0.5% of `brotli -10` and `brotli -11`, with 100% `libbrotli` decode compliance.
+- **Status (2026-12-07, commit 7b78760, tag `pre-m7-baseline`):** q10 gate MET (Silesia 99.66 %, web 98.89 %, match-v4 96.05 %, match-v5 95.66 % of libbrotli -10); q11 gate NOT met (Silesia 101.87 %, web 100.87 %, match 101.9-102.6 % of -11). Suffix array not used (12-byte hash long matches instead).
 
 ### Milestone 5: GPU Block Splitting & Context Clustering (`block_split.comp`)
 - **Tasks:** Implement shared-memory micro-block histograms, parallel adjacent entropy merge-cost reduction, and context-mode clustering. Wire multi-tree block-switch headers into `bitpack.comp`.
 - **Gate:** Compression ratio matches or beats `brotli -11` within ≤ 0.25% across Silesia; profile confirms zero CPU stalls between meta-blocks.
+- **Status (2026-12-07):** block splitting, literal context clustering, NPOSTFIX/NDIRECT, RLE histogram optimisation done; q9 96.93 % of -9 on Silesia. Gate NOT met (-11 within 0.25 %: 101.87 %), and the per-meta-block host round trips (~85 per 150-800 KiB stream) violate "zero CPU stalls" — addressed by M7.
 
 ### Milestone 6: Speculative Intra-Block GPU Decompressor (`parse_speculative.comp`)
 - **Tasks:** Implement Tier-3 speculative 8 KB chunked bitstream decoder for arbitrary unindexed single `.br` files (testing bit offsets `0..7` + convergence verification + seam fallback into Tier-2).
