@@ -44,8 +44,12 @@
 //          --match-sample N  --mode generic|text  --lgwin N  --iters N  --profile  --no-tier2
 //          --threads 8,16 (list; one parallel libbrotli baseline per N)  --chunk-mib N
 //          --cpu-cache FILE  --csv FILE  --no-batch  --batch-range LO-HI (KiB, default 150-800):
-//            corpus "json-batch" = the (sampled) match-v4 + match-v5 streams whose packed size is in
-//            [LO, HI] KiB, reported like the match corpora plus a whole-batch MB/s headline
+//            corpus "json-batch" = the match-v4 + match-v5 streams of this run whose packed size is in
+//            [LO, HI] KiB, derived from their records (no extra GPU or CPU 1T compression; only the
+//            parallel libbrotli baselines run over the subset); reported like the match corpora plus
+//            a whole-batch MB/s headline. It needs the match corpora: skipped with a note under
+//            --no-match; --only json-batch runs match-v4 / match-v5 in full as its source
+//          --match-sample-v4 N / --match-sample-v5 N: per-version override of --match-sample
 //          --validation (enable the Vulkan validation layer; off by default for timing)
 //          --sync-stats (default) / --no-sync-stats: a second, timed compress() per stream with
 //            Context::set_submission_timing(true) -> GPU execution / sync overhead / host split and
@@ -265,20 +269,6 @@ std::vector<uint8_t> pack_match(std::span<const uint8_t> s, std::span<const uint
   return out;
 }
 
-// Length of JSON.stringify({ s, t }) for the two files (read-only), without building it.
-uint64_t packed_size(const fs::path& m, const fs::path& t) {
-  uint64_t n = 15;  // {"s":"" ,"t":"" }
-  for (const fs::path& p : {m, t}) {
-    const std::vector<uint8_t> d = read_file(p);
-    n += d.size();
-    for (const uint8_t c : d) {
-      if (c == '"' || c == '\\' || c == 0x08 || c == 0x0C || c == 0x0A || c == 0x0D || c == 0x09) n += 1;
-      else if (c < 0x20) n += 5;
-    }
-  }
-  return n;
-}
-
 // Strict UTF-8 (no overlongs, no surrogates, <= U+10FFFF).
 bool valid_utf8(std::span<const uint8_t> s) {
   const size_t n = s.size();
@@ -351,7 +341,7 @@ int escaper_selftest() {
 
 // Scans DIR/match and DIR/match-timeline (read-only) -> match-v4 / match-v5 entries, numeric mid
 // order, optionally sampled to N per version (evenly spaced indices).
-void scan_match(const std::string& dir, size_t sample, Corpus& v4, Corpus& v5,
+void scan_match(const std::string& dir, size_t sample4, size_t sample5, Corpus& v4, Corpus& v5,
                 std::vector<std::string>& notes) {
   const fs::path md = fs::path(dir) / "match", td = fs::path(dir) / "match-timeline";
   struct Pair {
@@ -394,7 +384,7 @@ void scan_match(const std::string& dir, size_t sample, Corpus& v4, Corpus& v5,
                 dir.c_str(), pairs.size(), p4.size(), p5.size(), no_timeline,
                 timelines >= pairs.size() ? timelines - pairs.size() : size_t(0));
   notes.push_back(buf);
-  auto fill = [&](std::vector<Pair>& src, Corpus& c) {
+  auto fill = [&](std::vector<Pair>& src, Corpus& c, size_t sample) {
     c.packed = true;
     c.distribution = true;
     c.mode = BROTLI_MODE_TEXT;
@@ -418,8 +408,8 @@ void scan_match(const std::string& dir, size_t sample, Corpus& v4, Corpus& v5,
       notes.push_back(buf);
     }
   };
-  fill(p4, v4);
-  fill(p5, v5);
+  fill(p4, v4, sample4);
+  fill(p5, v5, sample5);
 }
 
 std::vector<Entry> synthetic_inputs() {
@@ -686,6 +676,7 @@ struct Opts {
   bool silesia = true, web = true, match = true, synthetic = false;
   std::string silesia_dir, web_dir, match_dir;
   size_t match_sample = 0;
+  size_t match_sample_v4 = SIZE_MAX, match_sample_v5 = SIZE_MAX;  // per-version overrides
   int mode = BROTLI_MODE_GENERIC;  // silesia / web / synthetic (match corpora: always text)
   uint32_t lgwin = 22;
   int iters = 1;
@@ -756,6 +747,87 @@ class Bench {
   void run_corpus(Corpus& c) {
     for (int q : o_.qualities) run_quality(c, q);
     cache_.save();
+  }
+
+  // json-batch at quality q: the match-v4 / match-v5 streams already compressed in this run whose
+  // size is in [batch_lo, batch_hi]. Rows are copies of the match rows (no GPU / CPU 1T work, no
+  // golden lines); only the parallel libbrotli baselines run again, over exactly this subset.
+  void run_batch(std::vector<Corpus>& corpora, int q) {
+    Total t;
+    t.corpus = "json-batch";
+    t.quality = q;
+    t.mode = BROTLI_MODE_TEXT;
+    t.distribution = t.batch = true;
+    t.mt_ms.assign(o_.threads.size(), 0.0);
+    t.mt_lat_ms.assign(o_.threads.size(), 0.0);
+    t.stages.assign(num_cols(), 0.0);
+    std::map<std::pair<std::string, std::string>, size_t> idx;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (rows[i].quality == q) idx[{rows[i].corpus, rows[i].file}] = i;
+    }
+    for (const Total& m : totals) {
+      if (m.quality == q && (m.corpus == "match-v4" || m.corpus == "match-v5")) {
+        t.ctx_fixed_bytes = m.ctx_fixed_bytes;
+        t.comp_fixed_bytes = m.comp_fixed_bytes;
+        t.bench_bytes = m.bench_bytes;
+      }
+    }
+    std::vector<Row> sub;
+    std::vector<Entry*> ents;
+    for (Corpus& c : corpora) {
+      if (!c.packed) continue;
+      for (Entry& e : c.files) {
+        const auto it = idx.find({c.name, e.name});
+        if (it == idx.end()) continue;
+        const Row& r = rows[it->second];
+        if (r.in_size < o_.batch_lo || r.in_size > o_.batch_hi) continue;
+        Row x = r;
+        x.corpus = t.corpus;
+        t.files++;
+        t.in += x.in_size;
+        t.lib += x.cpu.size;
+        t.lib_ms += x.cpu.ms;
+        t.invalid_utf8 += e.invalid_utf8;
+        if (x.gpu) {
+          t.gpu_files++;
+          t.gpu_in += x.in_size;
+          t.gpu_lib += x.cpu.size;
+          t.gpu_lib_ms += x.cpu.ms;
+          t.gpu += x.gpu_size;
+          t.gpu_ms += x.gpu_ms;
+          t.lib_ok += x.v_lib == "ok";
+          t.t2_ok += x.v_t2 == "ok";
+          if (o_.profile && !x.stages.empty()) {
+            t.profiled = true;
+            for (size_t s = 0; s < x.stages.size(); ++s) t.stages[s] += x.stages[s];
+          }
+        }
+        sub.push_back(std::move(x));
+        ents.push_back(&e);
+      }
+    }
+    std::fprintf(stderr, "[json-batch q%d] %zu streams from match-v4 / match-v5 (CPU %s only)\n", q,
+                 sub.size(), o_.threads.empty() ? "nothing" : "parallel baselines");
+    // Parallel libbrotli over exactly the subset, chunk by chunk (match-v4 order, then match-v5).
+    size_t i = 0;
+    while (i < ents.size()) {
+      size_t j = i;
+      uint64_t bytes = 0;
+      while (j < ents.size() && (j == i || bytes + sub[j].in_size <= o_.chunk_bytes)) bytes += sub[j++].in_size;
+      std::vector<std::vector<uint8_t>> owned;
+      owned.reserve(j - i);
+      std::vector<std::span<const uint8_t>> data;
+      std::vector<Entry> ce;
+      for (size_t k = i; k < j; ++k) {
+        data.push_back(load(*ents[k], true, owned));
+        ce.push_back(*ents[k]);
+      }
+      cpu_mt(data, ce, q, t.mode, t);
+      cache_.save();
+      i = j;
+    }
+    rows.insert(rows.end(), std::make_move_iterator(sub.begin()), std::make_move_iterator(sub.end()));
+    totals.push_back(std::move(t));
   }
 
  private:
@@ -1729,7 +1801,7 @@ int usage() {
                "[--no-silesia] [--no-web] [--no-match] [--synthetic] [--silesia-dir DIR] "
                "[--web-dir DIR] [--match-dir DIR] [--match-sample N] [--mode generic|text] "
                "[--lgwin N] [--iters N] [--profile] [--no-tier2] [--threads 8,16] [--chunk-mib N] "
-               "[--no-batch] [--batch-range LO-HI] "
+               "[--no-batch] [--batch-range LO-HI] [--match-sample-v4 N] [--match-sample-v5 N] "
                "[--cpu-cache FILE] [--csv FILE] [--validation] [--sync-stats|--no-sync-stats] "
                "[--golden-write FILE] [--golden-check FILE]\n");
   return 2;
@@ -1776,6 +1848,8 @@ int run(int argc, char** argv) {
       else if (a == "--web-dir" && has) o.web_dir = argv[++i];
       else if (a == "--match-dir" && has) o.match_dir = argv[++i];
       else if (a == "--match-sample" && has) o.match_sample = std::stoull(argv[++i]);
+      else if (a == "--match-sample-v4" && has) o.match_sample_v4 = std::stoull(argv[++i]);
+      else if (a == "--match-sample-v5" && has) o.match_sample_v5 = std::stoull(argv[++i]);
       else if (a == "--mode" && has) {
         const std::string m = argv[++i];
         if (m == "generic") o.mode = BROTLI_MODE_GENERIC;
@@ -1844,46 +1918,26 @@ int run(int argc, char** argv) {
     else notes.push_back("web corpus not found at " + o.web_dir + " (skipped)");
   }
   for (Corpus& c : corpora) c.mode = o.mode;
-  if (o.match || o.batch) {
+  // --only selecting json-batch alone keeps its source corpora (match-v4 / match-v5) whole.
+  const bool only_batch = !o.only.empty() && std::string("json-batch").find(o.only) != std::string::npos &&
+                          std::string("match-v4").find(o.only) == std::string::npos &&
+                          std::string("match-v5").find(o.only) == std::string::npos;
+  if (o.match || (o.batch && only_batch)) {
     if (fs::is_directory(fs::path(o.match_dir) / "match", ec) &&
         fs::is_directory(fs::path(o.match_dir) / "match-timeline", ec)) {
       Corpus v4{"match-v4", {}}, v5{"match-v5", {}};
-      scan_match(o.match_dir, o.match_sample, v4, v5, notes);
-      if (o.batch) {  // json-batch: the (sampled) match streams with packed size in [lo, hi]
-        Corpus b{"json-batch", {}};
-        b.packed = b.distribution = b.batch = true;
-        b.mode = BROTLI_MODE_TEXT;
-        for (const Corpus* c : {&v4, &v5}) {
-          for (const Entry& e : c->files) {
-            const uint64_t n = packed_size(e.match, e.timeline);
-            if (n < o.batch_lo || n > o.batch_hi) continue;
-            Entry x = e;
-            x.est = n;
-            b.files.push_back(std::move(x));
-          }
-        }
-        std::stable_sort(b.files.begin(), b.files.end(),
-                         [](const Entry& a, const Entry& c) { return a.est < c.est; });
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "json-batch: %zu of the %zu match streams have a packed size in "
-                      "[%llu, %llu] KiB", b.files.size(), v4.files.size() + v5.files.size(),
-                      (unsigned long long)(o.batch_lo / 1024), (unsigned long long)(o.batch_hi / 1024));
-        notes.push_back(buf);
-        if (o.match) {
-          corpora.push_back(std::move(v4));
-          corpora.push_back(std::move(v5));
-        }
-        corpora.push_back(std::move(b));
-      } else {
-        corpora.push_back(std::move(v4));
-        corpora.push_back(std::move(v5));
-      }
+      scan_match(o.match_dir, o.match_sample_v4 != SIZE_MAX ? o.match_sample_v4 : o.match_sample,
+                 o.match_sample_v5 != SIZE_MAX ? o.match_sample_v5 : o.match_sample, v4, v5, notes);
+      corpora.push_back(std::move(v4));
+      corpora.push_back(std::move(v5));
+      if (only_batch) notes.push_back("--only " + o.only + ": match-v4 / match-v5 run in full as the source of json-batch");
     } else {
       notes.push_back("match corpus not found at " + o.match_dir + " (skipped)");
     }
   }
   for (Corpus& c : corpora) {
-    if (!o.only.empty() && c.name.find(o.only) == std::string::npos) {
+    if (!o.only.empty() && c.name.find(o.only) == std::string::npos &&
+        !(only_batch && c.packed)) {
       std::erase_if(c.files, [&](const Entry& f) { return f.name.find(o.only) == std::string::npos; });
     }
     if (c.packed) continue;  // loaded, truncated and hashed per chunk
@@ -1897,6 +1951,13 @@ int run(int argc, char** argv) {
     }
   }
   std::erase_if(corpora, [](const Corpus& c) { return c.files.empty(); });
+  bool have_match = false;
+  for (const Corpus& c : corpora) have_match |= c.packed;
+  const bool run_batch = o.batch && have_match;
+  if (o.batch && !have_match) {
+    notes.push_back("json-batch skipped: it is derived from the match-v4 / match-v5 streams of the same "
+                    "run, which are not part of this run (drop --no-match / adjust --only)");
+  }
 
   vbr::ContextOptions co;
   co.enable_validation = o.validation;
@@ -1927,9 +1988,11 @@ int run(int argc, char** argv) {
   std::printf("- libbrotli mode: %s for silesia / web / synthetic; ALWAYS text for match-v4 / match-v5 "
               "(production: q10, BROTLI_MODE_TEXT, lgwin 22). vbr::Compressor has no mode parameter.\n",
               mode_name(o.mode));
-  if (o.batch) {
-    std::printf("- json-batch: production batch profile = every match-v4 / match-v5 stream with packed size "
-                "in [%llu, %llu] KiB (libbrotli text mode); batch MB/s = total bytes / total wall clock\n",
+  if (run_batch) {
+    std::printf("- json-batch: production batch profile = the match-v4 / match-v5 streams of this run with "
+                "packed (compressed-input) size in [%llu, %llu] KiB. No extra compression: every per-stream "
+                "number is reused from the match records; GPU / CPU 1T batch MB/s = subset bytes / sum of "
+                "the subset's times; CPU NT = a real parallel libbrotli run over exactly the subset\n",
                 (unsigned long long)(o.batch_lo / 1024), (unsigned long long)(o.batch_hi / 1024));
   }
   if (o.match) {
@@ -1948,6 +2011,9 @@ int run(int argc, char** argv) {
   try {
     Bench b(ctx, o, ctx_fixed);
     for (Corpus& c : corpora) b.run_corpus(c);
+    if (run_batch) {
+      for (int q : o.qualities) b.run_batch(corpora, q);
+    }
     failures += b.failures;
     rows = std::move(b.rows);
     totals = std::move(b.totals);
