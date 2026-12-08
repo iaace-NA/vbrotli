@@ -133,8 +133,8 @@ class Compressor {
     uint32_t zopfli_passes = 0;
     // ZopfliParser shader variant (vbr::ZopfliVariant; only the compiled combinations exist):
     // DP tile / warm-up (0 = VBR_ZP_TILE / VBR_ZP_WARM; the default cost region of 128 x 2 KiB
-    // tiles is rescaled to the tile), NCACHE edges per lane (0 = 3), edge counters
-    // (BatchStats::zp_counters, vbr::ZopfliDpCounter).
+    // tiles is rescaled to the tile), NCACHE edges per lane (0 = 2; 128 lanes per DP node), edge
+    // counters (BatchStats::zp_counters, vbr::ZopfliDpCounter).
     uint32_t zopfli_tile = 0;
     uint32_t zopfli_warm = 0;
     uint32_t zopfli_ncache = 0;

@@ -1,6 +1,7 @@
 #include "zopfli_parser.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -61,7 +62,9 @@ void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
   Context& ctx = *ctx_;
   const std::string g = v.geo_suffix();
   // create_compute_pipeline throws when the SPIR-V of a variant was not compiled.
-  p.dp = ctx.create_compute_pipeline(shader_path("zopfli_dp" + v.dp_suffix() + ".spv"),
+  // the DP variant of the same flavour as the production DP (zopfli_dp_i64* / zopfli_dp*)
+  const std::string dp = dp_int64_ ? "zopfli_dp_i64" : "zopfli_dp";
+  p.dp = ctx.create_compute_pipeline(shader_path(dp + v.dp_suffix() + ".spv"),
                                      (v.counters || v.litpos) ? sizeof(ZopfliDpDbgPush) : sizeof(ZopfliDpPush));
   p.seam = ctx.create_compute_pipeline(shader_path("zopfli_seam" + g + ".spv"), sizeof(ZopfliSeamPush));
   p.final = ctx.create_compute_pipeline(shader_path("zopfli_final" + g + ".spv"), sizeof(ZopfliFinalPush));
@@ -88,7 +91,12 @@ void ZopfliParser::read_counters(uint64_t* out) {
 }
 
 void ZopfliParser::create_pipelines(Context& ctx) {
-  dp_ = ctx.create_compute_pipeline(shader_path("zopfli_dp.spv"), sizeof(ZopfliDpPush));
+  // 64-bit shared atomics variant where the device has them (identical results);
+  // VBR_ZP_NO_INT64=1 forces the portable 32-bit variant (tests run both).
+  const char* no64 = std::getenv("VBR_ZP_NO_INT64");
+  dp_int64_ = ctx.info().shared_int64_atomics && !(no64 != nullptr && *no64 != '\0' && *no64 != '0');
+  dp_ = ctx.create_compute_pipeline(shader_path(dp_int64_ ? "zopfli_dp_i64.spv" : "zopfli_dp.spv"),
+                                    sizeof(ZopfliDpPush));
   seam_ = ctx.create_compute_pipeline(shader_path("zopfli_seam.spv"), sizeof(ZopfliSeamPush));
   final_ = ctx.create_compute_pipeline(shader_path("zopfli_final.spv"), sizeof(ZopfliFinalPush));
   tokpos_ =

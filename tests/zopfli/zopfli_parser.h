@@ -31,16 +31,19 @@ namespace vbr {
 //   geometry (tile, warm) != (VBR_ZP_TILE, VBR_ZP_WARM): zopfli_dp / seam / final / emit / litcopy
 //     (and the compressor's zp_tokhist) compiled with that T / W (W <= T, T + W <= 2176 for the
 //     32 KiB shared-memory limit); the host sizes warm / join / regions with it;
-//   ncache != 0: zopfli_dp with NCACHE = ncache edges per lane cached across phases A..C (else 3);
+//   ncache != 0: zopfli_dp with NCACHE = ncache edges per lane cached across phases A..C (else 2;
+//     a node has 128 lanes, so its first 128 * ncache edges are cached; compiled: 1, 3, 4, 6, 8);
 //   counters: zopfli_dp counting its edges into ZopfliDpCounter (64-bit) counters
 //     (ZopfliParser::read_counters);
 //   litpos: zopfli_dp_lit, literal edge cost = ZopfliDpArgs::litpos[frame position] (uint32, 1/256
 //     bit) instead of the region table (per-position / context-aware literal cost interface; the
 //     compressor's zopfli_litctx oracle fills it). Not combinable with counters.
+// Every DP variant exists in both flavours (zopfli_dp<suffix> / zopfli_dp_i64<suffix>); the parser
+// uses the flavour of its production DP (dp_int64(), VBR_ZP_NO_INT64).
 struct ZopfliVariant {
   uint32_t tile = VBR_ZP_TILE;
   uint32_t warm = VBR_ZP_WARM;
-  uint32_t ncache = 0;  // 0 = shader default (3)
+  uint32_t ncache = 0;  // 0 = shader default (2)
   bool counters = false;
   bool litpos = false;
   bool is_default() const {
@@ -59,12 +62,13 @@ struct ZopfliVariant {
 };
 
 // zopfli_dp edge counters of the "counters" variant (sums over every DP node / chunk evaluated).
+// A "round" is one pass of a node's LPN = 128 lanes over its edges (64 before the 512-thread DP).
 enum ZopfliDpCounter : uint32_t {
   kZcNodes,          // chunk nodes that relax edges (j < D)
   kZcEdges,          // copy edges relaxed (ecount)
-  kZcOverNodes,      // nodes with ecount > 64 * NCACHE (phases B / C recompute the rest)
-  kZcOverEdges,      // edges beyond 64 * NCACHE (recomputed twice by edge_at)
-  kZcRounds,         // sum over chunks of ceil(max over the 4 nodes of ecount / 64)
+  kZcOverNodes,      // nodes with ecount > 128 * NCACHE (phases B / C recompute the rest)
+  kZcOverEdges,      // edges beyond 128 * NCACHE (recomputed by edge_at in phases A, (B,) C)
+  kZcRounds,         // sum over chunks of ceil(max over the 4 nodes of ecount / 128)
   kZcOverRounds,     // ... rounds beyond NCACHE
   kZcCandEdges,      // backward-candidate + dictionary edges
   kZcRingEdges,      // ring-probe edges
@@ -72,10 +76,10 @@ enum ZopfliDpCounter : uint32_t {
   kZcEdgesGt150,     // candidate / ring edges of length > 150 (exist only when max_zopfli_len > 150)
   kZcChunks,         // chunks
   kZcLongEdges,      // single edges of candidates longer than max_zopfli_len
-  kZcNodes1Round,    // nodes with 1..64 edges
-  kZcNodes2Rounds,   // 65..128
-  kZcNodes3Rounds,   // 129..192
-  kZcNodes4Rounds,   // > 192
+  kZcNodes1Round,    // nodes with 1..128 edges
+  kZcNodes2Rounds,   // 129..256
+  kZcNodes3Rounds,   // 257..384
+  kZcNodes4Rounds,   // > 384
   kZcNum
 };
 
@@ -154,6 +158,8 @@ class ZopfliParser {
     return t * tile >= warm ? t * tile - warm : 0;
   }
   uint32_t max_n() const { return max_n_; }
+  // True if the DP uses the 64-bit shared-atomics shader (zopfli_dp_i64.comp).
+  bool dp_int64() const { return dp_int64_; }
 
   void record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a) const { record_dp(cmd, a, ws_); }
   void record_finish(VkCommandBuffer cmd, const ZopfliFinishArgs& a) const {
@@ -202,6 +208,7 @@ class ZopfliParser {
   const VariantPipes* find_variant(const ZopfliVariant& v) const;
   Buffer main_, warm_, join_, fin_, mark_, litf_, tokpos_b_, hist_, costs_;
   ZopfliWorkspace ws_;  // views of the own buffers (max_n_ == 0: none)
+  bool dp_int64_ = false;
   void create_pipelines(Context& ctx);
 };
 

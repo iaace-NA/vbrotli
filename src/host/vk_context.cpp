@@ -618,6 +618,18 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
   VkPhysicalDeviceVulkan12Features features_12{};
   VkPhysicalDeviceVulkan13Features features_13{};
   build_required_features(features_2, features_11, features_12, features_13);
+  // Optional: 64-bit shared-memory atomics (zopfli_dp_i64.comp; portable fallback without).
+  bool shared_int64_atomics = false;
+  {
+    VkPhysicalDeviceVulkan12Features supported_12{};
+    supported_12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceFeatures2 supported_2{};
+    supported_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    supported_2.pNext = &supported_12;
+    vkGetPhysicalDeviceFeatures2(impl.physical_device, &supported_2);
+    shared_int64_atomics = supported_12.shaderSharedInt64Atomics == VK_TRUE;
+    features_12.shaderSharedInt64Atomics = supported_12.shaderSharedInt64Atomics;
+  }
 
   std::vector<const char*> device_extensions;
   if (has_device_extension(impl.physical_device, VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME)) {
@@ -675,6 +687,7 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
     impl.info.max_compute_shared_memory =
         properties_2.properties.limits.maxComputeSharedMemorySize;
     impl.info.device_local_bytes = device_local_bytes(impl.physical_device);
+    impl.info.shared_int64_atomics = shared_int64_atomics;
     if (impl.memory_budget_bytes != 0) {
       // Report the budgeted size so code that sizes itself from it (e.g.
       // BatchDecoder::auto_worker_count) automatically stays inside the cap.

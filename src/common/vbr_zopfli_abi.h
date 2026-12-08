@@ -49,7 +49,8 @@
 //     absent symbol costs log2(sum + #absent) + 2 bits (literals: log2(sum) + 2).
 //   log2 is vbr_zp_log2_q16: floor(log2(x) * 65536) by exact integer squaring.
 //
-// TILED DP (zopfli_dp.comp, one 256-thread workgroup per tile t; CPU reference identical):
+// TILED DP (zopfli_dp.comp / zopfli_dp_i64.comp = zopfli_dp.glsl, one 512-thread workgroup per
+// tile t; CPU reference identical):
 //   tile t owns [T*t, b_t), b_t = min(n, T*(t+1)), T = VBR_ZP_TILE. Its DP domain is
 //   [a_t, b_t], a_t = max(0, T*t - W) (W = VBR_ZP_WARM warm-up prefix), root a_t with cost 0 and
 //   ins 0. Domain node j (position a_t + j), D = b_t - a_t:
@@ -71,9 +72,11 @@
 //     Older keys that lost on cost always carry a larger tag, so the result is exactly the
 //     lexicographic min; phase C: the edge that won (cost and key equal) stores its distance
 //     (dictionary token for words) for the target, giving the ring state (L, P) of the
-//     resolved node and the output distance. Ring probe lengths are computed by the node's 64
-//     lanes in parallel (4 lanes per short code, first mismatch by shared atomicMin) before
-//     phase A: 5 barriers per chunk of 4 positions.
+//     resolved node and the output distance. Ring probe lengths are computed by the node's 128
+//     lanes in parallel (8 lanes per short code, first mismatch by shared atomicMin) before
+//     phase A: 5 barriers per chunk of 4 positions. zopfli_dp_i64.comp (devices with
+//     shaderSharedInt64Atomics) packs (cost << 32 | key) per node and relaxes it with ONE 64-bit
+//     atomicMin (exactly the lexicographic min, no phase B): 4 barriers per chunk, same output.
 //   SHORT COPIES (length 2 / 3, cand VBR_ZP_CAND_SHORT): from every node j with j + l <= D, one
 //     edge per length l: the cheapest (ties: lowest index) of the 32 candidates idx allowed by
 //     short_mask (vbr_zp_short_cand_dist: the 16 short codes of ring(j), explicit distances
@@ -109,7 +112,7 @@
 //   Token k at marker p covers the literal run since the previous token's end plus the copy
 //   (copy_len 0 for the split / final markers). tokidx = exclusive scan of the marker flags,
 //   litidx = exclusive scan of the literal-node flags (vbr::GpuScan).
-// GPU passes (all 256 threads per workgroup; one dispatch each):
+// GPU passes (256 threads per workgroup, zopfli_dp 512; one dispatch each):
 //   zopfli_dp      tile t in [tile_begin, tile_end)             main / warm
 //   zopfli_seam    boundary t in [0, tiles)                      join (uvec4)
 //   zopfli_final   p in [0, n]                                   fin (uvec2), mark, litf
@@ -132,7 +135,7 @@
 #define VBR_ZP_FN
 #endif
 
-#define VBR_ZP_WG 256u          // threads per workgroup of every zopfli_*.comp
+#define VBR_ZP_WG 256u          // threads per workgroup of every zopfli_*.comp but zopfli_dp
 // Tile / warm-up sizes keep zopfli_dp.comp's shared memory under 32 KiB (portable Vulkan
 // limit; lavapipe): 3 x (DOMAIN + 4) node words + the domain bytes + a 16-bit cost table.
 // Diagnostic shader variants (ZopfliVariant, tests/zopfli/CMakeLists.txt) compile the zopfli_*.comp /
