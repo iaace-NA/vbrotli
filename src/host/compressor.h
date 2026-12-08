@@ -144,6 +144,12 @@ class Compressor {
     uint32_t zopfli_warm = 0;
     uint32_t zopfli_ncache = 0;
     bool zopfli_counters = false;
+    // M7 Phase D (diagnostic / opt-in, default off = the production DP): zopfli_dp_fast =
+    // vbr::ZopfliFast mask of the barrier-reduced bit-exact DP kernels (1 fused X when
+    // short_mask == 0, 2 no s_dist / phase C, 4 per-subgroup ring probes); zopfli_prof = the DP's
+    // per-phase realtime clocks (BatchStats::zp_prof; needs VBR_SHADER_CLOCK=1).
+    uint32_t zopfli_dp_fast = 0;
+    bool zopfli_prof = false;
     // Literal-cost ORACLE (diagnostic, q10 / q11 with >= 2 passes): DP passes >= 2 cost every
     // literal edge per position from context statistics of the previous pass's literals
     // (zp_ctxlit / zp_ctxcost -> zopfli_dp_lit): 0 = off (region order-0 tables), 1..4 = RFC 7932
@@ -219,6 +225,9 @@ class Compressor {
     uint32_t cluster_steps = 0; // context-map clustering lock-step submissions
     double stage_ms[kNumStages] = {};  // GPU timestamps per stage (Options::profile)
     uint64_t zp_counters[16] = {};     // Options::zopfli_counters (vbr::ZopfliDpCounter)
+    // Options::zopfli_prof: [0] subgroup size, [1 + 16 s + k] ticks of DP subgroup s, slot k
+    // (ZopfliParser::read_prof; slots in zopfli_dp.glsl prof_write)
+    uint64_t zp_prof[1 + 16 * 64] = {};
     struct Wave {
       uint32_t streams = 0;
       uint32_t max_n = 0;

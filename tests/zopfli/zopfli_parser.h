@@ -38,21 +38,33 @@ namespace vbr {
 //   litpos: zopfli_dp_lit, literal edge cost = ZopfliDpArgs::litpos[frame position] (uint32, 1/256
 //     bit) instead of the region table (per-position / context-aware literal cost interface; the
 //     compressor's zopfli_litctx oracle fills it). Not combinable with counters.
+//   fast (M7 Phase D Track 1, bit-exact, default geometry / NCACHE only, not with counters /
+//     litpos): bit mask of zopfli_dp_f<mask> = kZpFastNoShort (-DVBR_ZP_NOSHORT: phases X1 + X2
+//     fused, no barrier 1; only valid with short_mask == 0, so record_dp uses it only for
+//     short_mask == 0 and the variant without this bit otherwise), kZpFastNoDist (-DVBR_ZP_NODIST:
+//     no s_dist / phase C / barrier 4), kZpFastSgProbe (-DVBR_ZP_SGPROBE: per-subgroup ring probes
+//     and short copies, no barrier 2; needs subgroup size 8..128);
+//   prof: -DVBR_ZP_PROF per-phase realtime clocks per subgroup (ZopfliParser::read_prof; needs
+//     DeviceInfo::shader_device_clock, VBR_SHADER_CLOCK=1), default geometry / NCACHE only.
 // Every DP variant exists in both flavours (zopfli_dp<suffix> / zopfli_dp_i64<suffix>); the parser
 // uses the flavour of its production DP (dp_int64(), VBR_ZP_NO_INT64).
+enum ZopfliFast : uint32_t { kZpFastNoShort = 1, kZpFastNoDist = 2, kZpFastSgProbe = 4, kZpFastAll = 7 };
 struct ZopfliVariant {
   uint32_t tile = VBR_ZP_TILE;
   uint32_t warm = VBR_ZP_WARM;
   uint32_t ncache = 0;  // 0 = shader default (2)
   bool counters = false;
   bool litpos = false;
+  uint32_t fast = 0;    // ZopfliFast mask
+  bool prof = false;
   bool is_default() const {
-    return tile == VBR_ZP_TILE && warm == VBR_ZP_WARM && ncache == 0 && !counters && !litpos;
+    return tile == VBR_ZP_TILE && warm == VBR_ZP_WARM && ncache == 0 && !counters && !litpos &&
+           fast == 0 && !prof;
   }
   bool same_geometry_as_default() const { return tile == VBR_ZP_TILE && warm == VBR_ZP_WARM; }
   bool operator==(const ZopfliVariant& o) const {
     return tile == o.tile && warm == o.warm && ncache == o.ncache && counters == o.counters &&
-           litpos == o.litpos;
+           litpos == o.litpos && fast == o.fast && prof == o.prof;
   }
   // SPIR-V name suffixes: geometry ("" or "_t<T>_w<W>"), zopfli_dp (+ "_nc<N>", "_dbg").
   std::string geo_suffix() const;
@@ -180,6 +192,13 @@ class ZopfliParser {
   // "counters" variant: zeroes the counters (synchronous) / adds them to out[kZcNum] and zeroes.
   void reset_counters();
   void read_counters(uint64_t* out);
+  // "prof" variant: per-phase clocks (realtime ticks) summed over the tiles, per subgroup s of
+  // the workgroup and slot k (see zopfli_dp.glsl prof_write): out[0] = subgroup size,
+  // out[1 + 16 * s + k] += ticks (s < kZpProfSubgroups); zeroes the device counters.
+  static constexpr uint32_t kZpProfSubgroups = 64;
+  static constexpr uint32_t kZpProfWords = 1 + 16 * kZpProfSubgroups;
+  void reset_prof();
+  void read_prof(uint64_t* out);
 
   // Non-zero if a scan of the last executed finish hit its look-back spin limit.
   uint32_t scan_error() { return scan_.last_error(); }
@@ -198,13 +217,14 @@ class ZopfliParser {
   struct VariantPipes {
     ZopfliVariant v;
     Pipeline dp, seam, final, emit, litcopy;
+    Pipeline dp_short;  // fast & kZpFastNoShort: the DP without that bit (short_mask != 0)
   };
   Context* ctx_;
   uint32_t max_n_;
   GpuScan scan_;
   Pipeline dp_, seam_, final_, tokpos_, emit_, litcopy_, costs_p_;
   std::vector<VariantPipes> variants_;
-  Buffer counters_;
+  Buffer counters_, prof_;
   const VariantPipes* find_variant(const ZopfliVariant& v) const;
   Buffer main_, warm_, join_, fin_, mark_, litf_, tokpos_b_, hist_, costs_;
   ZopfliWorkspace ws_;  // views of the own buffers (max_n_ == 0: none)

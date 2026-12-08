@@ -501,6 +501,8 @@ ZopfliVariant zp_variant(const Compressor::Options& o) {
   if (o.zopfli_warm != 0) v.warm = o.zopfli_warm;
   v.ncache = o.zopfli_ncache;
   v.counters = o.zopfli_counters;
+  v.fast = o.zopfli_dp_fast;
+  v.prof = o.zopfli_prof;
   return v;
 }
 // Cost-region size in DP tiles of the variant geometry.
@@ -2261,6 +2263,7 @@ std::vector<std::vector<uint8_t>> Compressor::compress_batch(
   }
   m.prepare_variant(o);
   if (o.zopfli_counters && o.quality >= 10) m.zp.reset_counters();
+  if (o.zopfli_prof && o.quality >= 10) m.zp.reset_prof();
   std::vector<std::vector<uint8_t>> out(inputs.size());
   // Size-sorted order; single-meta-block streams first, then multi-block ones (their own waves).
   std::vector<uint32_t> order(inputs.size());
@@ -2290,6 +2293,14 @@ std::vector<std::vector<uint8_t>> Compressor::compress_batch(
     m.zp.read_counters(c);
     if (stats) {
       for (uint32_t k = 0; k < kZcNum; ++k) stats->zp_counters[k] = c[k];
+    }
+  }
+  if (o.zopfli_prof && o.quality >= 10) {
+    static_assert(ZopfliParser::kZpProfWords == sizeof(BatchStats::zp_prof) / 8);
+    if (stats) {
+      m.zp.read_prof(stats->zp_prof);
+    } else {
+      m.zp.reset_prof();
     }
   }
   if (stats) stats->total_ms = ms_since(t0);

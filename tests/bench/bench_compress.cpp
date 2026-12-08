@@ -67,6 +67,8 @@
 //            (ablation / diagnostic knobs: match_r, match_k, long_match_r, long_matches, long_match_min_bytes,
 //            max_zopfli_len,
 //            zopfli_passes, zopfli_region_tiles, zopfli_tile, zopfli_warm, zopfli_ncache, zopfli_counters,
+//            zopfli_dp_fast (M7 Phase D ZopfliFast mask), zopfli_prof (DP clocks, VBR_SHADER_CLOCK=1;
+//            "[zpprof ...]" line),
 //            zopfli_litctx, zopfli_litctx_alpha,
 //            short_mask, calibrate_costs, calibrate_mix, pass2_mix, dictionary, block_split,
 //            context_modeling, distance_params, optimize_histograms, block_refine, block_refine_pre,
@@ -789,6 +791,8 @@ void apply_copts(const Opts& o, vbr::Compressor::Options& co) {
     else if (k == "zopfli_warm") co.zopfli_warm = u;
     else if (k == "zopfli_ncache") co.zopfli_ncache = u;
     else if (k == "zopfli_counters") co.zopfli_counters = u != 0;
+    else if (k == "zopfli_dp_fast") co.zopfli_dp_fast = u;
+    else if (k == "zopfli_prof") co.zopfli_prof = u != 0;
     else if (k == "zopfli_litctx") co.zopfli_litctx = u;
     else if (k == "zopfli_litctx_alpha") co.zopfli_litctx_alpha = std::stof(v);
     else if (k == "short_mask") co.short_mask = u;
@@ -880,6 +884,54 @@ class Bench {
       for (int k = 0; k < 16; ++k) std::fprintf(stderr, " %s=%llu", names[k], (unsigned long long)b.zp_counters[k]);
       std::fprintf(stderr, "\n");
     }
+    if (b.zp_prof[0] != 0) {
+      const std::string tag = "[zpprof " + t.corpus + " q" + std::to_string(t.quality) + "]";
+      print_prof(tag.c_str(), b);
+    }
+  }
+
+  static void add_prof(C::BatchStats& a, const C::BatchStats& b) {
+    constexpr size_t nw = sizeof(b.zp_prof) / 8;
+    if (b.zp_prof[0] != 0) a.zp_prof[0] = b.zp_prof[0];
+    for (size_t k = 1; k < nw; ++k) a.zp_prof[k] += b.zp_prof[k];
+  }
+
+  // --copt zopfli_prof=1: per-phase DP clocks, realtime ticks per 4-node chunk, per chunk node
+  // (mean over the node's subgroups), and the share of the slot in the subgroup's DP time.
+  static void print_prof(const char* tag, const C::BatchStats& b) {
+    const uint64_t S = b.zp_prof[0];
+    if (S == 0 || S > 512) return;
+    const uint32_t waves = uint32_t(512 / S);
+    const double chunks = double(b.zp_prof[1 + 15]);
+    if (chunks <= 0) return;
+    static const char* nm[15] = {"setup", "X1", "B1wait", "X2ring", "probes", "short23", "B2wait",
+                                 "scan", "A", "B3wait", "B", "BBwait", "C", "B4wait", "out"};
+    double tot = 0;
+    for (uint32_t w = 0; w < waves && w < 64; ++w) {
+      for (int k = 0; k < 15; ++k) tot += double(b.zp_prof[1 + 16 * w + k]);
+    }
+    std::fprintf(stderr, "%s subgroup %llu, %.0f chunks, %.1f ticks/chunk (mean subgroup) | ticks/chunk "
+                 "node0/1/2/3 (share):", tag, (unsigned long long)S, chunks, tot / waves / chunks);
+    for (int k = 0; k < 15; ++k) {
+      double nodev[4] = {}, all = 0;
+      uint32_t cnt[4] = {};
+      for (uint32_t w = 0; w < waves && w < 64; ++w) {
+        const uint32_t q = uint32_t(w * S / 128);
+        const double v = double(b.zp_prof[1 + 16 * w + k]);
+        if (q < 4) {
+          nodev[q] += v;
+          ++cnt[q];
+        }
+        all += v;
+      }
+      if (all == 0) continue;
+      std::fprintf(stderr, " %s=", nm[k]);
+      for (int q = 0; q < 4; ++q) {
+        std::fprintf(stderr, "%s%.1f", q ? "/" : "", cnt[q] ? nodev[q] / cnt[q] / chunks : 0.0);
+      }
+      std::fprintf(stderr, "(%.1f%%)", 100.0 * all / tot);
+    }
+    std::fprintf(stderr, "\n");
   }
 
   void run_corpus(Corpus& c) {
@@ -1013,6 +1065,7 @@ class Bench {
         a.cluster_steps += b.cluster_steps;
         for (uint32_t k = 0; k < C::kNumStages; ++k) a.stage_ms[k] += b.stage_ms[k];
         for (uint32_t k = 0; k < 16; ++k) a.zp_counters[k] += b.zp_counters[k];
+        add_prof(a, b);
         if (tmp.profiled) {
           t.profiled = true;
           for (size_t c2 = 0; c2 < t.stages.size() && c2 < tmp.stages.size(); ++c2) t.stages[c2] += tmp.stages[c2];
@@ -1344,6 +1397,7 @@ class Bench {
     a.cluster_steps += bs.cluster_steps;
     for (uint32_t k = 0; k < C::kNumStages; ++k) a.stage_ms[k] += bs.stage_ms[k];
     for (uint32_t k = 0; k < 16; ++k) a.zp_counters[k] += bs.zp_counters[k];
+    add_prof(a, bs);
     if (o_.profile) {
       t.profiled = true;
       const std::vector<double> v = stage_cols(bs.stage_ms, wall);
@@ -2450,6 +2504,7 @@ int run(int argc, char** argv) {
         const size_t eq = kv.find('=');
         if (eq == std::string::npos) throw std::invalid_argument("--copt needs key=value");
         o.copts.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        if (kv.substr(0, eq) == "zopfli_prof") setenv("VBR_SHADER_CLOCK", "1", 1);  // DP clocks
       }
       else if (a == "--match-filter") o.match_filter = true;
       else if (a == "--dump-parse" && has) o.dump_parse = argv[++i];
