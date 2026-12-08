@@ -42,7 +42,13 @@
 #define TPW uint(TT_TPW)
 #define TT_WG (TT_LPT * TT_TPW)
 #define TT_NODES (VBR_ZP_DOMAIN + 1u)
-#define TT_NREG 2u  // shared memory limits occupancy: keep it small (1.5 KiB per region)
+// TT_CPF: prefetch node j + 1's candidates while node j works (double-buffered in registers:
+// ~16 more VGPRs, fewer waves per SIMD); default off.
+#ifndef TT_CPF
+#define TT_CPF 0
+#endif
+#define TT_NREG 1u  // shared memory limits occupancy (<= 2 KiB per wave32 workgroup for 16 waves
+                    // per SIMD); tiles of another region read pc.costs
 #define TT_CD_WORDS 384u  // (704 command + 64 distance entries) / 2
 layout(local_size_x = TT_WG) in;
 
@@ -86,7 +92,7 @@ layout(push_constant, std430) uniform Push {
 } pc;
 
 shared uint s_cd[TT_NREG][TT_CD_WORDS];
-#define s_hist s_cd[1]  // pass-1 window histogram (pass 1 uses region slot 0 only)
+#define s_hist s_cd[0]  // pass-1 window histogram (before the static table is written)
 
 // Lane-group helpers: lanes [base, base + LPT) of the subgroup hold one tile.
 #if TT_LPT > 1
@@ -203,15 +209,6 @@ void main() {
   const uint RT = pc.region_tiles;
   const uint r0 = tw / RT;
   if (pc.costs == 0ul) {
-    for (uint w = lid; w < TT_CD_WORDS; w += TT_WG) {
-      uint v2[2];
-      for (uint h = 0u; h < 2u; ++h) {
-        const uint e = 2u * w + h;
-        v2[h] = min(e < VBR_ZP_NUM_CMD ? vbr_zp_static_cmd_cost(e)
-                                       : vbr_zp_static_dist_cost(e - VBR_ZP_NUM_CMD), 0xFFFFu);
-      }
-      s_cd[0][w] = v2[0] | (v2[1] << 16u);
-    }
     // literal tables of the workgroup's tiles, one tile at a time (window histogram)
     for (uint i = lid; i < 256u; i += TT_WG) s_hist[i] = 0u;
     barrier();
@@ -236,6 +233,16 @@ void main() {
       barrier();
     }
     memoryBarrierBuffer();
+    // static command / distance table (after the literals: s_hist aliases this slot)
+    for (uint w = lid; w < TT_CD_WORDS; w += TT_WG) {
+      uint v2[2];
+      for (uint h = 0u; h < 2u; ++h) {
+        const uint e = 2u * w + h;
+        v2[h] = min(e < VBR_ZP_NUM_CMD ? vbr_zp_static_cmd_cost(e)
+                                       : vbr_zp_static_dist_cost(e - VBR_ZP_NUM_CMD), 0xFFFFu);
+      }
+      s_cd[0][w] = v2[0] | (v2[1] << 16u);
+    }
   } else {
     const uint nreg = min(tlast / RT - r0 + 1u, TT_NREG);
     TtU32RO ct = TtU32RO(pc.costs);
@@ -290,12 +297,14 @@ void main() {
   const bool hasc = pc.dcands != 0ul;
   TtU2RO cv = TtU2RO(pc.cands);
   for (uint s = 0u; s < 8u; ++s) cJ[s] = uvec2(0x10000u, 0u);
+#if TT_CPF
   if (valid && D >= VBR_ZP_MIN_LEN) {
     if (a >= pc.cand_base && a < pc.cand_end) {
       for (uint s = 0u; s < 8u && s < pc.K; ++s) cJ[s] = cv.v[(a - pc.cand_base) * pc.K + s];
     }
     if (hasc) dJ = TtU2RO(pc.dcands).v[a];
   }
+#endif
   const bool run = LPT > 1u || valid;  // LPT > 1: subgroup-uniform loop (shuffles)
   for (uint j = 0u; run && j <= Dloop; ++j) {
     const bool act = valid && j <= D;
@@ -333,6 +342,7 @@ void main() {
     uvec4 rN = uvec4(VBR_ZP_INF, 0u, 0u, 0u);
     if (act1 && OWNS(j1)) rN = g_A.v[j1 * TPW + ti];
     const uint cur4N = act1 ? load4(posA + 1u) : 0u;
+#if TT_CPF
     uvec2 cN[8];
     uvec2 dN = uvec2(0u);
     for (uint s = 0u; s < 8u; ++s) cN[s] = uvec2(0x10000u, 0u);
@@ -343,6 +353,17 @@ void main() {
       }
       if (hasc) dN = TtU2RO(pc.dcands).v[p1];
     }
+#else
+    // candidates of node j, loaded now (no register double buffer: occupancy)
+    for (uint s = 0u; s < 8u; ++s) cJ[s] = uvec2(0x10000u, 0u);
+    dJ = uvec2(0u);
+    if (maxl >= VBR_ZP_MIN_LEN) {
+      if (pos >= pc.cand_base && pos < pc.cand_end) {
+        for (uint s = 0u; s < 8u && s < pc.K; ++s) cJ[s] = cv.v[(pos - pc.cand_base) * pc.K + s];
+      }
+      if (hasc) dJ = TtU2RO(pc.dcands).v[pos];
+    }
+#endif
     const uint litN = act1 ? min(litt.v[cur4 & 0xFFu], 0xFFFFu) : 0u;
 
     // -- short copies (2 / 3 bytes): the cheapest of the allowed short candidates per length
@@ -482,8 +503,10 @@ void main() {
     rsJ = BCAST(rsN, srcN & (LPT - 1u));
     litJ = litN;
     cur4 = cur4N;
+#if TT_CPF
     for (uint s = 0u; s < 8u; ++s) cJ[s] = cN[s];
     dJ = dN;
+#endif
   }
 
   // ---- backtrack: path node src gets (edge info, edge distance) of its out-edge ------------
