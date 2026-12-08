@@ -72,6 +72,11 @@
 //            "[raw corpus qN]" stage line and a "[zpcount ...]" counter line per (corpus, quality) on stderr
 //          --dump-parse DIR (with --batch 1): per stream DIR/<corpus>_<file>_q<q>.{in,br,tok,lit} = input,
 //            GPU stream, Compressor::last_parse_output tokens + literals (offline re-encoding experiments)
+//          --copt-sets FILE: one option set per line "NAME|key=value key=value ..." ('#' = comment); the
+//            whole selected benchmark runs once per set in this one process (one Vulkan context, corpora
+//            loaded once), the set's keys applied after --copt / tuning flags. Per set: "## option set"
+//            heading, its own tables, CSV <csv stem>_<NAME><ext>, a "[set NAME]" marker on stderr and a
+//            "[set NAME] PASSED|FAILED: f failure(s), v validation error(s)" line. Not with --golden-*
 //          --match-filter: the match corpora keep only the streams inside --batch-range (so match-v4 +
 //            match-v5 = json-batch; use with --no-batch to skip the json-batch re-run)
 //          GPU tuning (vbr::Compressor::Options overrides for every GPU run; default = the
@@ -726,6 +731,7 @@ struct Opts {
   std::vector<std::pair<std::string, std::string>> copts;
   bool match_filter = false;
   std::string dump_parse;  // --dump-parse DIR (requires --batch 1)
+  std::string copt_sets;   // --copt-sets FILE (one process, several option sets)
   // Compressor::Options overrides (Phase B tuning sweeps). Starts as Compressor::Options{}, so
   // without tuning flags every GPU run uses the compressor's own defaults; quality / lgwin /
   // profile / wave_size are always set by the bench itself.
@@ -2405,6 +2411,7 @@ int run(int argc, char** argv) {
       }
       else if (a == "--match-filter") o.match_filter = true;
       else if (a == "--dump-parse" && has) o.dump_parse = argv[++i];
+      else if (a == "--copt-sets" && has) o.copt_sets = argv[++i];
       // Compressor::Options tuning overrides (defaults: the compressor's own).
       else if (a == "--match-r" && has) {
         o.tune.match_r = uint32_t(std::stoul(argv[++i]));
@@ -2583,32 +2590,87 @@ int run(int argc, char** argv) {
   for (const std::string& n : notes) std::printf("- note: %s\n", n.c_str());
   std::fflush(stdout);
 
-  int failures = esc_fail;
-  std::vector<std::string> golden_lines;
-  std::vector<Row> rows;
-  std::vector<Total> totals;
-  try {
-    Bench b(ctx, o, ctx_fixed);
-    for (Corpus& c : corpora) b.run_corpus(c);
-    if (run_batch) {
-      for (int q : o.qualities) b.run_batch(corpora, q);
+  // --copt-sets: several option sets in this one process (see the header comment).
+  struct OptSet {
+    std::string name;
+    std::vector<std::pair<std::string, std::string>> kv;
+  };
+  std::vector<OptSet> sets;
+  if (!o.copt_sets.empty()) {
+    if (o.golden_any()) throw std::invalid_argument("--copt-sets cannot be combined with --golden-*");
+    std::ifstream f(o.copt_sets);
+    if (!f) throw std::runtime_error("cannot open --copt-sets file " + o.copt_sets);
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.empty() || line[0] == '#') continue;
+      const size_t bar = line.find('|');
+      OptSet st;
+      st.name = line.substr(0, bar);
+      if (st.name.empty()) throw std::invalid_argument("--copt-sets: empty set name in: " + line);
+      std::istringstream kvs(bar == std::string::npos ? std::string() : line.substr(bar + 1));
+      std::string kv;
+      while (kvs >> kv) {
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos) throw std::invalid_argument("--copt-sets: " + kv + " needs key=value");
+        st.kv.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+      }
+      sets.push_back(std::move(st));
     }
-    failures += b.failures;
-    rows = std::move(b.rows);
-    totals = std::move(b.totals);
-    golden_lines = std::move(b.golden);
-  } catch (const FatalGpu& e) {
-    std::printf("\nFATAL: %s\n", e.what());
-    std::fprintf(stderr, "FATAL: %s\n", e.what());
-    return 1;
+    if (sets.empty()) throw std::invalid_argument("--copt-sets: no option sets in " + o.copt_sets);
+  } else {
+    sets.push_back(OptSet{});
   }
-  print_tables(o, rows, totals);
-  if (!o.csv.empty()) write_csv(o, rows, totals);
-  failures += golden(o, golden_lines);
+
+  int failures = esc_fail;
+  for (const OptSet& st : sets) {
+    Opts os = o;
+    for (const auto& kv : st.kv) os.copts.push_back(kv);
+    if (!st.name.empty()) {
+      if (!os.csv.empty()) {
+        const fs::path p(os.csv);
+        os.csv = (p.parent_path() / (p.stem().string() + "_" + st.name + p.extension().string())).string();
+      }
+      std::string d;
+      for (const auto& [k, v] : st.kv) d += " " + k + "=" + v;
+      std::printf("\n## option set %s:%s\n", st.name.c_str(), d.empty() ? " (no overrides)" : d.c_str());
+      std::fflush(stdout);
+      std::fprintf(stderr, "[set %s]%s\n", st.name.c_str(), d.c_str());
+    }
+    const uint32_t verr0 = ctx.validation_error_count();
+    int set_failures = 0;
+    std::vector<std::string> golden_lines;
+    std::vector<Row> rows;
+    std::vector<Total> totals;
+    try {
+      Bench b(ctx, os, ctx_fixed);
+      for (Corpus& c : corpora) b.run_corpus(c);
+      if (run_batch) {
+        for (int q : os.qualities) b.run_batch(corpora, q);
+      }
+      set_failures += b.failures;
+      rows = std::move(b.rows);
+      totals = std::move(b.totals);
+      golden_lines = std::move(b.golden);
+    } catch (const FatalGpu& e) {
+      std::printf("\nFATAL: %s\n", e.what());
+      std::fprintf(stderr, "FATAL: %s\n", e.what());
+      return 1;
+    }
+    print_tables(os, rows, totals);
+    if (!os.csv.empty()) write_csv(os, rows, totals);
+    set_failures += golden(os, golden_lines);
+    const uint32_t set_verr = ctx.validation_error_count() - verr0;
+    if (set_verr != 0) ++set_failures;
+    if (!st.name.empty()) {
+      std::printf("\n[set %s] %s: %d failure(s), %u validation error(s)\n", st.name.c_str(),
+                  set_failures ? "FAILED" : "PASSED", set_failures, set_verr);
+    }
+    failures += set_failures;
+  }
 
   const uint32_t verr = ctx.validation_error_count();
   if (ctx.validation_enabled()) std::printf("\nvalidation errors: %u\n", verr);
-  if (verr != 0) ++failures;
+  if (verr != 0 && failures == 0) ++failures;
   std::printf("\n%s: %d verification failure(s)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;
 }
