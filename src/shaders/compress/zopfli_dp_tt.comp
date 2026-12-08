@@ -27,6 +27,7 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : require
 
 #include "vbr_shared.h"
 #include "vbr_zopfli_abi.h"
@@ -41,7 +42,7 @@
 #define TPW uint(TT_TPW)
 #define TT_WG (TT_LPT * TT_TPW)
 #define TT_NODES (VBR_ZP_DOMAIN + 1u)
-#define TT_NREG 4u
+#define TT_NREG 2u  // shared memory limits occupancy: keep it small (1.5 KiB per region)
 #define TT_CD_WORDS 384u  // (704 command + 64 distance entries) / 2
 layout(local_size_x = TT_WG) in;
 
@@ -85,7 +86,7 @@ layout(push_constant, std430) uniform Push {
 } pc;
 
 shared uint s_cd[TT_NREG][TT_CD_WORDS];
-shared uint s_hist[256];
+#define s_hist s_cd[1]  // pass-1 window histogram (pass 1 uses region slot 0 only)
 
 // Lane-group helpers: lanes [base, base + LPT) of the subgroup hold one tile.
 #if TT_LPT > 1
@@ -359,7 +360,7 @@ void main() {
           sd[i] = d;
           sz[i] = d != 0u ? load4(posA - d) : ~cur4;
         }
-        for (uint i = 0u; i < (VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT; ++i) {
+        [[dont_unroll]] for (uint i = 0u; i < (VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT; ++i) {
           const uint idx = lane + LPT * i;
           const uint d = sd[i];
           const uint z = cur4 ^ sz[i];
@@ -397,7 +398,7 @@ void main() {
       plen[i] = d;
       pw[i] = d != 0u ? load4(posA - d) : ~cur4;
     }
-    for (uint i = 0u; i < (VBR_ZP_RING_PROBES + LPT - 1u) / LPT; ++i) {
+    [[dont_unroll]] for (uint i = 0u; i < (VBR_ZP_RING_PROBES + LPT - 1u) / LPT; ++i) {
       const uint d = plen[i];
       uint L = 0u;
       if (d != 0u && pw[i] == cur4) {
@@ -428,25 +429,6 @@ void main() {
     if (maxl >= VBR_ZP_MIN_LEN) {
       const uint ic = vbr_ce_insert_code(ins);
       const uint iext = VBR_ZP_ONE * vbr_zp_ins_extra(ic);
-      // -- backward candidates
-      uint prev = 3u;
-      for (uint s = 0u; s < 8u; ++s) {
-        const uvec2 mc = cJ[s];
-        if ((mc.x & 0x10000u) != 0u) continue;
-        const uint L = min(mc.x & 0xFFFFu, maxl);
-        if (L <= prev) continue;
-        const uint d = mc.y;
-        const uint dcode = vbr_zp_dist_code(d);
-        const uint sc = vbr_zp_short_code(d, ring.x, ring.y, ring.z, ring.w);
-        const uint dpart = sc == 0u ? 0u
-                         : (sc < 16u ? TDIST(sc) : TDIST(dcode & 0xFFu) + VBR_ZP_ONE * (dcode >> 8u));
-        if (L > pc.max_zopfli_len) {
-          if (OWNS(j + L)) relax(j + L, cost + seg_cost(L, ic, iext, sc, dpart), (L << 4u) | s, d);
-        } else {
-          relax_seg(j, prev + 1u, L, cost, ic, iext, sc, dpart, s, d, lane);
-        }
-        prev = L;
-      }
       // -- dictionary
       {
         const uint dl = dJ.x & 0xFFFFu;
@@ -461,17 +443,38 @@ void main() {
           relax(j + dl, cost + c, (dl << 4u) | VBR_ZP_CAND_DICT, tok);
         }
       }
-      // -- ring edges (lengths prev + 1 .. L_r, prev = max earlier L)
-      prev = 3u;
-      for (uint rp = 0u; rp < VBR_ZP_RING_PROBES; ++rp) {
-        const uint Lr = pl[rp];
-        if (Lr > prev) {
-          const uint d = ring_dist(ring, rp);
-          const uint sc = vbr_zp_short_code(d, ring.x, ring.y, ring.z, ring.w);
-          const uint dpart = sc == 0u ? 0u : (sc < 16u ? TDIST(sc) : TDIST(0u));
-          relax_seg(j, prev + 1u, Lr, cost, ic, iext, sc, dpart, VBR_ZP_CAND_RING, d, lane);
-          prev = Lr;
+      // -- segments: backward candidates k < 8 (lengths prev + 1 .. L, or only L above
+      // max_zopfli_len), then ring probes (lengths prev + 1 .. L_r); prev = max earlier L per
+      // kind. One (not unrolled) loop keeps a single copy of relax_seg in the code.
+      uint prev = 3u;
+      [[dont_unroll]] for (uint k = 0u; k < 8u + VBR_ZP_RING_PROBES; ++k) {
+        if (k == 8u) prev = 3u;
+        uint L, d, cand, dpart, sc;
+        if (k < 8u) {
+          const uvec2 mc = cJ[k];
+          L = (mc.x & 0x10000u) != 0u ? 0u : min(mc.x & 0xFFFFu, maxl);
+          d = mc.y;
+          cand = k;
+        } else {
+          L = pl[k - 8u];
+          d = ring_dist(ring, k - 8u);
+          cand = VBR_ZP_CAND_RING;
         }
+        if (L <= prev) continue;
+        sc = vbr_zp_short_code(d, ring.x, ring.y, ring.z, ring.w);
+        if (sc == 0u) {
+          dpart = 0u;
+        } else if (sc < 16u) {
+          dpart = TDIST(sc);
+        } else if (k < 8u) {
+          const uint dcode = vbr_zp_dist_code(d);
+          dpart = TDIST(dcode & 0xFFu) + VBR_ZP_ONE * (dcode >> 8u);
+        } else {
+          dpart = TDIST(0u);  // (ring edges always have a short code)
+        }
+        const uint lo = (k < 8u && L > pc.max_zopfli_len) ? L : prev + 1u;
+        prev = L;
+        relax_seg(j, lo, L, cost, ic, iext, sc, dpart, cand, d, lane);
       }
     }
     // -- rotate the pipeline (node j + 1's record and source ring)
