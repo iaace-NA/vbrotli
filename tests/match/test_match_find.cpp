@@ -64,12 +64,13 @@ constexpr VkDeviceSize kMaxOutBytes = VkDeviceSize(2) << 30;
 struct Gpu {
   vbr::Context& ctx;
   vbr::MatchFinder mf;
-  vbr::Buffer data, counts;
+  vbr::Buffer data, counts, cover;
   std::vector<vbr::Buffer> outs;  // one per position range
   explicit Gpu(vbr::Context& c) : ctx(c), mf(c) {}
   ~Gpu() {
     ctx.destroy_buffer(data);
     ctx.destroy_buffer(counts);
+    ctx.destroy_buffer(cover);
     for (auto& b : outs) ctx.destroy_buffer(b);
   }
   void ensure(vbr::Buffer& b, VkDeviceSize bytes) {
@@ -106,12 +107,28 @@ void alloc_outputs(Gpu& g, uint32_t n, const MatchFindParams& p, const std::vect
   g.mf.reserve(n);
 }
 
-// Runs index + all ranges in one submission; returns wall seconds.
-double gpu_run(Gpu& g, uint32_t n, const MatchFindParams& p, const std::vector<Range>& ranges) {
+// Runs index + all ranges in one submission; returns wall seconds. sorted_parts > 1 (one output
+// range only): the candidates come from that many ranges of the SORTED index
+// (record_candidates_sorted, with coverage distances into g.cover) + one record_counts instead.
+double gpu_run(Gpu& g, uint32_t n, const MatchFindParams& p, const std::vector<Range>& ranges,
+               uint32_t sorted_parts = 1) {
   alloc_outputs(g, n, p, ranges);
   const auto t0 = std::chrono::steady_clock::now();
   g.ctx.submit_and_wait([&](VkCommandBuffer cmd) {
     g.mf.record_index(cmd, g.data.address, n);
+    if (sorted_parts > 1 && ranges.size() == 1 && ranges[0].begin == 0 && ranges[0].end == n) {
+      const vbr::MatchFinderWorkspace ws = g.mf.own_workspace();
+      g.ensure(g.cover, std::max<VkDeviceSize>(VkDeviceSize(n) * 4, 4));
+      for (uint32_t k = 0; k < sorted_parts; ++k) {
+        // Uneven pieces (incl. empty ones) on purpose.
+        const uint32_t a = uint32_t(uint64_t(n) * k * k / (uint64_t(sorted_parts) * sorted_parts));
+        const uint32_t b = uint32_t(uint64_t(n) * (k + 1) * (k + 1) / (uint64_t(sorted_parts) * sorted_parts));
+        g.mf.record_candidates_sorted(cmd, g.data.address, n, p, 0, n, a, b, g.outs[0].address, ws,
+                                      g.cover.address);
+      }
+      g.mf.record_counts(cmd, g.outs[0].address, g.counts.address, n, p.K);
+      return;
+    }
     for (size_t k = 0; k < ranges.size(); ++k) {
       g.mf.record_candidates(cmd, g.data.address, n, p, ranges[k].begin, ranges[k].end,
                              g.outs[k].address, g.counts.address + ranges[k].begin);
@@ -145,7 +162,8 @@ struct Quality {
 // `in` holds n bytes followed by >= 16 zero bytes. min_parts > 1 forces split output ranges.
 uint64_t run_and_verify(Gpu& g, const std::vector<uint8_t>& in, uint32_t n,
                         const std::vector<uint32_t>& prev, const MatchFindParams& p,
-                        uint32_t samples, Quality& q, double* gpu_ms, uint32_t min_parts = 1) {
+                        uint32_t samples, Quality& q, double* gpu_ms, uint32_t min_parts = 1,
+                        uint32_t sorted_parts = 1) {
   const std::vector<Range> ranges = make_ranges(n, p.K, min_parts);
   if (n <= (1u << 20)) {  // poison, so that every slot is proven written
     alloc_outputs(g, n, p, ranges);
@@ -156,7 +174,7 @@ uint64_t run_and_verify(Gpu& g, const std::vector<uint8_t>& in, uint32_t n,
     }
     if (n) g.ctx.upload(g.counts, junk.data(), n);
   }
-  const double sec = gpu_run(g, n, p, ranges);
+  const double sec = gpu_run(g, n, p, ranges, sorted_parts);
   if (gpu_ms) *gpu_ms = sec * 1e3;
 
   // Compare in chunks of positions (each inside one range).
@@ -216,6 +234,37 @@ uint64_t run_and_verify(Gpu& g, const std::vector<uint8_t>& in, uint32_t n,
       }
     }
   }
+  // Coverage (sorted runs, small inputs): every earlier occurrence j of the 4-byte key with
+  // i - j <= min(cover[i], window) (0xFFFFFFFF: window) has min(lcp, cap) <= the longest kept
+  // length (what zp_lmatch.comp relies on to skip them); chains checked up to 4096 steps.
+  if (sorted_parts > 1 && n >= 4 && n <= 65537) {
+    std::vector<uint32_t> cov(n);
+    std::vector<MatchCandidate> all(size_t(n) * p.K);
+    std::vector<uint8_t> cnt(n);
+    g.ctx.download(g.cover, cov.data(), VkDeviceSize(n) * 4);
+    g.ctx.download(g.outs[0], all.data(), VkDeviceSize(n) * p.K * sizeof(MatchCandidate));
+    g.ctx.download(g.counts, cnt.data(), n);
+    uint64_t cbad = 0;
+    for (uint32_t i = 0; i + 4 <= n; ++i) {
+      const uint32_t D = cov[i];
+      if (p.min_len > 4) {
+        if (D != 0 && cbad++ < 5) std::printf("    COVER at %u: %u with min_len > 4\n", i, D);
+        continue;
+      }
+      const uint32_t limit = D == 0xFFFFFFFFu ? p.window : std::min(D, p.window);
+      const uint32_t cap = std::min(p.max_len, n - i);
+      const uint32_t best = cnt[i] ? (all[size_t(i) * p.K + cnt[i] - 1].length_and_flags & 0xFFFFu) : 0;
+      uint32_t steps = 0;
+      for (uint32_t j = prev[i]; j != vbr_test::kNone && i - j <= limit && steps < 4096; j = prev[j], ++steps) {
+        const uint32_t len = vbr_test::ref_match_len(in.data(), i, j, cap);
+        if (len > best) {
+          if (cbad++ < 5) std::printf("    COVER at %u: cover %u, j %u len %u > kept %u\n", i, D, j, len, best);
+          break;
+        }
+      }
+    }
+    bad += cbad;
+  }
   return bad;
 }
 
@@ -239,7 +288,10 @@ int check_input(Gpu& g, const std::string& name, std::vector<uint8_t>& in, const
   for (size_t k = 0; k < nps; ++k) {
     Quality q;
     double ms = 0;
-    const uint64_t bad = run_and_verify(g, in, n, prev, ps[k].p, samples, q, &ms, k == 2 ? 3 : 1);
+    // Parameter set 2: 3 position ranges; 1 and 3..5: the sorted index split into pieces.
+    const uint32_t sorted_parts = (k == 1 || k >= 3) ? uint32_t(k + 2) : 1u;
+    const uint64_t bad = run_and_verify(g, in, n, prev, ps[k].p, samples, q, &ms, k == 2 ? 3 : 1,
+                                        sorted_parts);
     if (bad) {
       ++fails;
       std::printf("FAIL %-22s n=%-9u %-28s %llu positions differ\n", name.c_str(), n,
