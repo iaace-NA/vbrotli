@@ -164,6 +164,13 @@ The primary goal is GPU-accelerated RFC 7932 compression at q9/q10/q11 matching 
   5. Regression lock: the pre-M7 committed q9/q10/q11 output (tag `pre-m7-baseline`) stays bit-exact through the stall-removal and batching refactor (golden hashes), unless a ratio change is separately approved.
   6. Benchmark: JSON batch throughput test (150–800 KiB match streams) — wall-clock batch MB/s vs `libbrotli -9/-10/-11` at 8 and 16 threads, with transfer vs compute vs sync-overhead breakdown.
 
+### Milestone 7 decisions (2026-12-07, user-approved after the pre-m7-baseline benchmark)
+- **Scope:** q10 and q11 GPU-only batch throughput on `json-batch` (150–800 KiB JSON). q9 dropped as a GPU target. Decompression frozen.
+- **Phases:** Phase 0 spike (W = 1, 4, 8, 16, max-in-4GiB wave sweep: ms/MB for optimal-parse DP, match-find, longer-match; per-stream VRAM breakdown; report and pause) -> Phase A (zero CPU stalls + multi-stream waves, bit-exact vs `tests/golden/pre-m7-baseline.tsv`) -> Phase B (kernel speed + ratio tuning, single-meta-block / lgwin <= 20 specialization; at q11 first diagnose why the DP costs ~2.5x q10 for little gain).
+- **q10 ratio budget:** may give up its ~4.2 % advantage for speed; hard gate <= 101.0 % of libbrotli -10 KiB/pair on json-batch and <= 101.0 % on Silesia / web.
+- **Phase C (CPU+GPU tandem) deferred:** host CPU must stay free; GPU-only throughput (~1 % CPU) is the goal. If ever added: opt-in work-stealing queue, default `cpu_workers = 0`.
+- GPU safety rules and display setup unchanged.
+
 ### Milestone 7: Cross-Vendor Hardening & Adversarial Fuzzing
 - **Tasks:** Tune `subgroupSize` paths (32 NVIDIA vs. 64 AMD), clamp all GPU buffer writes against malformed bitstreams (out-of-bounds distance, truncated streams, over-subscribed Huffman trees), and run 24h differential fuzzing (`libbrotli` <-> Vulkan).
 - **Gate:** Zero GPU device lost (`VK_ERROR_DEVICE_LOST`) or OOB validation errors on mutated/corrupted inputs; final throughput (MB/s) and ratio (%) benchmark report against CPU `brotli -9/-10/-11`.
