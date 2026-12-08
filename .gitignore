@@ -1,5 +1,6 @@
 /build*/
 /tests/vectors/silesia/
+/tests/vectors/web/
 /tests/vectors/*.zip
 /.cache/
 compile_commands.json
