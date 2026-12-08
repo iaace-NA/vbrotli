@@ -21,7 +21,8 @@ target_compile_definitions(bench_compress PRIVATE
 add_dependencies(bench_compress vbr_decode_shaders)
 target_compile_options(bench_compress PRIVATE -Wall -Wextra)
 
-# Smoke test of the tool itself: synthetic inputs only, q9, validation on.
-add_test(NAME bench_smoke COMMAND bench_compress --quality 9 --no-silesia --no-web --synthetic
+# Smoke test of the tool itself: synthetic inputs only (incl. a packed-JSON stream; the escaper
+# self-test runs on every invocation), q9, validation on.
+add_test(NAME bench_smoke COMMAND bench_compress --quality 9 --no-silesia --no-web --no-match --synthetic
                                   --threads 2 --validation)
 set_tests_properties(bench_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
