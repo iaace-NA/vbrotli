@@ -63,14 +63,16 @@
 //     40 / 40, same pseudo-random positions).
 //  2. DP passes: per-symbol bit costs of the codes (L(total) - L(count), L(total) + 2 bits for an
 //     unused symbol) and libbrotli's FindBlocks DP (switch cost C_switch, cheaper in the first
-//     2000 symbols) with its approximate traceback, in independent chunks of 2048 symbols with
+//     2000 symbols) with its approximate traceback, in independent chunks of 1024 symbols with
 //     512 symbols of warm-up on both sides; the labels rebuild the codes.
 //  3. After dp_passes_pre passes the codes are merged greedily (negative PopulationCost deltas),
 //     then dp_passes_post more passes.
 //  4. Runs of equal labels -> blocks, types by first appearance, the same estimate and
 //     single-block fallback as stage 4.
 // Kernels block_split_dpinit (sampling, cost tables), block_split_dp (one pass, one workgroup
-// per chunk), block_split_dpclust, block_split_dpfinal; all recorded in one submission.
+// per chunk; wave32 where available), block_split_dpclust, block_split_dpfinal (tiled: run
+// counts, scan, run starts, types + estimate, lengths); all recorded in one submission, so a
+// job finishes in one lock-step step (two if its block list outgrows the first readback).
 //
 // PopulationCost is evaluated by one subgroup with only subgroup arithmetic/ballot operations
 // (src/shaders/common/blocksplit_cost.glsl): any subgroup size up to 128 gives identical

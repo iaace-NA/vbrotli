@@ -1760,8 +1760,8 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
       // Options::block_refine: the DP splitter at q10 / q11.
       BlockSplitOptions dpo;
       if (o.block_refine != 0 && o.quality >= 10) {
-        dpo.dp_passes_pre = o.block_refine_pre != 0 ? o.block_refine_pre : (o.quality >= 11 ? 5u : 3u);
-        dpo.dp_passes_post = o.block_refine_post != 0 ? o.block_refine_post : (o.quality >= 11 ? 2u : 1u);
+        dpo.dp_passes_pre = o.block_refine_pre != 0 ? o.block_refine_pre : 5u;
+        dpo.dp_passes_post = o.block_refine_post != 0 ? o.block_refine_post : 2u;
         dpo.dp_max_codes = o.block_refine_codes != 0 ? o.block_refine_codes : 32u;
       }
       for (Slot* s : A) {
