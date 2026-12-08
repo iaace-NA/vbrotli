@@ -171,6 +171,15 @@ The primary goal is GPU-accelerated RFC 7932 compression at q9/q10/q11 matching 
 - **Phase C (CPU+GPU tandem) deferred:** host CPU must stay free; GPU-only throughput (~1 % CPU) is the goal. If ever added: opt-in work-stealing queue, default `cpu_workers = 0`.
 - GPU safety rules and display setup unchanged.
 
+### Milestone 7 after Phase 0 (2026-12-07, user-approved): Phase A-lite, then Phase B
+Phase 0 (commit e30e0c1): stage-major W-stream waves gain only 1.18x (q10) / 1.27x (q11), saturating at W = 4-8; the full GPU-resident rewrite (indirect dispatch / single-WG glue) is DEFERRED.
+- **Phase A-lite (bit-exact vs all 2,691 lines of tests/golden/pre-m7-baseline.tsv incl. Silesia; lavapipe first, then GPU):**
+  1. Pre-allocate and reuse buffers across calls (no regrowth); alias/share scratch between stages (MatchFinder + long-match sort buffers shared, dead `cands` reused for ce_out/ce_scratch, one shared Q9Parser for calibration) -> per-stream VRAM toward ~86 MiB.
+  2. Size-sorted waves (default W = 8, auto-scaled from the VRAM / CU budget) with packed wave upload/readback (2-slot ping-pong if straightforward).
+  3. Stage-major batching INCLUDES M5: BlockSplitter + m5_hist / m5_rleopt / Huffman / tree-ser / bitpack run across all W streams in the same submission(s) — no per-stream serial block-split/cluster or histograms.
+  4. Benchmark harness pre-sizes buffers before timing; report full 546-stream json-batch end-to-end MB/s and per-stage ms/MB (incl. block-split + cluster and histograms); confirm the match-find 22.6 vs 12.1 ms/MB discrepancy disappears. Pause before Phase B.
+- **Phase B guidance:** q11 diagnostic first — ablation on a json-batch subset: (a) share of q11's 2.45x DP cost from max_zopfli_len = 325 overflowing NCACHE = 3 (192 edges/node) into the recomputation fallback vs the second pass; (b) source of the +0.49 KiB/pair gap to libbrotli -11 (2 KiB tile seams / ring resets, R/K match depth, context-free literal costs, trivial distance context map). q10 speed attack within <= 101.0 % of libbrotli -10 (json-batch, Silesia, web), calibrate_costs stays on: long_matches off or cut kLongR/kSkip; match_find R sweep (64..128) and K = 4; zopfli_dp: short_mask = 0, lower max_zopfli_len (32-64), pruned ring probes, 64-bit atomicMin on (cost,key) if portable, smaller workgroups / lower LDS for occupancy; lgwin <= 20 / file-sized window header.
+
 ### Milestone 7: Cross-Vendor Hardening & Adversarial Fuzzing
 - **Tasks:** Tune `subgroupSize` paths (32 NVIDIA vs. 64 AMD), clamp all GPU buffer writes against malformed bitstreams (out-of-bounds distance, truncated streams, over-subscribed Huffman trees), and run 24h differential fuzzing (`libbrotli` <-> Vulkan).
 - **Gate:** Zero GPU device lost (`VK_ERROR_DEVICE_LOST`) or OOB validation errors on mutated/corrupted inputs; final throughput (MB/s) and ratio (%) benchmark report against CPU `brotli -9/-10/-11`.
