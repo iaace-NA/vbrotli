@@ -146,6 +146,14 @@ class Compressor {
     // order-0 control of the same code path). zopfli_litctx_alpha = prior weight (pseudo-counts).
     uint32_t zopfli_litctx = 0;
     float zopfli_litctx_alpha = 4.0f;
+    // q10 / q11 block splitting (M7 Phase B): 0 = the micro-block splitter; 1 = the DP splitter
+    // (BlockSplitOptions::dp_passes_pre, libbrotli's FindBlocks recipe at symbol granularity) for
+    // literals, commands and distances. q9 is unaffected. Passes before / after the merge of the
+    // entropy codes: 0 = quality default (q10: 3 / 1, q11: 5 / 2); entropy codes: 0 = 32.
+    uint32_t block_refine = 0;
+    uint32_t block_refine_pre = 0;
+    uint32_t block_refine_post = 0;
+    uint32_t block_refine_codes = 0;
   };
 
   // Stage ids of Stats::stage_ms (profile only).

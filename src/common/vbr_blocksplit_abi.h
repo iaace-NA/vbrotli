@@ -39,6 +39,21 @@
 #define VBR_BS_FINAL_TYPES 1u
 #define VBR_BS_FINAL_EMIT 2u
 
+// DP splitter (BlockSplitOptions::dp_passes_pre > 0; kernels block_split_dp*.comp): libbrotli's
+// SplitByteVector recipe on the GPU. Up to VBR_BS_DP_TMAX entropy codes from strided random
+// samples, passes of a per-symbol DP (FindBlocks: bit costs of the codes + switch cost, traceback)
+// that rebuild the codes from the new labels, a greedy merge of the codes, more passes.
+// The DP runs in chunks of VBR_BS_DP_CHUNK symbols with VBR_BS_DP_WARM symbols of warm-up on each
+// side (forward DP from zero costs, traceback from the end of the right warm-up).
+#define VBR_BS_DP_TMAX 32u
+#define VBR_BS_DP_CHUNK 2048u
+#define VBR_BS_DP_WARM 512u
+#define VBR_BS_DP_SPAN 3072u         // VBR_BS_DP_CHUNK + 2 * VBR_BS_DP_WARM
+#define VBR_BS_DP_WG 64u             // workgroup size of block_split_dp (one subgroup runs the DP)
+#define VBR_BS_DP_INF (1 << 28)      // bit cost of a symbol under an empty (dead) code
+#define VBR_BS_DPI_INIT 0u
+#define VBR_BS_DPI_COST 1u
+
 #ifdef __cplusplus
 namespace vbr {
 #endif
@@ -108,6 +123,29 @@ struct BsGroupState {
   uint32_t done;  // 1: group finished merging
 };
 
+// Every buffer of one DP-splitter run (BsPush::desc points at it).
+struct BsDpDesc {
+  uint64_t symbols;     // uint16_t[n]
+  uint64_t log2_table;  // uint32_t[4096]
+  uint64_t hist0;       // uint32_t[TMAX * A]  entropy codes (histograms), ping
+  uint64_t hist1;       // uint32_t[TMAX * A]  ... pong (accumulated by the next DP pass)
+  uint64_t ins;         // int32_t[A * TMAX]   bit cost of symbol s under code k (s * TMAX + k)
+  uint64_t labels;      // uint8_t[n]          code per symbol (written by every DP pass)
+  uint64_t out_blocks;  // uint32_t[2 * n]     (start, length) per output block
+  uint64_t out_types;   // uint32_t[n]         type id per output block
+  uint64_t out_hist;    // uint32_t[TMAX * A]  histogram per type
+  uint64_t state;       // BsState
+  uint32_t n;           // symbols
+  uint32_t alphabet;
+  uint32_t nh;          // initial codes (2..TMAX)
+  uint32_t stride;      // sample length (< n)
+  uint32_t samples;     // nh initial samples + refining samples
+  uint32_t nchunks;     // ceil(n / VBR_BS_DP_CHUNK)
+  uint32_t pad0;
+  uint32_t pad1;
+  int64_t switch_cost;  // C_switch, Q16 bits
+};
+
 struct BsPush {
   uint64_t desc;  // address of BsDesc
   uint32_t mode;
@@ -121,6 +159,7 @@ static_assert(sizeof(BsDesc) == 26 * 8 + 16 + 8, "BsDesc layout");
 static_assert(sizeof(BsState) == 64 + 24 + 16, "BsState layout");
 static_assert(sizeof(BsGroupState) == 16, "BsGroupState layout");
 static_assert(sizeof(BsPush) == 24, "BsPush layout");
+static_assert(sizeof(BsDpDesc) == 10 * 8 + 32 + 8, "BsDpDesc layout");
 }  // namespace vbr
 #endif
 

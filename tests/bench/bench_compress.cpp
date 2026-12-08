@@ -66,7 +66,8 @@
 //            zopfli_passes, zopfli_region_tiles, zopfli_tile, zopfli_warm, zopfli_ncache, zopfli_counters,
 //            zopfli_litctx, zopfli_litctx_alpha,
 //            short_mask, calibrate_costs, calibrate_mix, pass2_mix, dictionary, block_split,
-//            context_modeling, distance_params, optimize_histograms); with --profile / counters a
+//            context_modeling, distance_params, optimize_histograms, block_refine, block_refine_pre,
+//            block_refine_post, block_refine_codes); with --profile / counters a
 //            "[raw corpus qN]" stage line and a "[zpcount ...]" counter line per (corpus, quality) on stderr
 //          --dump-parse DIR (with --batch 1): per stream DIR/<corpus>_<file>_q<q>.{in,br,tok,lit} = input,
 //            GPU stream, Compressor::last_parse_output tokens + literals (offline re-encoding experiments)
@@ -741,6 +742,10 @@ void apply_copts(const Opts& o, vbr::Compressor::Options& co) {
     else if (k == "context_modeling") co.context_modeling = u != 0;
     else if (k == "distance_params") co.distance_params = u != 0;
     else if (k == "optimize_histograms") co.optimize_histograms = u != 0;
+    else if (k == "block_refine") co.block_refine = u;
+    else if (k == "block_refine_pre") co.block_refine_pre = u;
+    else if (k == "block_refine_post") co.block_refine_post = u;
+    else if (k == "block_refine_codes") co.block_refine_codes = u;
     else throw std::invalid_argument("--copt: unknown key " + k);
   }
 }

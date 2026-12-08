@@ -1,0 +1,155 @@
+#version 460
+// DP splitter (see vbr_blocksplit_abi.h): one DP pass, one workgroup per chunk (grid-stride).
+// Push: p0 = current histogram set (its cost table is ins; the pass accumulates the other set).
+//
+// Chunk c owns symbols [c0, c1) = [c * CHUNK, min(n, c0 + CHUNK)); the DP covers
+// [s0, e1) = [max(0, c0 - WARM), min(n, c1 + WARM)). Subgroup 0 runs libbrotli's FindBlocks
+// forward loop over the span (lane l holds codes k = r * SubgroupSize + l):
+//   cost[k] += ins[sym * TMAX + k]; min / argmin (lowest k) over k; cost[k] -= min;
+//   if cost[k] >= S: cost[k] = S, switch bit k   (S = C_switch, 0.77 + 0.07 * i / 2000 of it for
+//   the global positions i < 2000)
+// keeping the switch mask and argmin per position in shared memory; then one invocation traces
+// back from e1 - 1 (start at the argmin, switch to the position's argmin where its bit is set).
+// The owned labels go to labels[] and into the histograms of the other set (atomics).
+// Every operation is exact integer math with lowest-index ties, so any subgroup size gives the
+// same labels.
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#define BS_LOCAL_SIZE VBR_BS_DP_WG
+#define BS_NO_WG_SCAN
+#include "blocksplit_common.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer BsDpDescRef {
+  BsDpDesc d;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Ref {
+  int v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer U8Ref {
+  uint8_t v[];
+};
+#define DP_D (BsDpDescRef(pc.desc).d)
+
+// Codes per lane: TMAX / smallest supported subgroup size (4).
+#define DP_ROWS 8u
+
+shared uint sh_sw[VBR_BS_DP_SPAN];
+shared uint8_t sh_bid[VBR_BS_DP_SPAN];
+shared uint8_t sh_lab[VBR_BS_DP_CHUNK];
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint n = DP_D.n;
+  const uint A = DP_D.alphabet;
+  const uint nchunks = DP_D.nchunks;
+  const int64_t cswitch = DP_D.switch_cost;
+  U16Ref sym = U16Ref(DP_D.symbols);
+  I32Ref ins = I32Ref(DP_D.ins);
+  U8Ref labels = U8Ref(DP_D.labels);
+  U32Ref nxt = U32Ref(pc.p0 == 0u ? DP_D.hist1 : DP_D.hist0);
+
+  for (uint chunk = gl_WorkGroupID.x; chunk < nchunks; chunk += gl_NumWorkGroups.x) {
+    const uint c0 = chunk * VBR_BS_DP_CHUNK;
+    const uint c1 = min(n, c0 + VBR_BS_DP_CHUNK);
+    const uint s0 = c0 > VBR_BS_DP_WARM ? c0 - VBR_BS_DP_WARM : 0u;
+    const uint e1 = min(n, c1 + VBR_BS_DP_WARM);
+    const uint len = e1 - s0;
+    const uint w0 = c0 - s0;
+    const uint w1 = c1 - s0;
+    barrier();
+    if (gl_SubgroupID == 0u) {
+      const uint SG = gl_SubgroupSize;
+      const uint lane = gl_SubgroupInvocationID;
+      const uint rows = (VBR_BS_DP_TMAX + SG - 1u) / SG;
+      int cost[DP_ROWS];
+      int nins[DP_ROWS];  // costs of the next symbol (loaded one step ahead)
+      {
+        const uint s = min(uint(sym.v[s0]), A - 1u);
+        for (uint r = 0u; r < DP_ROWS; ++r) {
+          cost[r] = 0;
+          const uint k = r * SG + lane;
+          nins[r] = (r < rows && k < VBR_BS_DP_TMAX) ? ins.v[s * VBR_BS_DP_TMAX + min(k, VBR_BS_DP_TMAX - 1u)] : 0;
+        }
+      }
+      uint nsym = uint(sym.v[min(s0 + 1u, n - 1u)]);
+      for (uint i = 0u; i < len; ++i) {
+        const uint gi = s0 + i;
+        int cins[DP_ROWS];
+        const uint s1 = min(nsym, A - 1u);
+        nsym = uint(sym.v[min(gi + 2u, n - 1u)]);
+        for (uint r = 0u; r < DP_ROWS; ++r) {
+          cins[r] = nins[r];
+          const uint k = r * SG + lane;
+          nins[r] = (r < rows && k < VBR_BS_DP_TMAX) ? ins.v[s1 * VBR_BS_DP_TMAX + min(k, VBR_BS_DP_TMAX - 1u)] : 0;
+        }
+        int lm = 0x7FFFFFFF;
+        for (uint r = 0u; r < DP_ROWS; ++r) {
+          const uint k = r * SG + lane;
+          if (r < rows && k < VBR_BS_DP_TMAX) {
+            cost[r] += cins[r];
+            lm = min(lm, cost[r]);
+          }
+        }
+        const int mn = subgroupMin(lm);
+        uint lk = VBR_BS_NONE;
+        for (uint r = 0u; r < DP_ROWS; ++r) {
+          const uint k = r * SG + lane;
+          if (r < rows && k < VBR_BS_DP_TMAX && cost[r] == mn && lk == VBR_BS_NONE) lk = k;
+        }
+        const uint am = subgroupMin(lk);
+        int S = int(cswitch);
+        if (gi < 2000u) S = int((cswitch * int64_t(154000u + 7u * gi)) / int64_t(200000));
+        uint bits = 0u;
+        for (uint r = 0u; r < DP_ROWS; ++r) {
+          const uint k = r * SG + lane;
+          if (r < rows && k < VBR_BS_DP_TMAX) {
+            cost[r] -= mn;
+            if (cost[r] >= S) {
+              cost[r] = S;
+              bits |= 1u << k;
+            }
+          }
+        }
+        const uint mask = subgroupOr(bits);
+        if (lane == 0u) {
+          sh_sw[i] = mask;
+          sh_bid[i] = uint8_t(am);
+        }
+      }
+    }
+    barrier();
+    if (lid == 0u) {
+      // Labels of the owned positions go to sh_lab (sh_sw / sh_bid stay read-only, so the loads
+      // do not depend on the walk and are issued in groups of 4).
+      uint i = len - 1u;
+      uint cur = uint(sh_bid[i]);
+      if (i < w1) sh_lab[i - w0] = uint8_t(cur);
+      while (i >= w0 + 4u) {
+        const uint m3 = sh_sw[i - 1u], m2 = sh_sw[i - 2u], m1 = sh_sw[i - 3u], m0 = sh_sw[i - 4u];
+        const uint b3 = uint(sh_bid[i - 1u]), b2 = uint(sh_bid[i - 2u]), b1 = uint(sh_bid[i - 3u]),
+                   b0 = uint(sh_bid[i - 4u]);
+        cur = ((m3 >> cur) & 1u) != 0u ? b3 : cur;
+        if (i - 1u < w1) sh_lab[i - 1u - w0] = uint8_t(cur);
+        cur = ((m2 >> cur) & 1u) != 0u ? b2 : cur;
+        if (i - 2u < w1) sh_lab[i - 2u - w0] = uint8_t(cur);
+        cur = ((m1 >> cur) & 1u) != 0u ? b1 : cur;
+        if (i - 3u < w1) sh_lab[i - 3u - w0] = uint8_t(cur);
+        cur = ((m0 >> cur) & 1u) != 0u ? b0 : cur;
+        if (i - 4u < w1) sh_lab[i - 4u - w0] = uint8_t(cur);
+        i -= 4u;
+      }
+      while (i > w0) {
+        --i;
+        if (((sh_sw[i] >> cur) & 1u) != 0u) cur = uint(sh_bid[i]);
+        if (i < w1) sh_lab[i - w0] = uint8_t(cur);
+      }
+    }
+    barrier();
+    for (uint i = w0 + lid; i < w1; i += VBR_BS_DP_WG) {
+      const uint k = min(uint(sh_lab[i - w0]), VBR_BS_DP_TMAX - 1u);
+      labels.v[s0 + i] = uint8_t(k);
+      const uint s = min(uint(sym.v[s0 + i]), A - 1u);
+      atomicAdd(nxt.v[k * A + s], 1u);
+    }
+  }
+}

@@ -1,0 +1,135 @@
+#version 460
+// DP splitter (see vbr_blocksplit_abi.h): output, single workgroup. Push p0 = the histogram set
+// accumulated by the last DP pass (= the histograms of labels[]).
+// Runs of equal labels become blocks; type id = rank of the code's first run; estimate
+//   total = sum_used H(code) + (runs - 1) * C_switch,
+// single block (type 0) instead when total > H(whole stream). Writes out_blocks / out_types
+// (first num_runs entries), out_hist (num_types histograms) and the BsState result fields.
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#include "blocksplit_common.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer BsDpDescRef {
+  BsDpDesc d;
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Ref {
+  uint8_t v[];
+};
+#define DP_D (BsDpDescRef(pc.desc).d)
+
+shared uint sh_tot[VBR_BS_MAX_ALPHABET];
+// sa < TMAX: histogram sa of the set; sa >= TMAX: sh_tot (whole stream).
+#define BS_COUNT(i) (sa < VBR_BS_DP_TMAX ? hist.v[min(sa, VBR_BS_DP_TMAX - 1u) * alphabet + (i)] : sh_tot[i])
+#include "blocksplit_cost.glsl"
+
+shared uint sh_first[VBR_BS_DP_TMAX];
+shared uint sh_rank[VBR_BS_DP_TMAX];
+shared int64_t sh_tcost[VBR_BS_DP_TMAX];
+shared uint sh_ntypes;
+
+void main() {
+  if (gl_WorkGroupID.x != 0u) return;
+  const uint lid = gl_LocalInvocationID.x;
+  const uint n = DP_D.n;
+  const uint alphabet = DP_D.alphabet;
+  const uint T = VBR_BS_DP_TMAX;
+  U8Ref lab = U8Ref(DP_D.labels);
+  U32Ref hist = U32Ref(pc.p0 == 0u ? DP_D.hist0 : DP_D.hist1);
+  U32Ref tab = U32Ref(DP_D.log2_table);
+  U32Ref out_blocks = U32Ref(DP_D.out_blocks);
+  U32Ref out_types = U32Ref(DP_D.out_types);
+  U32Ref out_hist = U32Ref(DP_D.out_hist);
+  BsStateRef st = BsStateRef(DP_D.state);
+
+  const uint seg = (n + VBR_BS_WG - 1u) / VBR_BS_WG;
+  const uint j0 = min(n, lid * seg);
+  const uint j1 = min(n, j0 + seg);
+  uint cnt = 0u;
+  uint prev = j0 > 0u ? uint(lab.v[max(j0, 1u) - 1u]) : 0xFFu;
+  for (uint j = j0; j < j1; ++j) {
+    const uint l = uint(lab.v[j]);
+    if (l != prev) ++cnt;
+    prev = l;
+  }
+  if (lid < T) sh_first[lid] = VBR_BS_NONE;
+  if (lid == 0u) sh_ntypes = 0u;
+  const uint rbase = bs_wg_exclusive_scan(cnt);  // barriers inside
+  const uint runs = bs_scan_total;
+  {
+    uint r = rbase;
+    prev = j0 > 0u ? uint(lab.v[max(j0, 1u) - 1u]) : 0xFFu;
+    for (uint j = j0; j < j1; ++j) {
+      const uint l = uint(lab.v[j]);
+      if (l != prev) {
+        atomicMin(sh_first[min(l, T - 1u)], r);
+        ++r;
+      }
+      prev = l;
+    }
+  }
+  for (uint x = lid; x < alphabet; x += VBR_BS_WG) {
+    uint v = 0u;
+    for (uint k = 0u; k < T; ++k) v += hist.v[k * alphabet + x];
+    sh_tot[x] = v;
+  }
+  barrier();
+  if (lid < T) {
+    const uint f = sh_first[lid];
+    uint rank = 0u;
+    for (uint t = 0u; t < T; ++t) rank += sh_first[t] < f ? 1u : 0u;
+    sh_rank[lid] = rank;
+    if (f != VBR_BS_NONE) atomicAdd(sh_ntypes, 1u);
+  }
+  for (uint k = gl_SubgroupID; k < T; k += gl_NumSubgroups) {
+    if (sh_first[k] != VBR_BS_NONE) {
+      const int64_t c = bs_team_cost(tab, alphabet, hist, k, 0u);
+      if (subgroupElect()) sh_tcost[k] = c;
+    }
+  }
+  // Every subgroup evaluates the same cost, so every lane has the result without a broadcast.
+  const int64_t single = bs_team_cost(tab, alphabet, hist, VBR_BS_NONE, 0u);
+  barrier();
+  int64_t types_bits = 0;
+  for (uint k = 0u; k < T; ++k) {
+    if (sh_first[k] != VBR_BS_NONE) types_bits += sh_tcost[k];
+  }
+  const uint ntypes = sh_ntypes;
+  const int64_t total = types_bits + int64_t(runs - 1u) * DP_D.switch_cost;
+  const bool fallback = total > single;
+  if (fallback) {
+    if (lid == 0u) {
+      out_blocks.v[0] = 0u;
+      out_blocks.v[1] = n;
+      out_types.v[0] = 0u;
+    }
+    for (uint x = lid; x < alphabet; x += VBR_BS_WG) out_hist.v[x] = sh_tot[x];
+  } else {
+    uint r = rbase;
+    prev = j0 > 0u ? uint(lab.v[max(j0, 1u) - 1u]) : 0xFFu;
+    for (uint j = j0; j < j1; ++j) {
+      const uint l = uint(lab.v[j]);
+      if (l != prev) {
+        uint e = j + 1u;
+        while (e < n && uint(lab.v[e]) == l) ++e;
+        out_blocks.v[2u * r] = j;
+        out_blocks.v[2u * r + 1u] = e - j;
+        out_types.v[r] = sh_rank[min(l, T - 1u)];
+        ++r;
+      }
+      prev = l;
+    }
+    for (uint k = 0u; k < T; ++k) {
+      if (sh_first[k] == VBR_BS_NONE) continue;
+      const uint t = sh_rank[k];
+      for (uint x = lid; x < alphabet; x += VBR_BS_WG) out_hist.v[t * alphabet + x] = hist.v[k * alphabet + x];
+    }
+  }
+  if (lid == 0u) {
+    st.s.single_bits = single;
+    st.s.types_bits = types_bits;
+    st.s.fallback = fallback ? 1u : 0u;
+    st.s.num_types = fallback ? 1u : ntypes;
+    st.s.num_runs = fallback ? 1u : runs;
+    st.s.total_bits = fallback ? single : total;
+  }
+}

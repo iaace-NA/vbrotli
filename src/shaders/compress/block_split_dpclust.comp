@@ -1,0 +1,127 @@
+#version 460
+// DP splitter (see vbr_blocksplit_abi.h): greedy merge of the (<= TMAX) entropy codes of set p0,
+// single workgroup. Codes with a zero total are dead. Repeatedly merges the pair (i < j) with the
+// smallest delta H(i u j) - H(i) - H(j) while it is negative (ties: smallest (i, j)); the merged
+// histogram replaces i, j is zeroed (dead for the next DP pass). Same semantics as the
+// single-group stage of the micro-block clustering. Costs by one subgroup per histogram / pair.
+// Merges are tracked as member masks (a cluster's counts = sum of its members' histograms), so
+// the histograms are only rewritten at the end, each invocation owning its symbol columns.
+#define BS_NO_WG_SCAN
+#include "blocksplit_common.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer BsDpDescRef {
+  BsDpDesc d;
+};
+#define DP_D (BsDpDescRef(pc.desc).d)
+
+shared uint sh_mem[VBR_BS_DP_TMAX];  // member mask per cluster (0: dead)
+
+uint bs_members_count(U32Ref hist, uint alphabet, uint mask, uint i) {
+  uint v = 0u;
+  for (uint guard = 0u; guard < VBR_BS_DP_TMAX && mask != 0u; ++guard) {
+    const uint k = uint(findLSB(mask));
+    mask &= mask - 1u;
+    v += hist.v[k * alphabet + i];
+  }
+  return v;
+}
+// sb >= TMAX: the single cluster sa.
+#define BS_COUNT(i) bs_members_count(hist, alphabet, sh_mem[min(sa, VBR_BS_DP_TMAX - 1u)] | (sb < VBR_BS_DP_TMAX ? sh_mem[min(sb, VBR_BS_DP_TMAX - 1u)] : 0u), (i))
+#include "blocksplit_cost.glsl"
+
+shared int64_t sh_d[VBR_BS_DP_TMAX * VBR_BS_DP_TMAX];
+shared int64_t sh_cost[VBR_BS_DP_TMAX];
+shared uint sh_bi, sh_bj;
+shared int64_t sh_bd;
+
+void main() {
+  if (gl_WorkGroupID.x != 0u) return;
+  const uint lid = gl_LocalInvocationID.x;
+  const uint alphabet = DP_D.alphabet;
+  U32Ref hist = U32Ref(pc.p0 == 0u ? DP_D.hist0 : DP_D.hist1);
+  U32Ref tab = U32Ref(DP_D.log2_table);
+  const uint teams = gl_NumSubgroups;
+  const uint team = gl_SubgroupID;
+  const uint T = VBR_BS_DP_TMAX;
+
+  if (lid < T) sh_mem[lid] = 0u;
+  barrier();
+  for (uint k = team; k < T; k += teams) {
+    uint lt = 0u;
+    for (uint i = gl_SubgroupInvocationID; i < alphabet; i += gl_SubgroupSize) lt += hist.v[k * alphabet + i];
+    const uint tot = subgroupAdd(lt);
+    if (subgroupElect() && tot != 0u) sh_mem[k] = 1u << k;
+  }
+  barrier();
+  for (uint k = team; k < T; k += teams) {
+    if (sh_mem[k] != 0u) {
+      const int64_t c = bs_team_cost(tab, alphabet, hist, k, VBR_BS_NONE);
+      if (subgroupElect()) sh_cost[k] = c;
+    }
+  }
+  barrier();
+  for (uint w = team; w < T * T; w += teams) {
+    const uint i = w / T, j = w - (w / T) * T;
+    if (i < j && sh_mem[i] != 0u && sh_mem[j] != 0u) {
+      const int64_t combo = bs_team_cost(tab, alphabet, hist, i, j);
+      if (subgroupElect()) sh_d[i * T + j] = combo - sh_cost[i] - sh_cost[j];
+    }
+  }
+  barrier();
+  for (uint step = 0u; step < T; ++step) {
+    if (lid == 0u) {
+      bool have = false;
+      int64_t bd = 0;
+      uint bi = 0u, bj = 0u;
+      for (uint i = 0u; i < T; ++i) {
+        if (sh_mem[i] == 0u) continue;
+        for (uint j = i + 1u; j < T; ++j) {
+          if (sh_mem[j] == 0u) continue;
+          const int64_t d = sh_d[i * T + j];
+          if (!have || d < bd) {
+            have = true;
+            bd = d;
+            bi = i;
+            bj = j;
+          }
+        }
+      }
+      sh_bi = (have && bd < 0) ? bi : VBR_BS_NONE;
+      sh_bj = bj;
+      sh_bd = bd;
+    }
+    barrier();
+    const uint bi = sh_bi, bj = sh_bj;
+    if (bi == VBR_BS_NONE) break;
+    if (lid == 0u) {
+      sh_cost[bi] = sh_bd + sh_cost[bi] + sh_cost[bj];
+      sh_mem[bi] |= sh_mem[bj];
+      sh_mem[bj] = 0u;
+    }
+    barrier();
+    for (uint q = team; q < T; q += teams) {
+      if (q != bi && sh_mem[q] != 0u) {
+        const int64_t combo = bs_team_cost(tab, alphabet, hist, bi, q);
+        if (subgroupElect()) {
+          const uint a = min(bi, q), b = max(bi, q);
+          sh_d[a * T + b] = combo - sh_cost[bi] - sh_cost[q];
+        }
+      }
+    }
+    barrier();
+  }
+  // Rewrite: cluster representatives get the sum of their members, the others are zeroed.
+  barrier();
+  for (uint x = lid; x < alphabet; x += VBR_BS_WG) {
+    uint v[VBR_BS_DP_TMAX];
+    for (uint k = 0u; k < T; ++k) v[k] = hist.v[k * alphabet + x];
+    for (uint k = 0u; k < T; ++k) {
+      uint mask = sh_mem[k], sum = 0u;
+      for (uint guard = 0u; guard < VBR_BS_DP_TMAX && mask != 0u; ++guard) {
+        sum += v[findLSB(mask)];
+        mask &= mask - 1u;
+      }
+      hist.v[k * alphabet + x] = sum;
+    }
+  }
+}

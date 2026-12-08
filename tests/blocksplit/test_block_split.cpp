@@ -300,6 +300,201 @@ RefOut reference_split(const std::vector<uint16_t>& sym, uint32_t A, int64_t csw
   return out;
 }
 
+// DP splitter reference (BlockSplitOptions::dp_passes_pre > 0): the same sampling, cost tables,
+// chunked DP + traceback, code merge and output as block_split_dp*.comp. Returns false when the
+// stream is too short for the DP splitter (the micro-block splitter runs instead).
+bool reference_dp_split(const std::vector<uint16_t>& symv, uint32_t A, int64_t cswitch, uint32_t pre,
+                        uint32_t post, uint32_t max_codes, RefOut& out) {
+  Ref R;
+  const uint32_t n = uint32_t(symv.size());
+  const uint32_t T = VBR_BS_DP_TMAX;
+  const bool lit = A <= 256, cmd = A >= 704;
+  const uint32_t per_code = lit ? 544u : cmd ? 530u : 544u;
+  const uint32_t stride = lit ? 70u : 40u;
+  const uint32_t nh = std::min(n / per_code + 1u, std::clamp<uint32_t>(max_codes, 2u, T));
+  if (n == 0 || nh < 2 || n <= stride + 1) return false;
+  post = std::max(post, 1u);
+  std::vector<uint32_t> sym(n);
+  for (uint32_t i = 0; i < n; ++i) sym[i] = std::min<uint32_t>(symv[i], A - 1);
+  auto my_rand = [](uint32_t k) {
+    uint32_t r = 7, b = 16807;
+    while (k) {
+      if (k & 1) r *= b;
+      b *= b;
+      k >>= 1;
+    }
+    return r;
+  };
+  std::vector<uint32_t> cur(size_t(T) * A, 0), nxt(size_t(T) * A, 0);
+  uint64_t refine = 2ull * n / stride + 100;
+  refine = ((refine + nh - 1) / nh) * nh;
+  for (uint64_t q = 0; q < nh + refine; ++q) {
+    uint32_t h, pos;
+    if (q < nh) {
+      h = uint32_t(q);
+      pos = uint32_t(uint64_t(n) * q / nh);
+      if (q) pos += my_rand(uint32_t(q)) % (n / nh);
+      if (pos + stride >= n) pos = n - stride - 1;
+    } else {
+      const uint32_t it = uint32_t(q - nh);
+      h = it % nh;
+      pos = my_rand(it + 1) % (n - stride + 1);
+    }
+    for (uint32_t j = 0; j < stride; ++j) cur[size_t(h) * A + sym[pos + j]]++;
+  }
+  std::vector<uint8_t> labels(n);
+  std::vector<int32_t> ins(size_t(A) * T);
+  std::vector<uint32_t> sw(VBR_BS_DP_SPAN);
+  std::vector<uint8_t> bid(VBR_BS_DP_SPAN);
+  auto pop = [&](const std::vector<uint32_t>& h, uint32_t k) { return R.population_cost(&h[size_t(k) * A], A); };
+  for (uint32_t pass = 0; pass < pre + post; ++pass) {
+    if (pass == pre) {  // greedy code merge
+      std::vector<int64_t> cost(T, 0), D(size_t(T) * T, 0);
+      std::vector<char> alive(T, 0);
+      std::vector<uint32_t> tmp(A);
+      auto pair = [&](uint32_t a, uint32_t b) {
+        for (uint32_t x = 0; x < A; ++x) tmp[x] = cur[size_t(a) * A + x] + cur[size_t(b) * A + x];
+        return R.population_cost(tmp.data(), A);
+      };
+      for (uint32_t k = 0; k < T; ++k) {
+        uint64_t t = 0;
+        for (uint32_t x = 0; x < A; ++x) t += cur[size_t(k) * A + x];
+        alive[k] = t != 0;
+        if (alive[k]) cost[k] = pop(cur, k);
+      }
+      for (uint32_t i = 0; i < T; ++i)
+        for (uint32_t j = i + 1; j < T; ++j)
+          if (alive[i] && alive[j]) D[i * T + j] = pair(i, j) - cost[i] - cost[j];
+      for (;;) {
+        bool have = false;
+        int64_t bd = 0;
+        uint32_t bi = 0, bj = 0;
+        for (uint32_t i = 0; i < T; ++i) {
+          if (!alive[i]) continue;
+          for (uint32_t j = i + 1; j < T; ++j) {
+            if (!alive[j]) continue;
+            if (!have || D[i * T + j] < bd) {
+              have = true;
+              bd = D[i * T + j];
+              bi = i;
+              bj = j;
+            }
+          }
+        }
+        if (!have || bd >= 0) break;
+        for (uint32_t x = 0; x < A; ++x) {
+          cur[size_t(bi) * A + x] += cur[size_t(bj) * A + x];
+          cur[size_t(bj) * A + x] = 0;
+        }
+        cost[bi] = bd + cost[bi] + cost[bj];
+        alive[bj] = 0;
+        for (uint32_t q = 0; q < T; ++q)
+          if (q != bi && alive[q]) D[std::min(bi, q) * T + std::max(bi, q)] = pair(bi, q) - cost[bi] - cost[q];
+      }
+    }
+    for (uint32_t k = 0; k < T; ++k) {
+      uint32_t total = 0;
+      for (uint32_t x = 0; x < A; ++x) total += cur[size_t(k) * A + x];
+      for (uint32_t x = 0; x < A; ++x) {
+        const uint32_t c = cur[size_t(k) * A + x];
+        ins[size_t(x) * T + k] = total == 0 ? VBR_BS_DP_INF
+                                 : c == 0   ? int32_t(R.L(total)) + int32_t(2 * kOne)
+                                            : int32_t(R.L(total)) - int32_t(R.L(c));
+      }
+    }
+    std::fill(nxt.begin(), nxt.end(), 0);
+    for (uint32_t c0 = 0; c0 < n; c0 += VBR_BS_DP_CHUNK) {
+      const uint32_t c1 = std::min(n, c0 + VBR_BS_DP_CHUNK);
+      const uint32_t s0 = c0 > VBR_BS_DP_WARM ? c0 - VBR_BS_DP_WARM : 0;
+      const uint32_t e1 = std::min(n, c1 + VBR_BS_DP_WARM);
+      const uint32_t len = e1 - s0, w0 = c0 - s0, w1 = c1 - s0;
+      int32_t cost[VBR_BS_DP_TMAX] = {};
+      for (uint32_t i = 0; i < len; ++i) {
+        const uint32_t gi = s0 + i;
+        int32_t mn = INT32_MAX;
+        uint32_t am = 0;
+        for (uint32_t k = 0; k < T; ++k) {
+          cost[k] += ins[size_t(sym[gi]) * T + k];
+          if (cost[k] < mn) {
+            mn = cost[k];
+            am = k;
+          }
+        }
+        int32_t S = int32_t(cswitch);
+        if (gi < 2000) S = int32_t((cswitch * int64_t(154000 + 7 * gi)) / 200000);
+        uint32_t mask = 0;
+        for (uint32_t k = 0; k < T; ++k) {
+          cost[k] -= mn;
+          if (cost[k] >= S) {
+            cost[k] = S;
+            mask |= 1u << k;
+          }
+        }
+        sw[i] = mask;
+        bid[i] = uint8_t(am);
+      }
+      uint32_t i = len - 1, c = bid[i];
+      while (i > w0) {
+        --i;
+        if ((sw[i] >> c) & 1) c = bid[i];
+        bid[i] = uint8_t(c);
+      }
+      for (uint32_t j = w0; j < w1; ++j) {
+        labels[s0 + j] = bid[j];
+        nxt[size_t(bid[j]) * A + sym[s0 + j]]++;
+      }
+    }
+    cur.swap(nxt);
+  }
+  // output
+  std::vector<uint32_t> run_start, run_code, first(T, UINT32_MAX);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (i == 0 || labels[i] != labels[i - 1]) {
+      if (first[labels[i]] == UINT32_MAX) first[labels[i]] = uint32_t(run_start.size());
+      run_start.push_back(i);
+      run_code.push_back(labels[i]);
+    }
+  }
+  const uint32_t runs = uint32_t(run_start.size());
+  std::vector<uint32_t> rank(T, 0), all(A, 0);
+  uint32_t ntypes = 0;
+  int64_t types_bits = 0;
+  for (uint32_t k = 0; k < T; ++k) {
+    for (uint32_t t = 0; t < T; ++t) rank[k] += first[t] < first[k] ? 1 : 0;
+    for (uint32_t x = 0; x < A; ++x) all[x] += cur[size_t(k) * A + x];
+    if (first[k] != UINT32_MAX) {
+      ++ntypes;
+      types_bits += pop(cur, k);
+    }
+  }
+  out = RefOut{};
+  out.single = R.population_cost(all.data(), A);
+  out.types_bits = types_bits;
+  const int64_t total = types_bits + int64_t(runs - 1) * cswitch;
+  out.fallback = total > out.single;
+  if (out.fallback) {
+    out.start = {0};
+    out.len = {n};
+    out.type = {0};
+    out.num_types = 1;
+    out.type_hist = all;
+    out.total = out.single;
+  } else {
+    out.num_types = ntypes;
+    out.total = total;
+    out.type_hist.assign(size_t(ntypes) * A, 0);
+    for (uint32_t r = 0; r < runs; ++r) {
+      out.start.push_back(run_start[r]);
+      out.len.push_back((r + 1 < runs ? run_start[r + 1] : n) - run_start[r]);
+      out.type.push_back(rank[run_code[r]]);
+    }
+    for (uint32_t k = 0; k < T; ++k)
+      if (first[k] != UINT32_MAX)
+        std::copy(cur.begin() + size_t(k) * A, cur.begin() + size_t(k + 1) * A, out.type_hist.begin() + size_t(rank[k]) * A);
+  }
+  return true;
+}
+
 // ============================== inputs ======================================================
 struct Dist {
   std::vector<uint64_t> cdf;
@@ -379,8 +574,9 @@ bool selected_case(const std::string& name, const std::string& only) {
 }
 
 bool check_case(vbr::BlockSplitter& bs, const Case& tc, bool run_ref, bool quiet = false,
-                vbr::BlockSplitResult* out = nullptr) {
+                vbr::BlockSplitResult* out = nullptr, const vbr::BlockSplitOptions* dpo = nullptr) {
   vbr::BlockSplitOptions opts;
+  if (dpo) opts = *dpo;
   opts.alphabet_size = tc.A;
   const int64_t cswitch = vbr::default_switch_cost_q16(tc.A);
   const uint32_t n = uint32_t(tc.sym.size());
@@ -429,8 +625,12 @@ bool check_case(vbr::BlockSplitter& bs, const Case& tc, bool run_ref, bool quiet
   }
 
   // GPU == CPU reference.
+  RefOut rdp;
+  const bool dp_ran = dpo && dpo->dp_passes_pre > 0 &&
+                      reference_dp_split(tc.sym, tc.A, cswitch, dpo->dp_passes_pre, dpo->dp_passes_post,
+                                         dpo->dp_max_codes, rdp);
   if (run_ref) {
-    const RefOut r = reference_split(tc.sym, tc.A, cswitch);
+    const RefOut r = dp_ran ? rdp : reference_split(tc.sym, tc.A, cswitch);
     if (r.start != g.block_start) err("block starts differ from reference");
     if (r.len != g.block_len) err("block lengths differ from reference");
     if (r.type != g.block_type) err("block types differ from reference");
@@ -443,14 +643,14 @@ bool check_case(vbr::BlockSplitter& bs, const Case& tc, bool run_ref, bool quiet
     }
     if (n && r.types_bits != g.types_bits_q16) err("types bits differ from reference" + vs(r.types_bits, g.types_bits_q16));
     if (r.fallback != g.fell_back_to_single) err("fallback differs from reference");
-    if (n && r.rounds != g.stats.merge_rounds) {
+    if (n && !dp_ran && r.rounds != g.stats.merge_rounds) {
       err("merge rounds differ: ref " + std::to_string(r.rounds) + " gpu " + std::to_string(g.stats.merge_rounds));
     }
-    if (n && r.blocks_after_merge != g.stats.blocks_after_merge) {
+    if (n && !dp_ran && r.blocks_after_merge != g.stats.blocks_after_merge) {
       err("blocks after merge differ: ref " + std::to_string(r.blocks_after_merge) + " gpu " +
           std::to_string(g.stats.blocks_after_merge));
     }
-    if (n && (r.levels != g.stats.cluster_levels || r.clusters_before_final != g.stats.clusters_before_final)) {
+    if (n && !dp_ran && (r.levels != g.stats.cluster_levels || r.clusters_before_final != g.stats.clusters_before_final)) {
       err("cluster levels differ");
     }
   }
@@ -459,7 +659,7 @@ bool check_case(vbr::BlockSplitter& bs, const Case& tc, bool run_ref, bool quiet
   if (!quiet || !errs.empty()) {
     std::printf("%-34s n=%-9u A=%-3u rounds=%-3u merged=%-6u lvls=%u blocks=%-5zu types=%-3u "
                 "bits=%.0f single=%.0f saved=%.2f%%%s gpu=%.2fms (%.1f/%.1f/%.1f) %s\n",
-                tc.name.c_str(), n, tc.A, g.stats.merge_rounds, g.stats.blocks_after_merge,
+                (dp_ran ? "dp " + tc.name : tc.name).c_str(), n, tc.A, g.stats.merge_rounds, g.stats.blocks_after_merge,
                 g.stats.cluster_levels, nb, g.num_types, tb, sb, sb > 0 ? 100.0 * (sb - tb) / sb : 0.0,
                 g.fell_back_to_single ? " (fallback)" : "", g.stats.gpu_ms, g.stats.merge_ms,
                 g.stats.cluster_ms, g.stats.final_ms,
@@ -571,6 +771,30 @@ int main(int argc, char** argv) {
       std::printf("silesia: %s not found, skipped\n", sdir.c_str());
     }
 
+    // ---- DP splitter (BlockSplitOptions::dp_passes_pre) vs its reference ----
+    vbr::BlockSplitOptions dp_a, dp_b;
+    dp_a.dp_passes_pre = 3;
+    dp_a.dp_passes_post = 1;
+    dp_b.dp_passes_pre = 5;
+    dp_b.dp_passes_post = 2;
+    dp_b.dp_max_codes = 12;
+    std::vector<Case> dp_cases;
+    for (const Case& tc : cases) {
+      if (tc.sym.size() <= (size_t(1) << 21)) dp_cases.push_back(tc);
+    }
+    {
+      const std::filesystem::path sd = VBR_SILESIA_DIR;
+      for (const char* f : {"dickens", "samba", "x-ray"}) {
+        const std::vector<uint8_t> bytes = read_prefix(sd / f, size_t(1) << 20);
+        if (!bytes.empty()) dp_cases.push_back({std::string("silesia/") + f + " 1MiB", std::vector<uint16_t>(bytes.begin(), bytes.end()), 256});
+      }
+    }
+    for (const Case& tc : dp_cases) {
+      if (!selected_case("dp " + tc.name, only)) continue;
+      check_case(bs, tc, true, false, nullptr, &dp_a);
+      check_case(bs, tc, true, false, nullptr, &dp_b);
+    }
+
     // ---- the same results with every other supported subgroup size ----
     {
       const uint32_t def = ctx->info().subgroup_size;
@@ -583,6 +807,9 @@ int main(int argc, char** argv) {
           if (!selected_case(tc.name, only)) continue;
           if (tc.sym.size() > (size_t(1) << 21) && tc.name.find("D=300") == std::string::npos) continue;
           check_case(bs_sg, tc, true);
+        }
+        for (const Case& tc : dp_cases) {
+          if (selected_case("dp " + tc.name, only)) check_case(bs_sg, tc, true, false, nullptr, &dp_a);
         }
       }
     }

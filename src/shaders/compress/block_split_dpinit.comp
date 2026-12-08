@@ -1,0 +1,82 @@
+#version 460
+// DP splitter (see vbr_blocksplit_abi.h): entropy-code setup.
+//   mode VBR_BS_DPI_INIT (grid over samples * stride symbols): libbrotli's InitialEntropyCodes +
+//     RefineEntropyCodes. Sample q < nh: code q, position n*q/nh (+ MyRand % (n/nh) for q > 0),
+//     clamped to n - stride - 1; sample q >= nh (refining, it = q - nh): code it % nh, position
+//     MyRand % (n - stride + 1) with the generator restarted. MyRand's k-th value is
+//     7 * 16807^k mod 2^32, evaluated directly. hist0 must be zeroed before.
+//   mode VBR_BS_DPI_COST (one workgroup per code k < TMAX; p0 = current histograms): bit cost
+//     table ins[s * TMAX + k] = L(total_k) - L(count) (L(total_k) + 2 bits for count 0, INF for
+//     an empty code) and zeroes the other histogram set (accumulated by the next DP pass).
+#include "blocksplit_common.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer BsDpDescRef {
+  BsDpDesc d;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32Ref {
+  int v[];
+};
+#define DP_D (BsDpDescRef(pc.desc).d)
+
+uint my_rand(uint k) {
+  uint r = 7u, b = 16807u;
+  for (uint guard = 0u; guard < 32u && k != 0u; ++guard) {
+    if ((k & 1u) != 0u) r *= b;
+    b *= b;
+    k >>= 1u;
+  }
+  return r;
+}
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint A = DP_D.alphabet;
+  if (pc.mode == VBR_BS_DPI_INIT) {
+    const uint n = DP_D.n;
+    const uint nh = DP_D.nh;
+    const uint stride = DP_D.stride;
+    const uint total = DP_D.samples * stride;
+    U16Ref sym = U16Ref(DP_D.symbols);
+    U32Ref hist = U32Ref(DP_D.hist0);
+    for (uint t = gl_GlobalInvocationID.x; t < total; t += gl_NumWorkGroups.x * VBR_BS_WG) {
+      const uint q = t / stride;
+      const uint j = t - q * stride;
+      uint h, pos;
+      if (q < nh) {
+        h = q;
+        pos = uint((uint64_t(n) * uint64_t(q)) / uint64_t(nh));
+        if (q != 0u) pos += my_rand(q) % (n / nh);
+        if (pos + stride >= n) pos = n - stride - 1u;
+      } else {
+        const uint it = q - nh;
+        h = it % nh;
+        pos = my_rand(it + 1u) % (n - stride + 1u);
+      }
+      const uint s = min(uint(sym.v[min(pos + j, n - 1u)]), A - 1u);
+      atomicAdd(hist.v[h * A + s], 1u);
+    }
+  } else {
+    const uint k = gl_WorkGroupID.x;
+    if (k >= VBR_BS_DP_TMAX) return;
+    U32Ref cur = U32Ref(pc.p0 == 0u ? DP_D.hist0 : DP_D.hist1);
+    U32Ref nxt = U32Ref(pc.p0 == 0u ? DP_D.hist1 : DP_D.hist0);
+    I32Ref ins = I32Ref(DP_D.ins);
+    U32Ref tab = U32Ref(DP_D.log2_table);
+    uint lt = 0u;
+    for (uint s = lid; s < A; s += VBR_BS_WG) {
+      lt += cur.v[k * A + s];
+      nxt.v[k * A + s] = 0u;
+    }
+    bs_wg_exclusive_scan(lt);
+    const uint total = bs_scan_total;
+    const int ltot = int(bs_log2(tab, max(total, 1u)));
+    for (uint s = lid; s < A; s += VBR_BS_WG) {
+      const uint c = cur.v[k * A + s];
+      int v;
+      if (total == 0u) v = VBR_BS_DP_INF;
+      else if (c == 0u) v = ltot + int(2u << BS_FRAC);
+      else v = ltot - int(bs_log2(tab, c));
+      ins.v[s * VBR_BS_DP_TMAX + k] = v;
+    }
+  }
+}

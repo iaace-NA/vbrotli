@@ -55,6 +55,23 @@
 //   block_split_cselect   greedy step per cluster group (row bests, argmin, merge)
 //   block_split_ccompact  compaction of surviving clusters between levels
 //   block_split_final     runs (coalesced blocks), type ranks + histograms + estimate, emission
+//
+// DP splitter (BlockSplitOptions::dp_passes_pre > 0; M7 Phase B, closes most of the gap to
+// libbrotli's q10 / q11 splitter, whose blocks are not aligned to 512-symbol micro-blocks):
+//  1. nh = min(n / P + 1, dp_max_codes) entropy codes (P = 544 literals / 530 commands / 544
+//     distances) from libbrotli's InitialEntropyCodes + RefineEntropyCodes samples (stride 70 /
+//     40 / 40, same pseudo-random positions).
+//  2. DP passes: per-symbol bit costs of the codes (L(total) - L(count), L(total) + 2 bits for an
+//     unused symbol) and libbrotli's FindBlocks DP (switch cost C_switch, cheaper in the first
+//     2000 symbols) with its approximate traceback, in independent chunks of 2048 symbols with
+//     512 symbols of warm-up on both sides; the labels rebuild the codes.
+//  3. After dp_passes_pre passes the codes are merged greedily (negative PopulationCost deltas),
+//     then dp_passes_post more passes.
+//  4. Runs of equal labels -> blocks, types by first appearance, the same estimate and
+//     single-block fallback as stage 4.
+// Kernels block_split_dpinit (sampling, cost tables), block_split_dp (one pass, one workgroup
+// per chunk), block_split_dpclust, block_split_dpfinal; all recorded in one submission.
+//
 // PopulationCost is evaluated by one subgroup with only subgroup arithmetic/ballot operations
 // (src/shaders/common/blocksplit_cost.glsl): any subgroup size up to 128 gives identical
 // results (tested: 8 on llvmpipe, 32 and 64 on RDNA4).
@@ -73,6 +90,13 @@ namespace vbr {
 struct BlockSplitOptions {
   uint32_t alphabet_size = 256;  // 1..768
   int64_t switch_cost_q16 = -1;  // < 0: default_switch_cost_q16(alphabet_size)
+  // DP splitter (libbrotli's SplitByteVector recipe, see "DP splitter" below) instead of the
+  // micro-block splitter: dp_passes_pre > 0 DP passes from up to dp_max_codes (2..32) sampled
+  // entropy codes, a greedy merge of the codes, then dp_passes_post (>= 1) more passes. Streams
+  // too short for two codes (n < 2 * symbols-per-code) use the micro-block splitter.
+  uint32_t dp_passes_pre = 0;
+  uint32_t dp_passes_post = 1;
+  uint32_t dp_max_codes = 32;
 };
 
 struct BlockSplitStats {

@@ -12,7 +12,11 @@ vbr_add_shaders(TARGET vbr_blocksplit_shaders SOURCES
   ${PROJECT_SOURCE_DIR}/src/shaders/compress/block_split_cpairs.comp
   ${PROJECT_SOURCE_DIR}/src/shaders/compress/block_split_cselect.comp
   ${PROJECT_SOURCE_DIR}/src/shaders/compress/block_split_ccompact.comp
-  ${PROJECT_SOURCE_DIR}/src/shaders/compress/block_split_final.comp)
+  ${PROJECT_SOURCE_DIR}/src/shaders/compress/block_split_final.comp
+  ${PROJECT_SOURCE_DIR}/src/shaders/compress/block_split_dpinit.comp
+  ${PROJECT_SOURCE_DIR}/src/shaders/compress/block_split_dp.comp
+  ${PROJECT_SOURCE_DIR}/src/shaders/compress/block_split_dpclust.comp
+  ${PROJECT_SOURCE_DIR}/src/shaders/compress/block_split_dpfinal.comp)
 
 add_library(vbr_blocksplit STATIC ${PROJECT_SOURCE_DIR}/src/host/block_splitter.cpp)
 target_include_directories(vbr_blocksplit PUBLIC
