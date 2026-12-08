@@ -174,7 +174,8 @@ void MatchFinder::record_index(VkCommandBuffer cmd, uint64_t data_addr, uint32_t
   ws.sorted_in_a = sorter_.record(cmd, sa);  // ends with a barrier
 
   // Bytes 4..11 of every sorted entry into the ping-pong buffers the sort no longer needs.
-  const MatchGatherPush gp{ws.sorted_vals(), data_addr, ws.ext(), n, 0};
+  // RadixSortGpu::scratch_bytes(n) >= 4 * heavy_tiles(n) bytes.
+  const MatchGatherPush gp{ws.sorted_vals(), data_addr, ws.ext(), ws.sorted_keys(), ws.heavy(), n, 0};
   Context::cmd_dispatch(cmd, gather_, &gp, gx, gy);
   Context::cmd_barrier(cmd);
 }

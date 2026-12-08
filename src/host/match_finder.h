@@ -99,10 +99,12 @@ struct MatchGatherPush {  // match_find_gather.comp
   uint64_t vals;
   uint64_t data;
   uint64_t ext;
+  uint64_t keys;
+  uint64_t heavy;
   uint32_t n;
   uint32_t pad;
 };
-static_assert(sizeof(MatchGatherPush) == 32);
+static_assert(sizeof(MatchGatherPush) == 48);
 
 // --- reusable GPU LSD radix sort -------------------------------------------------------------
 
@@ -182,6 +184,13 @@ struct MatchFinderWorkspace {
   uint64_t sorted_keys() const { return sorted_in_a ? keys_a : keys_b; }
   uint64_t sorted_vals() const { return sorted_in_a ? vals_a : vals_b; }
   uint64_t ext() const { return sorted_in_a ? keys_b : keys_a; }  // uvec2[capacity]
+  // After record_index (until the next one; the sort scratch is dead then): uint32
+  // heavy[heavy_tiles(n)], per 256 sorted entries the number that probably repeat >= 256 bytes
+  // of their nearest older occurrence (match_find_gather.comp; a scheduling hint for the
+  // candidate pass, whose cost such entries dominate).
+  uint64_t heavy() const { return scratch; }
+  static constexpr uint32_t kHeavyTile = 256;
+  static uint32_t heavy_tiles(uint32_t n) { return (n + kHeavyTile - 1) / kHeavyTile; }
 };
 
 class MatchFinder {
