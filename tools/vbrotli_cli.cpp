@@ -17,6 +17,16 @@
 // decompressed size, so the initial output capacity is min(max_ratio * compressed_size, max_out);
 // streams reporting OUTPUT_OVERFLOW are retried (only those) with 4x capacity, up to max_out.
 // Exit 0 when every stream decoded OK (and matched libbrotli with --verify), 1 otherwise.
+//
+// Environment:
+//   VBR_SHADER_DIR      directory of the compiled *.spv shaders (default: <exe dir>/shaders,
+//                       <exe dir>/../share/vbrotli/shaders, then the build tree; embedded copies
+//                       last when built with -DVBR_EMBED_SHADERS=ON)
+//   VBR_PIPELINE_CACHE  Vulkan pipeline cache file (default $XDG_CACHE_HOME/vbrotli/pipelines.bin,
+//                       else ~/.cache/vbrotli/pipelines.bin; "0" or empty = no cache). Saves the
+//                       driver's shader compilation (~0.7 s) on later runs when the driver has no
+//                       disk cache of its own.
+//   VBR_VALIDATION=1    enable VK_LAYER_KHRONOS_validation (off by default in the CLI)
 
 #include "batch_decoder.h"
 #include "brotli_oracle.h"
@@ -628,6 +638,22 @@ int run_selftest(vbr::Context& ctx, const Tables& tb, const std::string& dir) {
 
 }  // namespace
 
+// Context options of the CLI: no validation layer unless VBR_VALIDATION=1; an on-disk pipeline
+// cache (VBR_PIPELINE_CACHE, default $XDG_CACHE_HOME/vbrotli/pipelines.bin).
+static vbr::ContextOptions cli_context_options() {
+  vbr::ContextOptions co;
+  const char* val = std::getenv("VBR_VALIDATION");
+  co.enable_validation = val != nullptr && std::strcmp(val, "1") == 0;
+  if (const char* pc = std::getenv("VBR_PIPELINE_CACHE"); pc != nullptr) {
+    if (std::strcmp(pc, "0") != 0) co.pipeline_cache_path = pc;  // "" also disables
+  } else if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && *xdg == '/') {
+    co.pipeline_cache_path = std::string(xdg) + "/vbrotli/pipelines.bin";
+  } else if (const char* home = std::getenv("HOME"); home != nullptr && *home == '/') {
+    co.pipeline_cache_path = std::string(home) + "/.cache/vbrotli/pipelines.bin";
+  }
+  return co;
+}
+
 int main(int argc, char** argv) {
   // Read the process umask once (and restore it) so output files get 0666 & ~umask.
   {
@@ -689,7 +715,7 @@ int main(int argc, char** argv) {
 
   std::unique_ptr<vbr::Context> ctx;
   try {
-    ctx = vbr::Context::create();
+    ctx = vbr::Context::create(cli_context_options());
   } catch (const std::exception& e) {
     if (opts.mode == Mode::kSelftest) {
       std::printf("cli_selftest SKIPPED: no usable Vulkan device: %s\n", e.what());

@@ -29,6 +29,20 @@ struct ZopfliDpTtPush {
   uint64_t scratch;
 };
 static_assert(sizeof(ZopfliDpTtPush) == 104);
+// ... of the "prof" variant.
+struct ZopfliDpProfPush {
+  ZopfliDpPush base;
+  uint64_t prof;
+};
+static_assert(sizeof(ZopfliDpProfPush) == 104);
+// zopfli_dp SPIR-V suffix of the fast mask / prof flag (default geometry and NCACHE only).
+std::string fast_suffix(uint32_t fast, uint32_t prof) {
+  std::string s;
+  if (fast != 0) s += "_f" + std::to_string(fast);
+  if (prof == 1) s += "_prof";
+  if (prof == 2) s += "_profc";
+  return s;
+}
 
 }  // namespace
 
@@ -43,12 +57,18 @@ std::string ZopfliVariant::dp_suffix() const {
   if (ncache != 0) s += "_nc" + std::to_string(ncache);
   if (counters) s += "_dbg";
   if (litpos) s += "_lit";
+  s += fast_suffix(fast, prof);
   return s;
 }
 
 uint32_t ZopfliVariant::region_tiles(uint32_t default_tiles) const {
   const uint64_t r = (uint64_t(default_tiles) * VBR_ZP_TILE + tile / 2) / tile;
   return uint32_t(std::max<uint64_t>(r, 1));
+}
+
+bool ZopfliParser::fast_subgroup_ok() const {
+  const auto& i = ctx_->info();
+  return i.subgroup_size >= 8 && i.subgroup_size <= 128 && i.min_subgroup_size >= 8 && i.max_subgroup_size <= 128;
 }
 
 const ZopfliParser::VariantPipes* ZopfliParser::find_variant(const ZopfliVariant& v) const {
@@ -71,8 +91,20 @@ void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
   const uint32_t max_domain = v.tt != 0 ? 16384 + 128 : VBR_ZP_DOMAIN;
   if (v.warm > v.tile || v.tile + v.warm > max_domain || v.tile % 4 != 0 || v.warm % 4 != 0 ||
       (v.counters && v.litpos) ||
-      (v.tt != 0 && ((v.tt != 1 && v.tt != 4 && v.tt != 8) || v.ncache != 0 || v.counters || v.litpos))) {
+      (v.tt != 0 && ((v.tt != 1 && v.tt != 4 && v.tt != 8) || v.ncache != 0 || v.counters || v.litpos ||
+                     v.fast != 0 || v.prof != 0))) {
     throw std::invalid_argument("ZopfliParser: unsupported variant geometry");
+  }
+  if ((v.fast != 0 || v.prof) &&
+      (!v.same_geometry_as_default() || v.ncache != 0 || v.counters || v.litpos || v.fast > kZpFastAll)) {
+    throw std::invalid_argument("ZopfliParser: fast / prof variants need the default geometry and NCACHE");
+  }
+  if (v.prof > 2 || (v.prof == 1 && !ctx_->info().shader_device_clock) ||
+      (v.prof == 2 && !ctx_->info().shader_subgroup_clock)) {
+    throw std::invalid_argument("ZopfliParser: prof variant needs the shader clock (VBR_SHADER_CLOCK=1)");
+  }
+  if ((v.fast & (kZpFastSgProbe | kZpFastUni)) != 0 && !fast_subgroup_ok()) {
+    throw std::invalid_argument("ZopfliParser: fast sgprobe variant needs subgroup sizes 8..128");
   }
   VariantPipes p;
   p.v = v;
@@ -100,8 +132,12 @@ void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
       }
     }
   } else {
-    p.dp = ctx.create_compute_pipeline(shader_path(dp + v.dp_suffix() + ".spv"),
-                                       (v.counters || v.litpos) ? sizeof(ZopfliDpDbgPush) : sizeof(ZopfliDpPush));
+    const uint32_t push = (v.counters || v.litpos || v.prof) ? sizeof(ZopfliDpDbgPush) : sizeof(ZopfliDpPush);
+    p.dp = ctx.create_compute_pipeline(shader_path(dp + v.dp_suffix() + ".spv"), push);
+    if ((v.fast & kZpFastNoShort) != 0) {
+      const uint32_t f = v.fast & ~uint32_t(kZpFastNoShort);
+      p.dp_short = ctx.create_compute_pipeline(shader_path(dp + fast_suffix(f, v.prof) + ".spv"), push);
+    }
   }
   p.seam = ctx.create_compute_pipeline(shader_path("zopfli_seam" + g + ".spv"), sizeof(ZopfliSeamPush));
   p.final = ctx.create_compute_pipeline(shader_path("zopfli_final" + g + ".spv"), sizeof(ZopfliFinalPush));
@@ -113,6 +149,25 @@ void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
     counters_ = ctx.create_device_buffer(kZcNum * 8);
     ctx.fill_zero(counters_);
   }
+  if (v.prof && prof_.buffer == VK_NULL_HANDLE) {
+    prof_ = ctx.create_device_buffer((2 + 32 * kZpProfSubgroups) * 4);
+    ctx.fill_zero(prof_);
+  }
+}
+
+void ZopfliParser::reset_prof() {
+  if (prof_.buffer != VK_NULL_HANDLE) ctx_->fill_zero(prof_);
+}
+
+void ZopfliParser::read_prof(uint64_t* out) {
+  if (prof_.buffer == VK_NULL_HANDLE) return;
+  std::vector<uint32_t> v(2 + 32 * kZpProfSubgroups);
+  ctx_->download(prof_, v.data(), v.size() * 4);
+  if (v[0] != 0) out[0] = v[0];
+  for (uint32_t i = 0; i < 16 * kZpProfSubgroups; ++i) {
+    out[1 + i] += uint64_t(v[2 + 2 * i]) | (uint64_t(v[3 + 2 * i]) << 32);
+  }
+  ctx_->fill_zero(prof_);
 }
 
 void ZopfliParser::reset_counters() {
@@ -202,10 +257,13 @@ ZopfliParser::~ZopfliParser() {
     ctx_->destroy_pipeline(*p);
   }
   for (VariantPipes& v : variants_) {
-    for (Pipeline* p : {&v.dp, &v.seam, &v.final, &v.emit, &v.litcopy}) ctx_->destroy_pipeline(*p);
+    for (Pipeline* p : {&v.dp, &v.seam, &v.final, &v.emit, &v.litcopy, &v.dp_short}) {
+      ctx_->destroy_pipeline(*p);
+    }
   }
   ctx_->destroy_buffer(counters_);
   ctx_->destroy_buffer(tt_scratch_);
+  ctx_->destroy_buffer(prof_);
   for (Buffer* b : {&main_, &warm_, &join_, &fin_, &mark_, &litf_, &tokpos_b_, &hist_, &costs_}) {
     ctx_->destroy_buffer(*b);
   }
@@ -278,7 +336,16 @@ void ZopfliParser::record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a,
     return;
   }
   grid(tend - a.tile_begin, gx, gy);
-  if (vp != nullptr && a.variant.counters) {
+  if (vp != nullptr && (a.variant.fast != 0 || a.variant.prof)) {
+    // fast & kZpFastNoShort is the short_mask == 0 kernel: else the same variant without it
+    const Pipeline& p = ((a.variant.fast & kZpFastNoShort) != 0 && a.short_mask != 0) ? vp->dp_short : vp->dp;
+    if (a.variant.prof) {
+      const ZopfliDpProfPush pp{pc, prof_.address};
+      Context::cmd_dispatch(cmd, p, &pp, gx, gy);
+    } else {
+      Context::cmd_dispatch(cmd, p, &pc, gx, gy);
+    }
+  } else if (vp != nullptr && a.variant.counters) {
     const ZopfliDpDbgPush dp{pc, counters_.address};
     Context::cmd_dispatch(cmd, vp->dp, &dp, gx, gy);
   } else if (vp != nullptr && a.variant.litpos) {

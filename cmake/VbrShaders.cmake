@@ -37,15 +37,21 @@ function(vbr_add_shaders)
   endforeach()
 
   add_custom_target(${VBR_SHADERS_TARGET} ALL DEPENDS ${_spvs})
+  # Registry for install() / VBR_EMBED_SHADERS (top-level CMakeLists.txt). Variants
+  # (vbr_add_shader_variant) are registered only with REGISTER.
+  set_property(GLOBAL APPEND PROPERTY VBR_SHADER_TARGETS ${VBR_SHADERS_TARGET})
+  set_property(GLOBAL APPEND PROPERTY VBR_SHADER_SPVS ${_spvs})
 endfunction()
 
-# vbr_add_shader_variant(OUT_LIST <var> SOURCE <file> NAME <basename> DEFINES <-D...>...)
+# vbr_add_shader_variant(OUT_LIST <var> SOURCE <file> NAME <basename> [REGISTER] DEFINES <-D...>...)
 #
-# Diagnostic variant of one .comp source compiled with extra preprocessor definitions into
+# Variant of one .comp source compiled with extra preprocessor definitions into
 # ${VBR_SHADER_OUT_DIR}/<basename>.spv; appends the .spv path to <var> in the caller's scope
-# (the caller makes an ALL target depend on the list).
+# (the caller makes an ALL target depend on the list). REGISTER = a variant the production code
+# path loads: added to the install / VBR_EMBED_SHADERS registry (the caller also appends its ALL
+# target to VBR_SHADER_TARGETS). Diagnostic variants leave it out.
 function(vbr_add_shader_variant)
-  cmake_parse_arguments(V "" "OUT_LIST;SOURCE;NAME" "DEFINES" ${ARGN})
+  cmake_parse_arguments(V "REGISTER" "OUT_LIST;SOURCE;NAME" "DEFINES" ${ARGN})
   if(NOT V_OUT_LIST OR NOT V_SOURCE OR NOT V_NAME)
     message(FATAL_ERROR "vbr_add_shader_variant: OUT_LIST, SOURCE and NAME are required")
   endif()
@@ -65,4 +71,7 @@ function(vbr_add_shader_variant)
     DEPFILE "${_dep}"
     COMMENT "glslc ${V_NAME} (variant) -> ${_spv}")
   set(${V_OUT_LIST} ${${V_OUT_LIST}} "${_spv}" PARENT_SCOPE)
+  if(V_REGISTER)
+    set_property(GLOBAL APPEND PROPERTY VBR_SHADER_SPVS "${_spv}")
+  endif()
 endfunction()

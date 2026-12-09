@@ -53,6 +53,45 @@ foreach(_dp zopfli_dp zopfli_dp_i64)
   # literal-cost oracle (Compressor::Options::zopfli_litctx): per-position literal costs in the DP
   vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
                          NAME ${_dp}_lit DEFINES -DVBR_ZP_LITPOS)
+  # M7 Phase D Track 1 (ZopfliVariant::fast mask f: 1 NOSHORT, 2 NODIST, 4 SGPROBE, 8 UNI;
+  # compiled: 1..7, 8, 9) and the
+  # per-phase clock profile (ZopfliVariant::prof, -DVBR_ZP_PROF), of the production kernel too
+  foreach(_f 0 1 2 3 4 5 6 7 8 9)
+    set(_defs)
+    math(EXPR _b "${_f} & 1")
+    if(_b)
+      list(APPEND _defs -DVBR_ZP_NOSHORT)
+    endif()
+    math(EXPR _b "${_f} & 2")
+    if(_b)
+      list(APPEND _defs -DVBR_ZP_NODIST)
+    endif()
+    math(EXPR _b "${_f} & 4")
+    if(_b)
+      list(APPEND _defs -DVBR_ZP_SGPROBE)
+    endif()
+    math(EXPR _b "${_f} & 8")
+    if(_b)
+      list(APPEND _defs -DVBR_ZP_UNI)
+    endif()
+    if(NOT _f EQUAL 0)
+      # f9 (NOSHORT + UNI) is the default DP kernel (Compressor::Options::zopfli_dp_fast auto),
+      # f8 its short_mask != 0 fallback: production shaders, installed / embedded.
+      set(_reg)
+      if(_f EQUAL 8 OR _f EQUAL 9)
+        set(_reg REGISTER)
+      endif()
+      vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
+                             NAME ${_dp}_f${_f} ${_reg} DEFINES ${_defs})
+      set(_pn ${_dp}_f${_f}_prof)
+    else()
+      set(_pn ${_dp}_prof)
+    endif()
+    vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
+                           NAME ${_pn} DEFINES ${_defs} -DVBR_ZP_PROF)
+    vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
+                           NAME ${_pn}c DEFINES ${_defs} -DVBR_ZP_PROF -DVBR_ZP_PROF_CYC)
+  endforeach()
 endforeach()
 # M7 Phase D track 2: tile-per-subgroup DP prototype zopfli_dp_tt_l<L> (L lanes per tile, 32 / L
 # tiles per 32-thread workgroup), default geometry and the geometries above (W <= 2176 - T); big
@@ -82,6 +121,7 @@ foreach(_s zp_ctxlit zp_ctxcost)
   vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_s}.comp NAME ${_s} DEFINES)
 endforeach()
 add_custom_target(zopfli_variant_shaders ALL DEPENDS ${_zp_variant_spvs})
+set_property(GLOBAL APPEND PROPERTY VBR_SHADER_TARGETS zopfli_variant_shaders)
 
 add_library(vbr_zopfli STATIC zopfli_parser.cpp)
 target_include_directories(vbr_zopfli PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
