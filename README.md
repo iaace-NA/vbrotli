@@ -99,13 +99,15 @@ End-to-end wall-clock batch compression (`compress_batch`, including upload + GP
 ## Building & Testing
 
 ```bash
-# Configure and build (compiles all GLSL 4.60 shaders to SPIR-V automatically)
-cmake -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+# Configure and build (compiles all GLSL 4.60 shaders to SPIR-V with glslc -O automatically)
+cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 
 # Run the test suite (tests exit 77 / skip cleanly if no Vulkan device is present)
 ctest --test-dir build --output-on-failure
 ```
+
+*Build notes:* Use `-DCMAKE_BUILD_TYPE=Release` (`-O3 -DNDEBUG`) for production binaries, or `-DCMAKE_BUILD_TYPE=RelWithDebInfo` (`-O2 -g -DNDEBUG`, the CMake default) when debugging/profiling. All compute shaders are compiled with `glslc -O` in every build type, so GPU throughput is virtually identical between `Release` and `RelWithDebInfo`. For production or benchmarking speed, disable Vulkan validation layers (`VBR_NO_VALIDATION=1` or `ContextOptions::enable_validation = false`).
 
 ### Fetching the Silesia Corpus (optional)
 
