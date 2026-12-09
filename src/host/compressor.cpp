@@ -836,7 +836,7 @@ struct Compressor::Impl {
   bool auto_wave(const Options& o) const { return o.wave_size == 0 && tt_lanes(o) != 0; }
   uint32_t auto_wave_for(uint32_t n, const Options& o) const {
     const uint32_t t = std::max(round_tiles_of(n, o), 1u);
-    return std::clamp<uint32_t>(tt_inflight(o) / t, 1, kMaxAutoWave);
+    return std::clamp<uint32_t>(tt_inflight(o) / t, 1, n > o.block_size ? kDefaultWave : kMaxAutoWave);
   }
   // Grows the zopfli_dp_tt scratch to `bytes` if the device memory budget allows (forced: always
   // tries). False = it does not fit (the caller runs zopfli_dp).
@@ -2465,8 +2465,11 @@ std::vector<std::vector<uint8_t>> Compressor::compress_batch(
     // W from the footprint of the largest stream the wave could contain (sorted ascending).
     size_t j = i;
     if (autow) {
+      // multi-meta-block streams: at most kDefaultWave per wave (their slots hold the whole input;
+      // only DP tiles above 2 KiB, i.e. < 512 tiles per 1 MiB meta-block, would ask for more)
+      const size_t wmax = multi(order[i]) ? kDefaultWave : kMaxAutoWave;
       uint64_t tiles = Impl::round_tiles_of(uint32_t(inputs[order[i]].size()), o);
-      while (j + 1 < order.size() && j + 1 < i + kMaxAutoWave && multi(order[j + 1]) == multi(order[i])) {
+      while (j + 1 < order.size() && j + 1 < i + wmax && multi(order[j + 1]) == multi(order[i])) {
         const uint32_t t = Impl::round_tiles_of(uint32_t(inputs[order[j + 1]].size()), o);
         if (tiles + t > Impl::tt_inflight(o)) break;
         tiles += t;
