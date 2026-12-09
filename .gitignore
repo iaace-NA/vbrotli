@@ -2,6 +2,7 @@
 /tests/vectors/silesia/
 /tests/vectors/web/
 /tests/vectors/match*/
+/tests/golden/local/
 /tests/vectors/*.zip
 /.cache/
 compile_commands.json

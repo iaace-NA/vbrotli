@@ -2570,28 +2570,53 @@ int golden(const Opts& o, const std::vector<std::string>& lines) {
   if (o.golden_check.empty()) return 0;
   std::ifstream in(o.golden_check);
   if (!in) throw std::runtime_error("cannot read " + o.golden_check);
-  std::map<std::string, std::string> ref;  // "corpus\tfile\tquality" -> rest
+  std::map<std::string, std::string> ref;         // "corpus\tfile\tquality" -> rest
+  std::map<std::string, std::string> ref_by_sha;  // "corpus\tquality\tinput_sha256" -> rest
+  auto split_golden = [](const std::string& row, std::string& key_file, std::string& key_sha,
+                         std::string& val) -> bool {
+    size_t p1 = row.find('\t');
+    size_t p2 = p1 == std::string::npos ? std::string::npos : row.find('\t', p1 + 1);
+    size_t p3 = p2 == std::string::npos ? std::string::npos : row.find('\t', p2 + 1);
+    if (p3 == std::string::npos) return false;
+    key_file = row.substr(0, p3);
+    val = row.substr(p3 + 1);
+    size_t p4 = row.find('\t', p3 + 1);
+    size_t p5 = p4 == std::string::npos ? std::string::npos : row.find('\t', p4 + 1);
+    if (p5 != std::string::npos) {
+      const std::string corpus = row.substr(0, p1);
+      const std::string qual = row.substr(p2 + 1, p3 - p2 - 1);
+      const std::string in_sha = row.substr(p5 + 1);
+      if (!in_sha.empty()) key_sha = corpus + "\t" + qual + "\t" + in_sha;
+    } else {
+      key_sha.clear();
+    }
+    return true;
+  };
   std::string l;
   while (std::getline(in, l)) {
     if (l.empty() || l[0] == '#') continue;
-    size_t p = 0;
-    for (int k = 0; k < 3 && p != std::string::npos; ++k) p = l.find('\t', p + (k ? 1 : 0));
-    if (p == std::string::npos) continue;
-    ref[l.substr(0, p)] = l.substr(p + 1);
+    std::string kf, ks, val;
+    if (!split_golden(l, kf, ks, val)) continue;
+    ref[kf] = val;
+    if (!ks.empty()) ref_by_sha[ks] = val;
   }
   int diffs = 0;
   std::vector<std::string> shown;
   for (const std::string& line : lines) {
-    size_t p = 0;
-    for (int k = 0; k < 3; ++k) p = line.find('\t', p + (k ? 1 : 0));
-    const std::string key = line.substr(0, p), val = line.substr(p + 1);
-    const auto it = ref.find(key);
-    if (it != ref.end() && it->second == val) continue;
+    std::string key, key_sha, val;
+    if (!split_golden(line, key, key_sha, val)) continue;
+    auto it = ref.find(key);
+    bool found = (it != ref.end());
+    if (!found && !key_sha.empty()) {
+      it = ref_by_sha.find(key_sha);
+      found = (it != ref_by_sha.end());
+    }
+    if (found && it->second == val) continue;
     ++diffs;
     if (shown.size() < 20) {
       std::string k = key;
       std::replace(k.begin(), k.end(), '\t', ' ');
-      std::string a = it == ref.end() ? std::string("(missing in golden)") : it->second, b = val;
+      std::string a = !found ? std::string("(missing in golden)") : it->second, b = val;
       std::replace(a.begin(), a.end(), '\t', ' ');
       std::replace(b.begin(), b.end(), '\t', ' ');
       shown.push_back(k + ": golden " + a + " | now " + b);
