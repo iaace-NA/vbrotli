@@ -1193,6 +1193,7 @@ class Bench {
         a.max_submit_ms = std::max(a.max_submit_ms, b.max_submit_ms);
         a.submissions += b.submissions;
         a.round_trips += b.round_trips;
+        a.queue_waits += b.queue_waits;
         a.split_steps += b.split_steps;
         a.cluster_steps += b.cluster_steps;
         for (uint32_t k = 0; k < C::kNumStages; ++k) a.stage_ms[k] += b.stage_ms[k];
@@ -1542,6 +1543,7 @@ class Bench {
     a.max_submit_ms = std::max(a.max_submit_ms, bs.max_submit_ms);
     a.submissions += bs.submissions;
     a.round_trips += bs.round_trips;
+    a.queue_waits += bs.queue_waits;
     a.split_steps += bs.split_steps;
     a.cluster_steps += bs.cluster_steps;
     for (uint32_t k = 0; k < C::kNumStages; ++k) a.stage_ms[k] += bs.stage_ms[k];
@@ -1655,23 +1657,29 @@ class Bench {
         }
         ok &= w.bytes == bw.bytes && mx == bw.max_n;
         w.wall = bw.wall_ms;
-        w.rt = w.sub = double(bw.submissions);
+        // Host waits of the wave: its compute sync points (queued submissions: readbacks and
+        // queue-depth waits, not one per submission) + its one output download.
+        w.rt = double(bw.round_trips);
+        w.sub = double(bw.round_trips > 0 ? bw.round_trips - 1 : 0);
+        w.dl = bw.round_trips > 0 ? 1.0 : 0.0;
         waves.push_back(w);
         i += w.count;
       }
       ok &= i == n && !waves.empty();
     }
     if (ok) {
-      // Host waits beyond the compute submissions (output downloads etc.): spread evenly per wave.
-      const double extra = (double(bs.round_trips) - double(bs.submissions)) / double(waves.size());
+      // Host waits outside the waves (none expected): spread evenly per wave.
+      double in_waves = 0;
+      for (const WaveShare& w : waves) in_waves += w.rt;
+      const double extra = (double(bs.round_trips) - in_waves) / double(waves.size());
       for (WaveShare& w : waves) {
         w.rt += extra;
-        w.dl = extra;
+        w.dl += extra;
       }
     } else {
       std::fprintf(stderr, "note: batch time split: waves not matched, attributing by bytes only\n");
-      waves.assign(1, WaveShare{0, n, bytes, 1.0, double(bs.round_trips), double(bs.submissions),
-                                double(bs.round_trips) - double(bs.submissions)});
+      waves.assign(1, WaveShare{0, n, bytes, 1.0, double(bs.round_trips),
+                                double(bs.round_trips) - double(bs.wave.size()), double(bs.wave.size())});
     }
     double wall_sum = 0, rt_sum = 0;
     for (const WaveShare& w : waves) {
@@ -2080,19 +2088,20 @@ void print_waves(const Opts& o, const std::vector<Total>& totals) {
               o.wave != 0 ? std::to_string(o.wave).c_str() : "auto");
   std::printf("| quality | corpus | streams | waves | max W | multi-block streams | MB | wall ms | MB/s | "
               "upload ms | upload MB | download ms | download MB | submissions / wave | round trips / wave | "
+              "of which queue waits / wave | "
               "split steps / wave | cluster steps / wave | max submission ms |\n");
-  std::printf("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+  std::printf("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
   for (int q : o.qualities) {
     for (const Total& t : totals) {
       if (t.quality != q || !t.batched || t.bst.waves == 0) continue;
       const C::BatchStats& b = t.bst;
       const double w = double(b.waves);
       std::printf("| %d | %s | %u | %u | %u | %u | %.1f | %.1f | %s | %.1f | %.1f | %.1f | %.2f | %.1f | %.1f | "
-                  "%.1f | %.1f | %.1f |\n",
+                  "%.1f | %.1f | %.1f | %.1f |\n",
                   q, t.corpus.c_str(), b.streams, b.waves, b.max_wave, b.multi_block_streams,
                   double(b.input_bytes) / 1e6, b.total_ms, fmt_mbps(mbps(b.input_bytes, b.total_ms)).c_str(),
                   b.upload_ms, double(b.upload_bytes) / 1e6, b.download_ms, double(b.download_bytes) / 1e6,
-                  b.submissions / w, b.round_trips / w, b.split_steps / w, b.cluster_steps / w,
+                  b.submissions / w, b.round_trips / w, b.queue_waits / w, b.split_steps / w, b.cluster_steps / w,
                   b.max_submit_ms);
     }
   }

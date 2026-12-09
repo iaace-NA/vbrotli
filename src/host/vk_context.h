@@ -217,6 +217,26 @@ class Context {
   // signalling the context's timeline semaphore, waits, and frees it. Throws on device loss.
   void submit_and_wait(const std::function<void(VkCommandBuffer)>& record);
 
+  // Queued (non-blocking) submission: records into a fresh primary command buffer and submits it
+  // on the compute queue signalling the timeline with a new value, which it returns; does not
+  // wait. The command buffer starts with a full memory barrier against all earlier work on the
+  // queue (no host wait separates queued submissions) and is bracketed by GPU timestamps (begin
+  // after that barrier, so queued neighbours do not overlap in the measurement). When it retires
+  // (wait_queued / submit_and_wait / a later submit_queued finding it complete), `done` receives
+  // its GPU execution time in ms (wall time from submission to retirement if the queue has no
+  // timestamps) and the command buffer is freed. At most kMaxQueued are in flight; a further
+  // submission first waits for the oldest (counted as a submit wait).
+  static constexpr uint32_t kMaxQueued = 256;
+  uint64_t submit_queued(const std::function<void(VkCommandBuffer)>& record,
+                         std::function<void(double)> done = {});
+  // Blocks until the timeline reaches `value` (one submit wait, skipped without counting if it
+  // already has) and retires every finished queued submission.
+  void wait_queued(uint64_t value);
+  // Retires the queued submissions the GPU has finished (no wait).
+  void poll_queued();
+  // Queued submissions not yet retired.
+  uint32_t queued_in_flight() const;
+
   // Synchronization / memory statistics (see SyncStats). reset_sync_stats() zeroes the counters
   // and sets peak_bytes to the current memory_in_use_bytes().
   SyncStats sync_stats() const;

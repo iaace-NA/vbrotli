@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <functional>
 #include <cstring>
 #include <stdexcept>
@@ -192,6 +193,10 @@ struct HostSplit {
 // the previous stamp is charged to that stage.
 class StageProfiler {
  public:
+  // Every submission gets its own segment of kSeg queries (submissions are queued: several may
+  // be in flight); collect() after the host waited for all of them. full(): no room for another
+  // segment (the caller syncs and collects first).
+  static constexpr uint32_t kSeg = 2048;
   StageProfiler(Context& ctx, uint32_t cap) : dev_(ctx.device()), cap_(cap) {
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(ctx.physical_device(), &props);
@@ -205,34 +210,48 @@ class StageProfiler {
     }
   }
   ~StageProfiler() { vkDestroyQueryPool(dev_, pool_, nullptr); }
+  bool full() const { return next_ + kSeg > cap_; }
   void begin(VkCommandBuffer cmd) {
-    stages_.clear();
-    vkCmdResetQueryPool(cmd, pool_, 0, cap_);
+    if (full()) throw std::logic_error("StageProfiler: no free segment");
+    segs_.push_back(Seg{next_, {}});
+    next_ += kSeg;
+    vkCmdResetQueryPool(cmd, pool_, segs_.back().base, kSeg);
     stamp(cmd, ~0u);
   }
   void stamp(VkCommandBuffer cmd, uint32_t stage) {
-    if (stages_.size() >= cap_) return;
-    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool_, uint32_t(stages_.size()));
-    stages_.push_back(stage);
+    if (segs_.empty()) return;
+    Seg& g = segs_.back();
+    if (g.stages.size() >= kSeg) return;
+    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool_, g.base + uint32_t(g.stages.size()));
+    g.stages.push_back(stage);
   }
   void collect(double* stage_ms) {
-    if (stages_.empty()) return;
-    std::vector<uint64_t> t(stages_.size());
-    vkGetQueryPoolResults(dev_, pool_, 0, uint32_t(t.size()), t.size() * 8, t.data(), 8,
-                          VK_QUERY_RESULT_64_BIT);  // submission already waited for
-    for (size_t i = 1; i < t.size(); ++i) {
-      if (stages_[i] < Compressor::kNumStages) {
-        stage_ms[stages_[i]] += double(t[i] - t[i - 1]) * double(period_ns_) * 1e-6;
+    for (const Seg& g : segs_) {
+      if (g.stages.empty()) continue;
+      std::vector<uint64_t> t(g.stages.size());
+      vkGetQueryPoolResults(dev_, pool_, g.base, uint32_t(t.size()), t.size() * 8, t.data(), 8,
+                            VK_QUERY_RESULT_64_BIT);  // submissions already waited for
+      for (size_t i = 1; i < t.size(); ++i) {
+        if (g.stages[i] < Compressor::kNumStages) {
+          stage_ms[g.stages[i]] += double(t[i] - t[i - 1]) * double(period_ns_) * 1e-6;
+        }
       }
     }
+    segs_.clear();
+    next_ = 0;
   }
 
  private:
+  struct Seg {
+    uint32_t base;
+    std::vector<uint32_t> stages;
+  };
   VkDevice dev_;
   uint32_t cap_;
   VkQueryPool pool_ = VK_NULL_HANDLE;
   float period_ns_ = 1.0f;
-  std::vector<uint32_t> stages_;
+  uint32_t next_ = 0;
+  std::vector<Seg> segs_;
 };
 
 const char* Compressor::stage_name(uint32_t s) {
@@ -674,8 +693,10 @@ struct Compressor::Impl {
     std::unique_ptr<StageProfiler> prof;
     double stage_ms[kNumStages] = {};
     uint32_t submissions = 0;
+    uint32_t queue_waits = 0;  // host waits for the queue depth (kQueueDepth)
     double gpu_ms = 0.0, max_submit_ms = 0.0;
     double abort_ms = 0.0;
+    double abort_hit = 0.0;  // slowest submission above abort_ms (sync() throws)
     double log_ms = 0.0;  // VBR_LOG_SUBMIT_MS: report slower submissions on stderr
     uint32_t last_stage = ~0u;
     // DP kernel selection (BatchStats::dp_*, Wave::dp_tiles / dp_tt)
@@ -685,6 +706,22 @@ struct Compressor::Impl {
   } wr;
   std::vector<CmdTape> tapes;
   std::vector<Slot*> rb_slots;  // slots whose readback must be invalidated after a submission
+  // Queued submissions: timeline value of the last one, of the last one the host synced with,
+  // of the last one that read up_h; the last stage recorded by each one not yet retired.
+  uint64_t last_q = 0, synced_q = 0, up_busy = 0;
+  bool submit_sync_each = false;  // VBR_SUBMIT_SYNC
+  // Queued submissions in flight at most (VBR_QUEUE_DEPTH). 2 = double buffering: the next
+  // command buffer is always queued behind the running one, so the GPU never idles between
+  // them, but the host blocks (without the GPU waiting) before queueing a third. Deeper queues
+  // were slower on the Radeon 8060S iGPU (2026-12-09, match-v5-new q11: depth 2 17.2 MB/s,
+  // 4 17.0, 16 16.2, unlimited 15.7, blocking 16.9; same clocks, lower GPU power).
+  static constexpr uint32_t kQueueDepth = 2;
+  uint32_t queue_depth = kQueueDepth;
+  struct InFlight {
+    uint64_t value;
+    uint32_t stage;
+  };
+  std::deque<InFlight> q_inflight;
 
   explicit Impl(Context& c)
       : ctx(c),
@@ -740,9 +777,18 @@ struct Compressor::Impl {
                   256u * (256u + 704u + kMaxDistAlphabet) + 3u * (258u + 26u) + 2u * (256u + 16u));
     if (const char* e = std::getenv("VBR_ABORT_SUBMIT_MS")) wr.abort_ms = std::atof(e);
     if (const char* e = std::getenv("VBR_LOG_SUBMIT_MS")) wr.log_ms = std::atof(e);
+    // VBR_SUBMIT_SYNC=1: the host waits after every submission (the behaviour before queued
+    // submissions; diagnostics / A/B only, never changes the output).
+    if (const char* e = std::getenv("VBR_SUBMIT_SYNC")) submit_sync_each = std::atoi(e) != 0;
+    // VBR_QUEUE_DEPTH=N: at most N queued submissions in flight (0 = Context::kMaxQueued).
+    if (const char* e = std::getenv("VBR_QUEUE_DEPTH")) queue_depth = uint32_t(std::atoi(e));
   }
 
   ~Impl() {
+    try {
+      drain();
+    } catch (...) {  // device lost: the Context's teardown waits for the device anyway
+    }
     for (auto& s : slots) free_slot(*s);
     for (Buffer* b : {&ctx_lut, &blen_tab, &wave_in, &wave_out, &up_h, &dl_h}) ctx.destroy_buffer(*b);
     for (Pipeline* p : {&p_score, &p_tokfix, &p_blockfin, &p_layout, &p_concat, &p_prep, &p_lit,
@@ -853,6 +899,7 @@ struct Compressor::Impl {
       const uint64_t after = (in_use > tt_scr.size ? in_use - tt_scr.size : 0) + bytes;
       if (after + headroom > budget) return false;
     }
+    sync();
     ctx.destroy_buffer(tt_scr);
     tt_scr = ctx.create_device_buffer(bytes);
     return true;
@@ -1140,6 +1187,7 @@ struct Compressor::Impl {
   // (e.g. slots sized for a 50 MB multi-block stream before a wave of smaller ones), the slots
   // beyond W are released and oversized slots / wave buffers are re-laid out for exactly z.
   void prepare(uint32_t W, const SlotSize& z, const Options& o) {
+    drain();  // (a wave that threw may have left queued work)
     const uint64_t budget = budget_bytes();
     const uint64_t headroom = std::max<uint64_t>(64ull << 20, budget / 16);
     const uint64_t lz = layout(nullptr, z);
@@ -1211,6 +1259,7 @@ struct Compressor::Impl {
 
   void ensure_host(Buffer& b, VkDeviceSize bytes, bool readback) {
     if (b.buffer != VK_NULL_HANDLE && b.size >= bytes) return;
+    sync();  // no queued submission may still use a buffer that is destroyed
     ctx.destroy_buffer(b);
     b = ctx.create_host_buffer(al(bytes), readback);
   }
@@ -1219,6 +1268,7 @@ struct Compressor::Impl {
 
   uint8_t* stage_upload(const Buffer& dst, VkDeviceSize dst_off, VkDeviceSize bytes) {
     if (dst_off + bytes > dst.size) throw std::logic_error("Compressor: staged upload out of range");
+    if (up_busy > synced_q) sync();  // a queued submission still reads up_h from offset 0
     const VkDeviceSize off = al(up_used);
     if (off + bytes > up_h.size) {
       Buffer nb = ctx.create_host_buffer(al(std::max(up_h.size * 2, off + bytes)), false);
@@ -1278,6 +1328,7 @@ struct Compressor::Impl {
   void grow(Slot& s, Buffer& b, const char* name, VkDeviceSize bytes) {
     bytes = std::max<VkDeviceSize>(al(bytes), kAlign);
     if (b.buffer != VK_NULL_HANDLE && b.size >= bytes) return;
+    sync();
     const bool listed = b.buffer != VK_NULL_HANDLE;
     ctx.destroy_buffer(b);
     b = ctx.create_device_buffer(bytes);
@@ -1295,37 +1346,79 @@ struct Compressor::Impl {
     if (wr.prof && st < kNumStages) wr.prof->stamp(cmd, st);
   }
 
+  // Queued submission (Context::submit_queued): no host wait. The staged uploads are copied at
+  // its start; its GPU time (timestamps) feeds the wave's submission statistics when it retires.
+  // The host waits only in sync(), right before it reads back.
   void submit(const std::function<void(VkCommandBuffer)>& rec) {
-    if (up_used != 0) vmaFlushAllocation(ctx.allocator(), up_h.allocation, 0, VK_WHOLE_SIZE);
-    const auto t = std::chrono::steady_clock::now();
-    wr.last_stage = ~0u;
-    ctx.submit_and_wait([&](VkCommandBuffer cmd) {
-      if (!pending.empty()) {
-        for (const Pending& p : pending) {
-          const VkBufferCopy r{up_h.offset + p.src_off, p.dst_off, p.size};
-          vkCmdCopyBuffer(cmd, up_h.buffer, p.dst, 1, &r);
-        }
-        Context::cmd_barrier(cmd);
+    if (wr.prof && wr.prof->full()) sync();
+    if (queue_depth != 0 && q_inflight.size() >= queue_depth) {
+      ctx.poll_queued();  // retire the finished ones first
+      if (q_inflight.size() >= queue_depth) {
+        // The GPU keeps running the newer queued submissions meanwhile.
+        ctx.wait_queued(q_inflight[q_inflight.size() - queue_depth].value);
+        ++wr.queue_waits;
       }
-      if (wr.prof) wr.prof->begin(cmd);
-      rec(cmd);
-      Context::cmd_host_read_barrier(cmd);
-    });
+    }
+    if (up_used != 0) vmaFlushAllocation(ctx.allocator(), up_h.allocation, 0, VK_WHOLE_SIZE);
+    wr.last_stage = ~0u;
+    uint32_t last_stage = ~0u;
+    const bool staged = !pending.empty();
+    const size_t nslots = rb_slots.size();
+    const uint64_t v = ctx.submit_queued(
+        [&](VkCommandBuffer cmd) {
+          if (staged) {
+            for (const Pending& p : pending) {
+              const VkBufferCopy r{up_h.offset + p.src_off, p.dst_off, p.size};
+              vkCmdCopyBuffer(cmd, up_h.buffer, p.dst, 1, &r);
+            }
+            Context::cmd_barrier(cmd);
+          }
+          if (wr.prof) wr.prof->begin(cmd);
+          rec(cmd);
+          last_stage = wr.last_stage;
+          Context::cmd_host_read_barrier(cmd);
+        },
+        [this, nslots](double ms) { on_retired(ms, nslots); });
     pending.clear();
     up_used = 0;
-    const double ms = ms_since(t);
+    if (staged) up_busy = v;  // up_h is read by this submission
+    last_q = v;
     ++wr.submissions;
+    q_inflight.push_back(InFlight{v, last_stage});
+    if (submit_sync_each) sync();
+  }
+  // A queued submission retired (in submission order): GPU execution time ms.
+  void on_retired(double ms, size_t nslots) {
+    const uint32_t st = q_inflight.empty() ? ~0u : q_inflight.front().stage;
+    if (!q_inflight.empty()) q_inflight.pop_front();
     wr.gpu_ms += ms;
     wr.max_submit_ms = std::max(wr.max_submit_ms, ms);
-    if (wr.prof) wr.prof->collect(wr.stage_ms);
-    for (Slot* s : rb_slots) vmaInvalidateAllocation(ctx.allocator(), s->rb.allocation, 0, VK_WHOLE_SIZE);
     if (wr.log_ms > 0 && ms > wr.log_ms) {
       std::fprintf(stderr, "vbrotli: submission %.1f ms (last stage: %s, %zu streams in the wave)\n", ms,
-                   stage_name(wr.last_stage), rb_slots.size());
+                   stage_name(st), nslots);
     }
-    if (wr.abort_ms > 0 && ms > wr.abort_ms) {
-      throw std::runtime_error("Compressor: a submission took " + std::to_string(ms) +
+    if (wr.abort_ms > 0 && ms > wr.abort_ms) wr.abort_hit = std::max(wr.abort_hit, ms);
+  }
+  // Host sync point: waits for every queued submission (no-op if none is outstanding), then
+  // makes the readbacks visible and collects the profile.
+  void sync() {
+    if (last_q > synced_q) {
+      ctx.wait_queued(last_q);
+      synced_q = last_q;
+      for (Slot* s : rb_slots) vmaInvalidateAllocation(ctx.allocator(), s->rb.allocation, 0, VK_WHOLE_SIZE);
+      if (wr.prof) wr.prof->collect(wr.stage_ms);
+    }
+    if (wr.abort_hit > 0) {
+      throw std::runtime_error("Compressor: a submission took " + std::to_string(wr.abort_hit) +
                                " ms (> VBR_ABORT_SUBMIT_MS)");
+    }
+  }
+  // Waits for every queued submission without the readback / abort handling of sync().
+  void drain() {
+    if (last_q > synced_q) {
+      ctx.wait_queued(last_q);
+      synced_q = last_q;
+      if (wr.prof) wr.prof->collect(wr.stage_ms);
     }
   }
 
@@ -1415,6 +1508,7 @@ struct Compressor::Impl {
         Context::replay(cmd, tp);
         stamp(cmd, st);
       });
+      sync();
       for (BlockSplitJob* j : act) j->finish_step();
       ++steps;
     }
@@ -1610,7 +1704,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
     wr.prof = std::move(prof);
     wr.abort_ms = abort_ms;
     wr.log_ms = log_ms;
-    if (o.profile && !wr.prof) wr.prof = std::make_unique<StageProfiler>(ctx, 4096);
+    if (o.profile && !wr.prof) wr.prof = std::make_unique<StageProfiler>(ctx, 32 * StageProfiler::kSeg);
     if (!o.profile) wr.prof.reset();
   }
   const uint64_t waits0 = ctx.sync_stats().waits;
@@ -1760,6 +1854,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
         const bool sorted = sc || s->nb == 1;
         if (sorted) {
           const double entry_ns = cand_entry_ns(mparams(*s).R);
+          sync();  // heavy counts of the index submission(s)
           const auto* hv = reinterpret_cast<const uint32_t*>(s->rbp(rb_heavy_off(std::max(s->nb, 1u))));
           const uint32_t T = MatchFinderWorkspace::kHeavyTile;
           uint32_t a = 0;
@@ -2009,6 +2104,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
         record_tail(cmd, A, o, false);
       });
     }
+    sync();  // ainfo of the tail submission
     for (Slot* s : A) {
       M5AInfo& a = s->a;
       std::memcpy(&a, s->rbp(kRbAInfo), sizeof(a));
@@ -2147,6 +2243,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
           });
           for (Slot* s : C) rb_copy(cmd, s->ctot, 0, *s, kRbCtot, VkDeviceSize(s->ntl) * 64 * 4);
         });
+        sync();
         std::vector<BlockSplitJob*> jobs;
         for (Slot* s : C) {
           const uint32_t* ct = reinterpret_cast<const uint32_t*>(s->rbp(kRbCtot));
@@ -2298,6 +2395,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
       for (Slot* s : A) rb_copy(cmd, s->tsres, 0, *s, kRbTsres, VkDeviceSize(s->plan.d.num_jobs) * sizeof(TreeSerResult));
       record_finalize(cmd, F, sc, zq);
     });
+    sync();
     // Error reports of this block.
     for (Slot* s : A) {
       const auto* tr = reinterpret_cast<const TreeSerResult*>(s->rbp(kRbTsres));
@@ -2308,6 +2406,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
       }
     }
   }
+  sync();  // (a wave of empty streams only has not synced yet)
   const double gpu_wall = wr.gpu_ms;
 
   // ---- read back: ONE download of every stream of the wave --------------------------------------
@@ -2396,6 +2495,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
     }
     wv.blocks = max_nb;
     wv.submissions = wr.submissions;
+    wv.round_trips = uint32_t(ctx.sync_stats().waits - waits0);
     wv.wall_ms = ms_since(t_wave);
     wv.max_submit_ms = wr.max_submit_ms;
     wv.dp_tiles = wr.round_tiles;
@@ -2414,6 +2514,7 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
     bstats->gpu_ms += gpu_wall;
     bstats->max_submit_ms = std::max(bstats->max_submit_ms, wr.max_submit_ms);
     bstats->submissions += wr.submissions;
+    bstats->queue_waits += wr.queue_waits;
     bstats->round_trips += uint32_t(ctx.sync_stats().waits - waits0);
     for (uint32_t k = 0; k < kNumStages; ++k) bstats->stage_ms[k] += wr.stage_ms[k];
   }

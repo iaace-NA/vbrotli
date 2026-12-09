@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -462,6 +463,51 @@ struct Context::Impl {
 
   void note_alloc() { sync.peak_bytes = std::max(sync.peak_bytes, memory_in_use_bytes); }
 
+  // Queued submissions (Context::submit_queued), oldest first. Query pair q of qts_pool
+  // (2 * kMaxQueued queries, created on first use) brackets each one.
+  struct Queued {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    uint64_t value = 0;
+    uint32_t q = 0;
+    std::chrono::steady_clock::time_point t0;
+    std::function<void(double)> done;
+  };
+  std::deque<Queued> queued;
+  uint64_t waited_value = 0;  // highest value wait_queued / submit_and_wait blocked for
+  VkQueryPool qts_pool = VK_NULL_HANDLE;
+  uint32_t qts_next = 0;
+
+  uint64_t completed_value() const {
+    uint64_t v = 0;
+    check(vkGetSemaphoreCounterValue(device, timeline, &v), "vkGetSemaphoreCounterValue");
+    return v;
+  }
+  // Retires the queued submissions whose value <= `reached` (in order).
+  void retire(uint64_t reached) {
+    while (!queued.empty() && queued.front().value <= reached) {
+      Queued e = std::move(queued.front());
+      queued.pop_front();
+      double ms = -1.0;
+      if (qts_pool != VK_NULL_HANDLE) {
+        uint64_t t[2] = {0, 0};
+        if (vkGetQueryPoolResults(device, qts_pool, e.q, 2, sizeof(t), t, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+          const uint64_t mask = ts_valid_bits >= 64 ? ~0ull : ((1ull << ts_valid_bits) - 1);
+          ms = double((t[1] - t[0]) & mask) * ts_period_ns * 1e-6;
+          if (timing) {
+            sync.gpu_ms += ms;
+            ++sync.timed_submissions;
+          }
+        }
+      }
+      if (ms < 0.0) {
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - e.t0).count();
+      }
+      vkFreeCommandBuffers(device, command_pool, 1, &e.cmd);
+      if (e.done) e.done(ms);
+    }
+  }
+
   // Blocks until the timeline reaches `value`; counted as one wait of the given kind.
   void wait_value(uint64_t value, uint64_t& kind, double& kind_ms) {
     VkSemaphoreWaitInfo wait{};
@@ -528,6 +574,11 @@ Context::~Context() {
     vkDestroyQueryPool(impl.device, impl.ts_pool, nullptr);
     impl.ts_pool = VK_NULL_HANDLE;
   }
+  if (impl.qts_pool != VK_NULL_HANDLE) {
+    vkDestroyQueryPool(impl.device, impl.qts_pool, nullptr);
+    impl.qts_pool = VK_NULL_HANDLE;
+  }
+  impl.queued.clear();  // command buffers go with the pool
   if (impl.timeline != VK_NULL_HANDLE) {
     vkDestroySemaphore(impl.device, impl.timeline, nullptr);
     impl.timeline = VK_NULL_HANDLE;
@@ -1193,10 +1244,106 @@ void Context::submit_and_wait(const std::function<void(VkCommandBuffer)>& record
   check(vkQueueSubmit2(impl.queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit2");
 
   impl.wait_value(value, impl.sync.submit_waits, impl.sync.submit_wait_ms);
+  impl.waited_value = value;
   impl.ts_collect(0, false);
+  impl.retire(value);
 
   vkFreeCommandBuffers(impl.device, impl.command_pool, 1, &cmd);
 }
+
+uint64_t Context::submit_queued(const std::function<void(VkCommandBuffer)>& record,
+                                std::function<void(double)> done) {
+  Impl& impl = *impl_;
+  if (!impl.queued.empty()) impl.retire(impl.completed_value());
+  if (impl.queued.size() >= kMaxQueued) {
+    const uint64_t oldest = impl.queued.front().value;
+    impl.wait_value(oldest, impl.sync.submit_waits, impl.sync.submit_wait_ms);
+    impl.retire(oldest);
+  }
+  if (impl.qts_pool == VK_NULL_HANDLE && impl.ts_valid_bits != 0) {
+    VkQueryPoolCreateInfo qi{};
+    qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qi.queryCount = 2 * kMaxQueued;
+    check(vkCreateQueryPool(impl.device, &qi, nullptr, &impl.qts_pool), "vkCreateQueryPool");
+  }
+  // Query pairs are handed out round-robin; at most kMaxQueued are in flight, so the pair is free.
+  const uint32_t q = 2 * (impl.qts_next++ % kMaxQueued);
+
+  VkCommandBufferAllocateInfo alloc_info{};
+  alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  alloc_info.commandPool = impl.command_pool;
+  alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  alloc_info.commandBufferCount = 1;
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  check(vkAllocateCommandBuffers(impl.device, &alloc_info, &cmd), "vkAllocateCommandBuffers");
+  VkCommandBufferBeginInfo begin_info{};
+  begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(vkBeginCommandBuffer(cmd, &begin_info), "vkBeginCommandBuffer");
+  if (impl.qts_pool != VK_NULL_HANDLE) vkCmdResetQueryPool(cmd, impl.qts_pool, q, 2);
+  {
+    // Earlier submissions' writes -> this command buffer (no host wait in between).
+    VkMemoryBarrier2 b{};
+    b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &dep);
+  }
+  if (impl.qts_pool != VK_NULL_HANDLE) {
+    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, impl.qts_pool, q);
+  }
+  record(cmd);
+  if (impl.qts_pool != VK_NULL_HANDLE) {
+    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, impl.qts_pool, q + 1);
+  }
+  check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+
+  const uint64_t value = ++impl.timeline_value;
+  VkSemaphoreSubmitInfo signal{};
+  signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+  signal.semaphore = impl.timeline;
+  signal.value = value;
+  VkCommandBufferSubmitInfo command{};
+  command.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+  command.commandBuffer = cmd;
+  VkSubmitInfo2 submit{};
+  submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+  submit.signalSemaphoreInfoCount = 1;
+  submit.pSignalSemaphoreInfos = &signal;
+  submit.commandBufferInfoCount = 1;
+  submit.pCommandBufferInfos = &command;
+  const VkResult r = vkQueueSubmit2(impl.queue, 1, &submit, VK_NULL_HANDLE);
+  if (r != VK_SUCCESS) {
+    vkFreeCommandBuffers(impl.device, impl.command_pool, 1, &cmd);
+    check(r, "vkQueueSubmit2");
+  }
+  impl.queued.push_back(Impl::Queued{cmd, value, q, std::chrono::steady_clock::now(), std::move(done)});
+  return value;
+}
+
+void Context::wait_queued(uint64_t value) {
+  Impl& impl = *impl_;
+  // Counted whenever the host synchronizes with work it has not waited for yet (even if the GPU
+  // already finished it), so the count does not depend on timing.
+  if (value > impl.waited_value) {
+    impl.wait_value(value, impl.sync.submit_waits, impl.sync.submit_wait_ms);
+    impl.waited_value = value;
+  }
+  impl.retire(impl.completed_value());
+}
+
+void Context::poll_queued() {
+  if (!impl_->queued.empty()) impl_->retire(impl_->completed_value());
+}
+
+uint32_t Context::queued_in_flight() const { return uint32_t(impl_->queued.size()); }
 
 namespace {
 thread_local CmdTape* t_capture = nullptr;

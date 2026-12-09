@@ -4,6 +4,11 @@
 //
 // Everything after the input upload runs on the GPU; the CPU orchestrates (a few submissions
 // per meta-block, see below), sizes buffers and reads back small per-block summaries.
+// Submissions are queued (Context::submit_queued, timeline semaphore; each command buffer stays
+// short so the GPU can switch between them): the host waits only where it reads back (the index's
+// heavy counts when candidate ranges are cut by them, the analysis info after the tail, each
+// block-split / cluster step, the context totals, the tree-serializer results and the finished
+// streams' summaries after phase C, the output download).
 //
 //   once   MatchFinder index over the whole input (radix-sorted 4-byte buckets)
 //          [self-contained: per meta-block index instead, so no reference leaves the block]
@@ -209,7 +214,7 @@ class Compressor {
 
   struct Stats {
     double upload_ms = 0.0;
-    double gpu_ms = 0.0;       // submissions (wall clock, incl. host recording)
+    double gpu_ms = 0.0;       // GPU execution time of the compute submissions (timestamps)
     double download_ms = 0.0;
     double total_ms = 0.0;     // whole compress() call
     uint32_t blocks = 0;
@@ -247,10 +252,14 @@ class Compressor {
     double download_ms = 0.0;   // per wave: the one output-download submission + unpacking
     uint64_t upload_bytes = 0;  // packed wave inputs
     uint64_t download_bytes = 0;
-    double gpu_ms = 0.0;        // wall clock of all compute submissions (incl. waits)
-    double max_submit_ms = 0.0; // longest single submission (wall clock incl. wait)
-    uint32_t submissions = 0;   // compute submissions (each one host round trip)
-    uint32_t round_trips = 0;   // host waits on the GPU = submissions + output downloads
+    double gpu_ms = 0.0;        // GPU execution time of all compute submissions (timestamps)
+    double max_submit_ms = 0.0; // longest single compute submission (GPU timestamps; command
+                                // buffers are queued, several per host round trip)
+    uint32_t submissions = 0;   // compute submissions (command buffers)
+    uint32_t round_trips = 0;   // host waits on the GPU (readback sync points + output downloads
+                                // + queue_waits)
+    uint32_t queue_waits = 0;   // of those: waits for the submission queue depth (the GPU keeps
+                                // running the queued command buffer meanwhile)
     uint32_t split_steps = 0;   // block-split lock-step submissions (all jobs of a wave together)
     uint32_t cluster_steps = 0; // context-map clustering lock-step submissions
     double stage_ms[kNumStages] = {};  // GPU timestamps per stage (Options::profile)
@@ -264,6 +273,7 @@ class Compressor {
       uint32_t blocks = 0;     // meta-block rounds (max blocks per stream)
       uint64_t bytes = 0;
       uint32_t submissions = 0;
+      uint32_t round_trips = 0;  // host waits of the wave (its output download included)
       double wall_ms = 0.0;
       double max_submit_ms = 0.0;
       uint32_t dp_tiles = 0;  // largest meta-block round's DP tiles (tiles in flight)
