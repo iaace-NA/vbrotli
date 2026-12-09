@@ -117,6 +117,10 @@ struct DeviceInfo {
   uint32_t max_compute_workgroup_invocations = 0;
   uint32_t max_compute_shared_memory = 0;
   bool shared_int64_atomics = false;  // shaderSharedInt64Atomics (enabled when supported)
+  // VK_KHR_shader_clock shaderDeviceClock: enabled only when VBR_SHADER_CLOCK=1 is set and the
+  // device supports it (diagnostic shader clocks, e.g. the zopfli_dp "prof" variant).
+  bool shader_device_clock = false;
+  bool shader_subgroup_clock = false;  // (same condition) shaderSubgroupClock
   // Total device-local memory; clamped to the VBR_MAX_VRAM_MB cap when a cap is set.
   VkDeviceSize device_local_bytes = 0;
 };

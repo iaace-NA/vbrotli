@@ -48,7 +48,13 @@ struct Options {
   std::vector<uint32_t> bench_mib = {16, 64};
   int iters = 3;
   bool check = true;         // --no-check: benchmark only (no synthetic / per-file checks)
-  bool prof = false;         // DP phase clocks (zopfli_dp.spv built with -DVBR_ZP_PROF)
+  uint32_t prof = 0;         // DP phase clocks (ZopfliVariant::prof: 1 realtime, 2 cycles)
+  // DP configuration (defaults: the original test setup; production q10 = --K 4 --maxz10 64
+  // --smask10 0, q11 = --R 512 --maxz11 150 --smask11 0xFFFFFFFF)
+  uint32_t K = 8;
+  uint32_t maxz[2] = {VBR_ZP_MAXZ_Q10, VBR_ZP_MAXZ_Q11};
+  uint32_t smask[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+  uint32_t fast = 0;         // ZopfliVariant::fast (M7 Phase D Track 1 kernels)
 };
 
 struct Result {
@@ -64,11 +70,18 @@ struct Times {
 
 class Runner {
  public:
-  Runner(Context& c, uint32_t max_n, uint32_t seg, uint32_t R)
+  Runner(Context& c, uint32_t max_n, uint32_t seg, const Options& o)
       : ctx(c), mf(c), dm(c, tables()), zp(c, max_n), ce(c, ZopfliParser::token_cap(max_n)),
         max_n(max_n), seg(seg) {
-    mp.K = 8;
-    mp.R = R;
+    mp.K = o.K;
+    mp.R = o.R;
+    maxz[0] = o.maxz[0];
+    maxz[1] = o.maxz[1];
+    smask[0] = o.smask[0];
+    smask[1] = o.smask[1];
+    var.fast = o.fast;
+    var.prof = o.prof;
+    zp.prepare_variant(var);
     data = c.create_device_buffer(VkDeviceSize(max_n) + 16);
     c.fill_zero(data);
     const uint32_t seg_pos = std::min(max_n, seg + VBR_ZP_WARM);
@@ -119,7 +132,8 @@ class Runner {
     zref::Params p;
     p.K = mp.K;
     p.window = mp.window;
-    p.max_zopfli_len = passes == 2 ? VBR_ZP_MAXZ_Q11 : VBR_ZP_MAXZ_Q10;
+    p.max_zopfli_len = maxz[passes - 1];
+    p.short_mask = smask[passes - 1];
     p.region_tiles = region_tiles;
     std::vector<MatchCandidate> dc, hc;
     std::vector<U2> cmain, cwarm;
@@ -208,7 +222,7 @@ class Runner {
 
   // GPU-only timed run (candidates recomputed per segment and pass, as in parse()); one
   // submission per stage / segment (keeps every submission well under the GPU job timeout).
-  Times bench(uint32_t n, int passes, double* prof = nullptr) {
+  Times bench(uint32_t n, int passes, uint64_t* prof = nullptr) {
     const uint32_t nt = ZopfliParser::tiles(n), seg_tiles = seg / VBR_ZP_TILE;
     test::GpuTimer tm(ctx, 3);
     auto timed = [&](const std::function<void(VkCommandBuffer)>& f0,
@@ -225,7 +239,9 @@ class Runner {
       t1 += tm.ms(1, 2);
     };
     zref::Params p;
-    p.max_zopfli_len = passes == 2 ? VBR_ZP_MAXZ_Q11 : VBR_ZP_MAXZ_Q10;
+    p.max_zopfli_len = maxz[passes - 1];
+    p.short_mask = smask[passes - 1];
+    if (prof) zp.reset_prof();
     Times t;
     double dummy = 0;
     timed(
@@ -246,24 +262,10 @@ class Runner {
                                    mcounts.address);
             },
             [&](VkCommandBuffer cmd) {
-              ZopfliDpArgs da = dp_args(n, p, cb, cend, t0, t1, pass == 2);
-              if (prof) da.region_tiles |= 0x80000000u;
-              zp.record_dp(cmd, da);
+              zp.record_dp(cmd, dp_args(n, p, cb, cend, t0, t1, pass == 2));
             },
             t.cands, t.dp);
-        if (prof) {
-          std::vector<U2> gm(n);
-          ctx.download(zp.main_buf(), gm.data(), VkDeviceSize(n) * 8);
-          for (uint32_t t = t0; t < t1; ++t) {
-            for (uint32_t k = 0; k < 11 && t * VBR_ZP_TILE + k < n; ++k) {
-              const U2 v = gm[t * VBR_ZP_TILE + k];
-              prof[k] += double(v.x) + 4294967296.0 * double(v.y);
-            }
-            prof[11] += 1;
-          }
-        }
       }
-      if (prof) continue;  // main holds the clocks: no finish (pass 2 keeps the costs buffer)
       const bool hist = pass == 1 && passes == 2;
       timed([&](VkCommandBuffer cmd) { zp.record_finish(cmd, finish_args(n, p.region_tiles, hist)); },
             [&](VkCommandBuffer cmd) {
@@ -271,6 +273,7 @@ class Runner {
             },
             t.finish, t.costs);
     }
+    if (prof) zp.read_prof(prof);
     return t;
   }
 
@@ -292,6 +295,8 @@ class Runner {
     a.tile_end = t1;
     a.window = mp.window;
     a.max_zopfli_len = p.max_zopfli_len;
+    a.short_mask = p.short_mask;
+    a.variant = var;
     a.region_tiles = p.region_tiles;
     a.use_costs = use_costs;
     a.data = data.address;
@@ -378,6 +383,8 @@ class Runner {
   ZopfliParser zp;
   CmdEncoder ce;
   MatchFindParams mp;
+  uint32_t maxz[2] = {}, smask[2] = {};
+  ZopfliVariant var;
   uint32_t max_n, seg;
   Buffer data, cands, mcounts, dcands, tokens, lits, counts, ce_out, ce_meta, ce_scratch, ce_state;
 };
@@ -385,6 +392,42 @@ class Runner {
 }  // namespace
 
 namespace {
+
+// ZopfliParser::read_prof sums (all iterations): realtime ticks per 4-node chunk per chunk node
+// (mean over the node's subgroups) and the slot's share of the subgroup DP time.
+void print_prof(int q, const uint64_t* b) {
+  const uint64_t S = b[0];
+  if (S == 0 || S > 512) return;
+  const uint32_t waves = uint32_t(512 / S);
+  const double chunks = double(b[1 + 15]);
+  if (chunks <= 0) return;
+  static const char* nm[15] = {"setup", "X1", "B1wait", "X2ring", "probes", "short23", "B2wait",
+                               "scan", "A", "B3wait", "B", "BBwait", "C", "B4wait", "out"};
+  double tot = 0;
+  for (uint32_t w = 0; w < waves && w < 64; ++w) {
+    for (int k = 0; k < 15; ++k) tot += double(b[1 + 16 * w + k]);
+  }
+  std::printf("  prof q%d: subgroup %llu, %.0f chunks, %.1f ticks/chunk | ticks/chunk node0/1/2/3 (share):",
+              q, (unsigned long long)S, chunks, tot / waves / chunks);
+  for (int k = 0; k < 15; ++k) {
+    double nodev[4] = {}, all = 0;
+    uint32_t cnt[4] = {};
+    for (uint32_t w = 0; w < waves && w < 64; ++w) {
+      const uint32_t qq = uint32_t(w * S / 128);
+      const double v = double(b[1 + 16 * w + k]);
+      if (qq < 4) {
+        nodev[qq] += v;
+        ++cnt[qq];
+      }
+      all += v;
+    }
+    if (all == 0) continue;
+    std::printf(" %s=", nm[k]);
+    for (int qq = 0; qq < 4; ++qq) std::printf("%s%.1f", qq ? "/" : "", cnt[qq] ? nodev[qq] / cnt[qq] / chunks : 0.0);
+    std::printf("(%.1f%%)", 100.0 * all / tot);
+  }
+  std::printf("\n");
+}
 
 std::vector<uint8_t> read_file(const std::filesystem::path& f, uint64_t cap) {
   std::ifstream is(f, std::ios::binary);
@@ -514,7 +557,17 @@ int main(int argc, char** argv) {
     else if (a == "--silesia-cap") o.silesia_cap = std::strtoull(next(), nullptr, 0);
     else if (a == "--no-silesia") o.silesia = false;
     else if (a == "--dir") o.dir = next();
-    else if (a == "--prof") o.prof = true;
+    else if (a == "--prof" || a == "--profc") {
+      o.prof = a == "--prof" ? 1 : 2;
+      setenv("VBR_SHADER_CLOCK", "1", 1);  // shaderDeviceClock for the DP clocks
+    }
+    else if (a == "--K") o.K = uint32_t(std::atoi(next()));
+    else if (a == "--maxz10") o.maxz[0] = uint32_t(std::atoi(next()));
+    else if (a == "--maxz11") o.maxz[1] = uint32_t(std::atoi(next()));
+    else if (a == "--smask10") o.smask[0] = uint32_t(std::strtoul(next(), nullptr, 0));
+    else if (a == "--smask11") o.smask[1] = uint32_t(std::strtoul(next(), nullptr, 0));
+    else if (a == "--fast") o.fast = uint32_t(std::strtoul(next(), nullptr, 0));
+    else if (a == "--no-int64") setenv("VBR_ZP_NO_INT64", "1", 1);  // portable zopfli_dp
     else if (a == "--no-check") o.check = false;
     else if (a == "--only") o.only = next();
     else if (a == "-v") o.verbose = g_verbose = true;
@@ -551,15 +604,22 @@ int main(int argc, char** argv) {
   }
   try {
     std::vector<std::filesystem::path> files;
-    const std::filesystem::path sdir(o.dir);
-    if (o.silesia && std::filesystem::is_directory(sdir)) {
-      for (auto& e : std::filesystem::directory_iterator(sdir)) {
-        if (e.is_regular_file() && (o.only.empty() || e.path().filename() == o.only)) {
-          files.push_back(e.path());
+    // --dir: a directory or a comma-separated list of directories / files
+    for (size_t p0 = 0; o.silesia && p0 < o.dir.size();) {
+      const size_t p1 = std::min(o.dir.find(',', p0), o.dir.size());
+      const std::filesystem::path sdir(o.dir.substr(p0, p1 - p0));
+      p0 = p1 + 1;
+      if (std::filesystem::is_regular_file(sdir)) {
+        files.push_back(sdir);
+      } else if (std::filesystem::is_directory(sdir)) {
+        for (auto& e : std::filesystem::directory_iterator(sdir)) {
+          if (e.is_regular_file() && (o.only.empty() || e.path().filename() == o.only)) {
+            files.push_back(e.path());
+          }
         }
       }
-      std::sort(files.begin(), files.end());
     }
+    std::sort(files.begin(), files.end());
     uint64_t max_n = 2u << 20;
     for (auto& f : files) {
       uint64_t s = std::filesystem::file_size(f);
@@ -567,7 +627,9 @@ int main(int argc, char** argv) {
       max_n = std::max(max_n, s);
     }
     for (uint32_t m : o.bench_mib) max_n = std::max<uint64_t>(max_n, uint64_t(m) << 20);
-    Runner r(*ctx, uint32_t(max_n), (o.seg_kib / 4) * 4096, o.R);
+    Runner r(*ctx, uint32_t(max_n), (o.seg_kib / 4) * 4096, o);
+    std::printf("DP config: K %u R %u maxz q10/q11 %u/%u short_mask q10/q11 %08x/%08x fast %u prof %d\n",
+                o.K, o.R, o.maxz[0], o.maxz[1], o.smask[0], o.smask[1], o.fast, int(o.prof));
 
     std::printf("synthetic inputs (GPU vs CPU every stage, expansion, CmdEncoder):\n");
     const size_t sizes[] = {0, 1, 5, 4095, 4096, 4097, 4352, 8205, 70001, 300000, 1u << 20};
@@ -684,10 +746,9 @@ int main(int argc, char** argv) {
       for (int passes = 1; passes <= 2; ++passes) {
         Times best;
         double best_total = 1e30;
-        double prof[12] = {};
-        if (o.prof) r.parse(in, 2, false, nullptr);  // leaves this input's pass-2 cost tables
+        std::vector<uint64_t> prof(ZopfliParser::kZpProfWords, 0);
         for (int it = 0; it < o.iters; ++it) {
-          const Times t = r.bench(n, passes, o.prof ? prof : nullptr);
+          const Times t = r.bench(n, passes, o.prof ? prof.data() : nullptr);
           const double tot = t.index + t.cands + t.dp + t.finish + t.costs;
           if (tot < best_total) {
             best_total = tot;
@@ -699,15 +760,7 @@ int main(int argc, char** argv) {
                     "finish %.1f ms, costs %.2f ms | parse %.1f MB/s, end-to-end %.1f MB/s\n",
                     mib, passes == 1 ? 10 : 11, best.index, best.cands, best.dp, best.finish,
                     best.costs, n / 1e3 / parse_ms, n / 1e3 / best_total);
-        if (o.prof && prof[11] > 0) {
-          double tot = 0;
-          for (int k = 0; k < 11; ++k) tot += prof[k];
-          static const char* nm[] = {"setup", "X1", "X2res", "probes0", "B2wait", "ecount", "Aown", "Await", "B", "C", "out"};
-          std::printf("  prof q%d (%.0f tiles): ticks/tile %.0f |", passes == 1 ? 10 : 11, prof[11],
-                      tot / prof[11]);
-          for (int k = 0; k < 11; ++k) std::printf(" %s %.1f%%", nm[k], 100.0 * prof[k] / tot);
-          std::printf("\n");
-        }
+        if (o.prof) print_prof(passes == 1 ? 10 : 11, prof.data());
       }
     }
   } catch (const std::exception& e) {
