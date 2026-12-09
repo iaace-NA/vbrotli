@@ -113,8 +113,15 @@ foreach(_geo "2048;128" "4096;128" "8192;128" "16384;128")
   endif()
   foreach(_l 1 4 8)
     math(EXPR _tpw "32 / ${_l}")
+    # zopfli_dp_tt_l8 (default geometry) is the DP kernel of the automatic tiles-in-flight
+    # selector (Compressor::Options::zopfli_tt auto): a production shader, installed / embedded.
+    set(_reg)
+    if(_t EQUAL 2048 AND _l EQUAL 8)
+      set(_reg REGISTER)
+    endif()
     vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/zopfli_dp_tt.comp
-                           NAME zopfli_dp_tt_l${_l}${_gs} DEFINES ${_defs} -DTT_LPT=${_l} -DTT_TPW=${_tpw})
+                           NAME zopfli_dp_tt_l${_l}${_gs} ${_reg}
+                           DEFINES ${_defs} -DTT_LPT=${_l} -DTT_TPW=${_tpw})
   endforeach()
 endforeach()
 foreach(_s zp_ctxlit zp_ctxcost)

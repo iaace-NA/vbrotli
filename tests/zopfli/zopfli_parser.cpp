@@ -71,6 +71,22 @@ bool ZopfliParser::fast_subgroup_ok() const {
   return i.subgroup_size >= 8 && i.subgroup_size <= 128 && i.min_subgroup_size >= 8 && i.max_subgroup_size <= 128;
 }
 
+namespace {
+// requiredSubgroupSize of the zopfli_dp_tt pipelines: one wave32 per workgroup where the device
+// can run 32-wide subgroups among several sizes (RDNA wave32 / wave64); 0 = the device default.
+uint32_t tt_required_subgroup(const DeviceInfo& ci) {
+  return (ci.min_subgroup_size <= 32 && ci.max_subgroup_size >= 32 &&
+          ci.max_subgroup_size != ci.min_subgroup_size) ? 32u : 0u;
+}
+}  // namespace
+
+bool ZopfliParser::tt_subgroup_ok(uint32_t lanes) const {
+  const DeviceInfo& ci = ctx_->info();
+  const uint32_t req = tt_required_subgroup(ci);
+  const uint32_t sg = req != 0 ? req : ci.subgroup_size;
+  return lanes >= 1 && lanes <= sg && sg <= 32 && 32 % sg == 0;
+}
+
 const ZopfliParser::VariantPipes* ZopfliParser::find_variant(const ZopfliVariant& v) const {
   for (const VariantPipes& p : variants_) {
     if (p.v == v) return &p;
@@ -114,12 +130,9 @@ void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
   // the DP variant of the same flavour as the production DP (zopfli_dp_i64* / zopfli_dp*)
   const std::string dp = v.tt != 0 ? "zopfli_dp" : (dp_int64_ ? "zopfli_dp_i64" : "zopfli_dp");
   if (v.tt != 0) {
-    // one wave32 per workgroup where the device can run 32-wide subgroups (RDNA); else default
-    const DeviceInfo& ci = ctx.info();
-    const uint32_t req = (ci.min_subgroup_size <= 32 && ci.max_subgroup_size >= 32 &&
-                          ci.max_subgroup_size != ci.min_subgroup_size) ? 32u : 0u;
-    if (v.tt > (req != 0 ? req : ci.subgroup_size)) {
-      throw std::invalid_argument("ZopfliParser: tt lanes exceed the subgroup size");
+    const uint32_t req = tt_required_subgroup(ctx.info());
+    if (!tt_subgroup_ok(v.tt)) {
+      throw std::invalid_argument("ZopfliParser: tt lanes need a subgroup of lanes..32 threads");
     }
     p.dp = ctx.create_compute_pipeline(shader_path(dp + v.dp_suffix() + ".spv"),
                                        sizeof(ZopfliDpTtPush), {}, req);

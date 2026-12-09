@@ -190,6 +190,10 @@ class ZopfliParser {
   bool dp_int64() const { return dp_int64_; }
   // The device runs the subgroup fast variants (kZpFastSgProbe / kZpFastUni): subgroup sizes 8..128.
   bool fast_subgroup_ok() const;
+  // The device runs zopfli_dp_tt with `lanes` lanes per tile: its subgroup of the 32-thread
+  // workgroup (32 via requiredSubgroupSize where the device has a range, else the subgroup
+  // size) holds whole tiles (lanes <= subgroup size <= 32).
+  bool tt_subgroup_ok(uint32_t lanes) const;
 
   void record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a) const { record_dp(cmd, a, ws_); }
   void record_finish(VkCommandBuffer cmd, const ZopfliFinishArgs& a) const {
