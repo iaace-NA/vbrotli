@@ -29,6 +29,13 @@ struct ZopfliDpTtPush {
   uint64_t scratch;
 };
 static_assert(sizeof(ZopfliDpTtPush) == 104);
+// ... of its long-match interior skipping variant (TT_SKIP).
+struct ZopfliDpTtSkipPush {
+  ZopfliDpTtPush tt;
+  uint32_t skip_len;
+  uint32_t pad;
+};
+static_assert(sizeof(ZopfliDpTtSkipPush) == 112);
 // ... of the "prof" variant.
 struct ZopfliDpProfPush {
   ZopfliDpPush base;
@@ -52,7 +59,8 @@ std::string ZopfliVariant::geo_suffix() const {
 }
 
 std::string ZopfliVariant::dp_suffix() const {
-  if (tt != 0) return "_tt_l" + std::to_string(tt) + geo_suffix();
+  if (tt != 0) return "_tt_l" + std::to_string(tt) + (skip != 0 ? "_sk" : "") + (nokey ? "_nk" : "") +
+                       geo_suffix();
   std::string s = geo_suffix();
   if (ncache != 0) s += "_nc" + std::to_string(ncache);
   if (counters) s += "_dbg";
@@ -108,7 +116,8 @@ void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
   if (v.warm > v.tile || v.tile + v.warm > max_domain || v.tile % 4 != 0 || v.warm % 4 != 0 ||
       (v.counters && v.litpos) ||
       (v.tt != 0 && ((v.tt != 1 && v.tt != 4 && v.tt != 8) || v.ncache != 0 || v.counters || v.litpos ||
-                     v.fast != 0 || v.prof != 0))) {
+                     v.fast != 0 || v.prof != 0)) ||
+      ((v.skip != 0 || v.nokey) && v.tt != 8)) {
     throw std::invalid_argument("ZopfliParser: unsupported variant geometry");
   }
   if ((v.fast != 0 || v.prof) &&
@@ -135,7 +144,8 @@ void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
       throw std::invalid_argument("ZopfliParser: tt lanes need a subgroup of lanes..32 threads");
     }
     p.dp = ctx.create_compute_pipeline(shader_path(dp + v.dp_suffix() + ".spv"),
-                                       sizeof(ZopfliDpTtPush), {}, req);
+                                       v.skip != 0 ? sizeof(ZopfliDpTtSkipPush) : sizeof(ZopfliDpTtPush),
+                                       {}, req);
     if (max_n_ > 0) {
       // own scratch for dispatches of up to 4 MiB of tiles (test_zopfli segments)
       const VkDeviceSize need = tt_scratch_bytes(tiles(std::min(max_n_, 4u << 20), v.tile), v);
@@ -344,6 +354,12 @@ void ZopfliParser::record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a,
     }
     grid((tend - a.tile_begin + tpw - 1) / tpw, gx, gy);
     const ZopfliDpTtPush tp{pc, scr};
+    if (a.variant.skip != 0) {
+      const ZopfliDpTtSkipPush sp{tp, a.variant.skip, a.variant.skip_mode};
+      Context::cmd_dispatch(cmd, vp->dp, &sp, gx, gy);
+      Context::cmd_barrier(cmd);
+      return;
+    }
     Context::cmd_dispatch(cmd, vp->dp, &tp, gx, gy);
     Context::cmd_barrier(cmd);
     return;

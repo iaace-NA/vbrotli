@@ -66,14 +66,21 @@ struct ZopfliVariant {
   uint32_t fast = 0;    // ZopfliFast mask
   uint32_t prof = 0;    // 1 realtime clock ("_prof"), 2 subgroup cycle clock ("_profc")
   uint32_t tt = 0;      // lanes per tile of the tile-per-subgroup DP (1, 4, 8); 0 = zopfli_dp
+  // tt == 8 only (M7 Phase D stage C, NOT bit-exact): long-match interior skipping from this
+  // match length (zopfli_dp_tt_l8_sk*: nodes inside a match of length >= skip relax no edges)
+  uint32_t skip = 0;
+  uint32_t skip_mode = 0;  // 0 full interior skip, 1 light (interior keeps candidates' longest edges)
+  bool nokey = false;  // tt == 8 only (stage C, NOT bit-exact): cost-only relaxations ("_nk")
   bool is_default() const {
     return tile == VBR_ZP_TILE && warm == VBR_ZP_WARM && ncache == 0 && !counters && !litpos &&
-           fast == 0 && !prof && tt == 0;
+           fast == 0 && !prof && tt == 0 && skip == 0 && !nokey;
   }
   bool same_geometry_as_default() const { return tile == VBR_ZP_TILE && warm == VBR_ZP_WARM; }
   bool operator==(const ZopfliVariant& o) const {
     return tile == o.tile && warm == o.warm && ncache == o.ncache && counters == o.counters &&
-           litpos == o.litpos && fast == o.fast && prof == o.prof && tt == o.tt;
+           litpos == o.litpos && fast == o.fast && prof == o.prof && tt == o.tt && skip == o.skip &&
+           skip_mode == o.skip_mode &&
+           nokey == o.nokey;
   }
   // zopfli_dp_tt: tiles per workgroup (= 32 threads / tt lanes).
   uint32_t tt_tiles_per_group() const { return tt == 0 ? 0 : 32 / tt; }

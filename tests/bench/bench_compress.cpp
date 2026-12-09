@@ -71,6 +71,7 @@
 //            max_zopfli_len,
 //            zopfli_passes, zopfli_region_tiles, zopfli_tile, zopfli_warm, zopfli_ncache, zopfli_counters,
 //            zopfli_tt (0 off, 1 / 4 / 8 forced lanes; default auto), zopfli_tt_wave, zopfli_tt_min_tiles,
+//            zopfli_tt_skip (stage C long-match interior skipping, not bit-exact), zopfli_tt_inflight,
 //            zopfli_dp_fast (M7 Phase D ZopfliFast mask), zopfli_prof (DP clocks, VBR_SHADER_CLOCK=1;
 //            "[zpprof ...]" line),
 //            zopfli_litctx, zopfli_litctx_alpha,
@@ -907,6 +908,10 @@ void apply_copts(const Opts& o, vbr::Compressor::Options& co) {
     else if (k == "zopfli_tt") co.zopfli_tt = u;
     else if (k == "zopfli_tt_wave") co.zopfli_tt_wave = u;
     else if (k == "zopfli_tt_min_tiles") co.zopfli_tt_min_tiles = u;
+    else if (k == "zopfli_tt_skip") co.zopfli_tt_skip = u;
+    else if (k == "zopfli_tt_skip_mode") co.zopfli_tt_skip_mode = u;
+    else if (k == "zopfli_tt_nokey") co.zopfli_tt_nokey = u != 0;
+    else if (k == "zopfli_tt_inflight") co.zopfli_tt_inflight = u;
     else if (k == "zopfli_dp_fast") co.zopfli_dp_fast = u;
     else if (k == "zopfli_prof") co.zopfli_prof = u;
     else if (k == "zopfli_litctx") co.zopfli_litctx = u;

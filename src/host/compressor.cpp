@@ -506,6 +506,11 @@ ZopfliVariant zp_variant(const Compressor::Options& o, bool fast_ok = false) {
   v.counters = o.zopfli_counters;
   // a forced zopfli_dp_tt (the automatic one is chosen per DP round: Impl::dp_plan)
   v.tt = o.zopfli_tt != Compressor::Options::kZopfliTtAuto ? o.zopfli_tt : 0;
+  if (v.tt == 8) {
+    v.skip = o.zopfli_tt_skip;
+    v.skip_mode = o.zopfli_tt_skip_mode;
+    v.nokey = o.zopfli_tt_nokey;
+  }
   if (o.zopfli_dp_fast == Compressor::Options::kZopfliDpFastAuto) {
     const bool eligible = fast_ok && v.same_geometry_as_default() && v.ncache == 0 && !v.counters &&
                           o.zopfli_litctx == 0 && v.tt == 0;
@@ -807,6 +812,9 @@ struct Compressor::Impl {
     v.fast = 0;
     v.prof = 0;
     v.tt = lanes;
+    v.skip = lanes == 8 ? o.zopfli_tt_skip : 0;
+    v.skip_mode = v.skip != 0 ? o.zopfli_tt_skip_mode : 0;
+    v.nokey = lanes == 8 && o.zopfli_tt_nokey;
     return v;
   }
   static uint32_t tt_min_tiles(const Options& o) {
@@ -822,10 +830,13 @@ struct Compressor::Impl {
   }
   // Auto wave size (Options::wave_size 0): with zopfli_dp_tt selectable, the streams per wave
   // that reach kTtTilesInFlight DP tiles per round (see compress_batch); else kDefaultWave.
+  static uint32_t tt_inflight(const Options& o) {
+    return o.zopfli_tt_inflight != 0 ? o.zopfli_tt_inflight : kTtTilesInFlight;
+  }
   bool auto_wave(const Options& o) const { return o.wave_size == 0 && tt_lanes(o) != 0; }
   uint32_t auto_wave_for(uint32_t n, const Options& o) const {
     const uint32_t t = std::max(round_tiles_of(n, o), 1u);
-    return std::clamp<uint32_t>(kTtTilesInFlight / t, 1, kMaxAutoWave);
+    return std::clamp<uint32_t>(tt_inflight(o) / t, 1, kMaxAutoWave);
   }
   // Grows the zopfli_dp_tt scratch to `bytes` if the device memory budget allows (forced: always
   // tries). False = it does not fit (the caller runs zopfli_dp).
@@ -2457,7 +2468,7 @@ std::vector<std::vector<uint8_t>> Compressor::compress_batch(
       uint64_t tiles = Impl::round_tiles_of(uint32_t(inputs[order[i]].size()), o);
       while (j + 1 < order.size() && j + 1 < i + kMaxAutoWave && multi(order[j + 1]) == multi(order[i])) {
         const uint32_t t = Impl::round_tiles_of(uint32_t(inputs[order[j + 1]].size()), o);
-        if (tiles + t > kTtTilesInFlight) break;
+        if (tiles + t > Impl::tt_inflight(o)) break;
         tiles += t;
         ++j;
       }

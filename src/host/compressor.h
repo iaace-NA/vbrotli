@@ -161,6 +161,15 @@ class Compressor {
     uint32_t zopfli_tt = kZopfliTtAuto;
     uint32_t zopfli_tt_wave = 0;
     uint32_t zopfli_tt_min_tiles = 0;
+    // M7 Phase D stage C (opt-in, NOT bit-exact; default off): zopfli_tt_skip = long-match
+    // interior skipping in zopfli_dp_tt (8 lanes) from this match length (0 = off): nodes inside a
+    // match of length >= zopfli_tt_skip found at a fully evaluated node relax no out-edges (rounds
+    // that run zopfli_dp are unaffected, so the bytes then depend on the kernel selection).
+    // zopfli_tt_inflight = the auto-W target of DP tiles per meta-block round (0 = kTtTilesInFlight).
+    uint32_t zopfli_tt_skip = 0;
+    uint32_t zopfli_tt_skip_mode = 0;  // 0 full, 1 light: interior nodes keep their candidates' longest edges
+    bool zopfli_tt_nokey = false;  // zopfli_dp_tt (8 lanes): cost-only relaxations, no tie-break key
+    uint32_t zopfli_tt_inflight = 0;
     // M7 Phase D: zopfli_dp_fast = vbr::ZopfliFast mask of the bit-exact DP kernels (1 fused X
     // when short_mask == 0, 2 no s_dist / phase C, 4 per-subgroup ring probes, 8 wave-uniform
     // reads); kZopfliDpFastAuto (the default) = 9 (NOSHORT + UNI) when the DP runs the default
