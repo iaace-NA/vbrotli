@@ -80,7 +80,7 @@ struct Options {
   std::string selftest_dir;    // --selftest DIR
   int quality = 9;             // -q N (compression)
   uint32_t lgwin = 22;         // --lgwin N (compression)
-  uint32_t block = 1u << 20;   // --block BYTES (compression meta-block size)
+  uint32_t block = vbr::Compressor::Options{}.block_size;  // --block BYTES (meta-block size)
   bool self_contained = false; // --self-contained (compression)
   std::vector<std::string> files;
 };

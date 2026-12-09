@@ -448,6 +448,8 @@ struct Context::Impl {
   // created through this context (staging-ring slot buffers included).
   uint64_t memory_budget_bytes = 0;
   uint64_t memory_in_use_bytes = 0;
+  // VK_EXT_memory_budget enabled (Context::memory_available_bytes).
+  bool memory_budget_ext = false;
 
   // Synchronization statistics / optional submission timestamps (Context::sync_stats).
   SyncStats sync{};
@@ -685,6 +687,14 @@ std::unique_ptr<Context> Context::create(const ContextOptions& opts) {
   if (has_device_extension(impl.physical_device, VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME)) {
     device_extensions.push_back(VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME);
   }
+  // Live free device memory for batch sizing (memory_available_bytes); VBR_NO_MEMORY_BUDGET=1
+  // turns it off (falls back to the heap size).
+  if (const char* nb = std::getenv("VBR_NO_MEMORY_BUDGET");
+      (nb == nullptr || std::strcmp(nb, "1") != 0) &&
+      has_device_extension(impl.physical_device, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
+    device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    impl.memory_budget_ext = true;
+  }
   // Optional diagnostic: shader realtime clocks (VBR_SHADER_CLOCK=1 only; off by default).
   VkPhysicalDeviceShaderClockFeaturesKHR clock_features{};
   clock_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR;
@@ -886,6 +896,36 @@ uint32_t Context::validation_error_count() const { return impl_->validation.erro
 bool Context::validation_enabled() const { return impl_->validation_on; }
 uint64_t Context::memory_budget_bytes() const { return impl_->memory_budget_bytes; }
 uint64_t Context::memory_in_use_bytes() const { return impl_->memory_in_use_bytes; }
+bool Context::memory_budget_ext() const { return impl_->memory_budget_ext; }
+
+uint64_t Context::memory_available_bytes() const {
+  const Impl& impl = *impl_;
+  const uint64_t cap = impl.info.device_local_bytes;  // heap total, VBR_MAX_VRAM_MB-capped
+  if (!impl.memory_budget_ext) return cap;
+  VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+  budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+  VkPhysicalDeviceMemoryProperties2 memory{};
+  memory.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+  memory.pNext = &budget;
+  vkGetPhysicalDeviceMemoryProperties2(impl.physical_device, &memory);
+  // Same heaps as device_local_bytes(): every heap that hosts a DEVICE_LOCAL type, counted once.
+  uint64_t free_bytes = 0;
+  bool any = false;
+  const VkPhysicalDeviceMemoryProperties& mp = memory.memoryProperties;
+  for (uint32_t heap = 0; heap < mp.memoryHeapCount; ++heap) {
+    for (uint32_t type = 0; type < mp.memoryTypeCount; ++type) {
+      if (mp.memoryTypes[type].heapIndex == heap &&
+          (mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+        const uint64_t b = budget.heapBudget[heap], u = budget.heapUsage[heap];
+        if (b != 0) any = true;
+        free_bytes += b > u ? b - u : 0;
+        break;
+      }
+    }
+  }
+  if (!any) return cap;  // driver reports no budget: fall back to the heap size
+  return std::min<uint64_t>(cap, impl.memory_in_use_bytes + free_bytes);
+}
 
 SyncStats Context::sync_stats() const { return impl_->sync; }
 

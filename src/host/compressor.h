@@ -92,7 +92,8 @@ class Compressor {
   struct Options {
     int quality = 9;                 // 9 (lazy parse), 10 / 11 (optimal parse, see below)
     uint32_t lgwin = 22;             // window bits, 10..24
-    uint32_t block_size = 1u << 20;  // meta-block size, multiple of 4096, 4096..2^24
+    uint32_t block_size = 2u << 20;  // meta-block size, multiple of 4096, 4096..2^24 (2 MiB: M7
+                                     // Phase D stage C default; was 1 MiB)
     bool self_contained = false;     // independent, byte-aligned, indexed meta-blocks
     bool dictionary = true;          // static-dictionary references
     bool profile = false;            // GPU timestamps per stage -> Stats::stage_ms

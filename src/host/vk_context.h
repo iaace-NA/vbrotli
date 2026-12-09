@@ -182,6 +182,14 @@ class Context {
   // Total size of live buffers created through this context (staging-ring slot buffers
   // included), in bytes.
   uint64_t memory_in_use_bytes() const;
+  // Device memory this context may use right now, for self-sizing code (Compressor wave size):
+  // min(DeviceInfo::device_local_bytes (VBR_MAX_VRAM_MB-capped), memory_in_use_bytes() + the
+  // DEVICE_LOCAL heaps' free budget from VK_EXT_memory_budget (heapBudget - heapUsage, i.e. what
+  // other processes leave free)). Without the extension (or with VBR_NO_MEMORY_BUDGET=1):
+  // device_local_bytes. Queried live on every call.
+  uint64_t memory_available_bytes() const;
+  // Whether VK_EXT_memory_budget is enabled (memory_available_bytes() uses it).
+  bool memory_budget_ext() const;
 
   // DEVICE_LOCAL buffer with usage STORAGE | TRANSFER_SRC | TRANSFER_DST | SHADER_DEVICE_ADDRESS
   // (| extra_usage). Contents undefined.

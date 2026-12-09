@@ -116,7 +116,9 @@ static_assert(sizeof(M3ConcatPush) == 24);
 // Silesia (lgwin 22, 1 MiB blocks): K = 4 / R = 16 (the original q9 setting) 102.1 % of libbrotli
 // q9, K = 8 / R = 512 97.0 %, K = 8 / R = 1024 96.6 % at ~15 % lower throughput.
 // Meta-blocks above 4 MiB keep K = 4 (the candidate buffer is block * K * 8 bytes).
-constexpr uint32_t kR = 512;
+// q9 default since M7 Phase D (user-approved 2026-12-09): R = 128, K = 8 (RX 9060 XT: match-v5-new
+// 56.4 -> 93.7 MB/s at 104.98 -> 109.54 % of libbrotli -9; Silesia 98.24 %, web 98.10 %).
+constexpr uint32_t kR = 128;
 constexpr uint32_t k_for(uint32_t blk) { return blk <= (4u << 20) ? 8u : 4u; }
 // q10 / q11 (ZopfliParser): neighbours examined per position.
 // Phase B defaults (json-batch / Silesia / web sweep, PLAN.md): q10 R 64, q11 R 512.
@@ -1103,8 +1105,7 @@ struct Compressor::Impl {
 
   // W for a wave whose largest stream needs z: limited by want and by the device memory budget.
   uint32_t pick_wave(const SlotSize& z, uint32_t want, const Options& o) {
-    uint64_t budget = ctx.memory_budget_bytes();
-    if (budget == 0) budget = ctx.info().device_local_bytes;
+    const uint64_t budget = budget_bytes();
     const uint64_t in_use = ctx.memory_in_use_bytes();
     // zopfli_dp_tt scratch (when the DP may select it): its share of one stream's round tiles
     // counts per slot like the slot buffers (kTtTilesInFlight tiles: ~70 KiB per tile)
@@ -1130,8 +1131,8 @@ struct Compressor::Impl {
 
   // Makes slots [0, W) cover z, the wave buffers big enough, and the shared parser.
   uint64_t budget_bytes() const {
-    const uint64_t b = ctx.memory_budget_bytes();
-    return b != 0 ? b : ctx.info().device_local_bytes;
+    // min(VBR_MAX_VRAM_MB / heap size, in use + what VK_EXT_memory_budget reports free now)
+    return ctx.memory_available_bytes();
   }
 
   // Makes slots [0, W) cover z, the wave buffers big enough, and the shared parser. Buffers are

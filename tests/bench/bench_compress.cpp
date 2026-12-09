@@ -2894,6 +2894,10 @@ int run(int argc, char** argv) {
   std::printf("# vbrotli compression benchmark\n\n");
   std::printf("- device: %s; validation %s\n", ctx.info().name.c_str(),
               ctx.validation_enabled() ? "ENABLED (timings not representative)" : "off");
+  std::printf("- device memory: %.0f MiB device-local (VBR_MAX_VRAM_MB-capped), %.0f MiB available at start "
+              "(VK_EXT_memory_budget %s)\n",
+              double(ctx.info().device_local_bytes) / 1048576.0, double(ctx.memory_available_bytes()) / 1048576.0,
+              ctx.memory_budget_ext() ? "on" : "off");
   if (o.wave != 1) {
     std::printf("- lgwin %u; GPU time = vbr::Compressor::compress_batch() wall clock (waves of W <= %s "
                 "size-sorted streams; upload + GPU + readback) per corpus chunk, buffers pre-sized "
