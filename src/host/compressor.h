@@ -280,6 +280,8 @@ class Compressor {
 
   static constexpr uint32_t kMaxInput = (1u << 28) - (1u << 20);
   static constexpr uint32_t kDefaultWave = 8;
+  // Auto W: multi-meta-block streams go beyond kDefaultWave per wave only up to this many input bytes.
+  static constexpr uint64_t kMultiWaveBytes = 64ull << 20;
   // Automatic DP kernel / wave size (Options::zopfli_tt auto, Options::wave_size 0).
   static constexpr uint32_t kMaxAutoWave = 64;
   static constexpr uint32_t kTtAutoLanes = 8;

@@ -836,7 +836,9 @@ struct Compressor::Impl {
   bool auto_wave(const Options& o) const { return o.wave_size == 0 && tt_lanes(o) != 0; }
   uint32_t auto_wave_for(uint32_t n, const Options& o) const {
     const uint32_t t = std::max(round_tiles_of(n, o), 1u);
-    return std::clamp<uint32_t>(tt_inflight(o) / t, 1, n > o.block_size ? kDefaultWave : kMaxAutoWave);
+    const uint32_t wmax =
+        n > o.block_size ? std::max<uint32_t>(kDefaultWave, uint32_t(kMultiWaveBytes / n)) : kMaxAutoWave;
+    return std::clamp<uint32_t>(tt_inflight(o) / t, 1, std::min(wmax, kMaxAutoWave));
   }
   // Grows the zopfli_dp_tt scratch to `bytes` if the device memory budget allows (forced: always
   // tries). False = it does not fit (the caller runs zopfli_dp).
@@ -2465,14 +2467,19 @@ std::vector<std::vector<uint8_t>> Compressor::compress_batch(
     // W from the footprint of the largest stream the wave could contain (sorted ascending).
     size_t j = i;
     if (autow) {
-      // multi-meta-block streams: at most kDefaultWave per wave (their slots hold the whole input;
-      // only DP tiles above 2 KiB, i.e. < 512 tiles per 1 MiB meta-block, would ask for more)
-      const size_t wmax = multi(order[i]) ? kDefaultWave : kMaxAutoWave;
+      // multi-meta-block streams: beyond kDefaultWave streams only while the wave's inputs stay
+      // within kMultiWaveBytes (their slots hold the whole input: 12 Silesia files at 4 KiB tiles
+      // would need ~20 GiB). DP tiles of 2 KiB (512 per 1 MiB meta-block) never ask for more.
+      const bool mi = multi(order[i]);
       uint64_t tiles = Impl::round_tiles_of(uint32_t(inputs[order[i]].size()), o);
-      while (j + 1 < order.size() && j + 1 < i + wmax && multi(order[j + 1]) == multi(order[i])) {
+      uint64_t bytes = inputs[order[i]].size();
+      while (j + 1 < order.size() && j + 1 < i + kMaxAutoWave && multi(order[j + 1]) == mi) {
         const uint32_t t = Impl::round_tiles_of(uint32_t(inputs[order[j + 1]].size()), o);
         if (tiles + t > Impl::tt_inflight(o)) break;
+        const uint64_t b = inputs[order[j + 1]].size();
+        if (mi && j + 1 >= i + kDefaultWave && bytes + b > kMultiWaveBytes) break;
         tiles += t;
+        bytes += b;
         ++j;
       }
     } else {
