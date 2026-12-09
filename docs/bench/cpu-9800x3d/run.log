@@ -1,0 +1,98 @@
+Wed Dec  9 12:55:37 AM PST 2026
+loaded 897 files; json-batch 546 members (listed 546)
+[q9 match-v4] 500 files 88.6 MB: 1T comp 40.87 MB/s, decomp 1324.9 MB/s
+[q9 match-v4] 8T comp 192.88 MB/s, decomp 11495.3 MB/s
+[q9 match-v4] 16T comp 187.96 MB/s, decomp 16586.3 MB/s
+[q9 match-v5] 240 files 154.5 MB: 1T comp 69.31 MB/s, decomp 1873.7 MB/s
+[q9 match-v5] 8T comp 405.92 MB/s, decomp 15309.6 MB/s
+[q9 match-v5] 16T comp 427.00 MB/s, decomp 20627.9 MB/s
+[q9 silesia] 12 files 211.9 MB: 1T comp 23.90 MB/s, decomp 768.5 MB/s
+[q9 silesia] 8T comp 71.17 MB/s, decomp 2229.4 MB/s
+[q9 silesia] 16T comp 70.71 MB/s, decomp 2248.9 MB/s
+[q9 web] 145 files 38.8 MB: 1T comp 43.88 MB/s, decomp 1149.0 MB/s
+[q9 web] 8T comp 271.93 MB/s, decomp 6238.1 MB/s
+[q9 web] 16T comp 234.28 MB/s, decomp 6126.2 MB/s
+[q9 json-batch] 546 files 196.0 MB: 1T comp 56.24 MB/s, decomp 1633.5 MB/s
+[q9 json-batch] 8T comp 418.51 MB/s, decomp 13567.3 MB/s
+[q9 json-batch] 16T comp 596.92 MB/s, decomp 15309.0 MB/s
+[q10 match-v4] 500 files 88.6 MB: 1T comp 4.27 MB/s, decomp 1232.8 MB/s
+[q10 match-v4] 8T comp 33.29 MB/s, decomp 9674.6 MB/s
+[q10 match-v4] 16T comp 44.82 MB/s, decomp 15404.4 MB/s
+[q10 match-v5] 240 files 154.5 MB: 1T comp 4.98 MB/s, decomp 1854.5 MB/s
+[q10 match-v5] 8T comp 39.14 MB/s, decomp 14885.8 MB/s
+[q10 match-v5] 16T comp 51.56 MB/s, decomp 19958.2 MB/s
+[q10 silesia] 12 files 211.9 MB: 1T comp 2.43 MB/s, decomp 585.2 MB/s
+[q10 silesia] 8T comp 7.13 MB/s, decomp 1774.0 MB/s
+[q10 silesia] 16T comp 6.84 MB/s, decomp 1751.1 MB/s
+[q10 web] 145 files 38.8 MB: 1T comp 4.45 MB/s, decomp 970.3 MB/s
+[q10 web] 8T comp 27.64 MB/s, decomp 6329.8 MB/s
+[q10 web] 16T comp 24.86 MB/s, decomp 5440.8 MB/s
+[q10 json-batch] 546 files 196.0 MB: 1T comp 4.66 MB/s, decomp 1577.2 MB/s
+[q10 json-batch] 8T comp 36.82 MB/s, decomp 12972.5 MB/s
+[q10 json-batch] 16T comp 49.93 MB/s, decomp 19379.0 MB/s
+[q11 match-v4] 500 files 88.6 MB: 1T comp 1.51 MB/s, decomp 1292.0 MB/s
+[q11 match-v4] 8T comp 11.83 MB/s, decomp 10790.4 MB/s
+[q11 match-v4] 16T comp 15.25 MB/s, decomp 16581.2 MB/s
+[q11 match-v5] 240 files 154.5 MB: 1T comp 1.37 MB/s, decomp 1978.3 MB/s
+[q11 match-v5] 8T comp 10.72 MB/s, decomp 15873.1 MB/s
+[q11 match-v5] 16T comp 13.52 MB/s, decomp 22672.8 MB/s
+[q11 silesia] 12 files 211.9 MB: 1T comp 1.10 MB/s, decomp 649.9 MB/s
+[q11 silesia] 8T comp 3.52 MB/s, decomp 1879.3 MB/s
+[q11 silesia] 16T comp 3.39 MB/s, decomp 1811.2 MB/s
+[q11 web] 145 files 38.8 MB: 1T comp 1.60 MB/s, decomp 1048.1 MB/s
+[q11 web] 8T comp 12.40 MB/s, decomp 7206.8 MB/s
+[q11 web] 16T comp 10.40 MB/s, decomp 5734.7 MB/s
+[q11 json-batch] 546 files 196.0 MB: 1T comp 1.41 MB/s, decomp 1669.5 MB/s
+[q11 json-batch] 8T comp 11.08 MB/s, decomp 13542.1 MB/s
+[q11 json-batch] 16T comp 14.07 MB/s, decomp 20547.1 MB/s
+done: compressed-size mismatches vs local 0, decode verify failures 0
+default-rc=0
+loaded 897 files; json-batch 546 members (listed 546)
+[q9 match-v4] 500 files 88.6 MB: 1T comp 83.28 MB/s, decomp 1375.7 MB/s
+[q9 match-v4] 8T comp 608.74 MB/s, decomp 11547.6 MB/s
+[q9 match-v4] 16T comp 782.50 MB/s, decomp 16770.8 MB/s
+[q9 match-v5] 240 files 154.5 MB: 1T comp 96.08 MB/s, decomp 1969.8 MB/s
+[q9 match-v5] 8T comp 754.59 MB/s, decomp 15758.2 MB/s
+[q9 match-v5] 16T comp 916.63 MB/s, decomp 22754.8 MB/s
+[q9 silesia] 12 files 211.9 MB: 1T comp 24.53 MB/s, decomp 782.8 MB/s
+[q9 silesia] 8T comp 72.33 MB/s, decomp 2297.8 MB/s
+[q9 silesia] 16T comp 68.48 MB/s, decomp 2162.4 MB/s
+[q9 web] 145 files 38.8 MB: 1T comp 68.00 MB/s, decomp 1160.9 MB/s
+[q9 web] 8T comp 323.01 MB/s, decomp 6566.0 MB/s
+[q9 web] 16T comp 292.06 MB/s, decomp 5908.3 MB/s
+[q9 json-batch] 546 files 196.0 MB: 1T comp 90.48 MB/s, decomp 1712.7 MB/s
+[q9 json-batch] 8T comp 731.53 MB/s, decomp 13926.6 MB/s
+[q9 json-batch] 16T comp 886.86 MB/s, decomp 19812.6 MB/s
+[q10 match-v4] 500 files 88.6 MB: 1T comp 4.28 MB/s, decomp 1231.1 MB/s
+[q10 match-v4] 8T comp 33.95 MB/s, decomp 10348.2 MB/s
+[q10 match-v4] 16T comp 46.49 MB/s, decomp 15234.5 MB/s
+[q10 match-v5] 240 files 154.5 MB: 1T comp 5.05 MB/s, decomp 1875.2 MB/s
+[q10 match-v5] 8T comp 39.86 MB/s, decomp 15108.9 MB/s
+[q10 match-v5] 16T comp 53.90 MB/s, decomp 22584.2 MB/s
+[q10 silesia] 12 files 211.9 MB: 1T comp 2.45 MB/s, decomp 590.8 MB/s
+[q10 silesia] 8T comp 7.17 MB/s, decomp 1783.6 MB/s
+[q10 silesia] 16T comp 6.92 MB/s, decomp 1692.7 MB/s
+[q10 web] 145 files 38.8 MB: 1T comp 4.50 MB/s, decomp 980.4 MB/s
+[q10 web] 8T comp 28.27 MB/s, decomp 6007.5 MB/s
+[q10 web] 16T comp 25.21 MB/s, decomp 5388.6 MB/s
+[q10 json-batch] 546 files 196.0 MB: 1T comp 4.70 MB/s, decomp 1585.5 MB/s
+[q10 json-batch] 8T comp 37.19 MB/s, decomp 12951.3 MB/s
+[q10 json-batch] 16T comp 50.53 MB/s, decomp 18751.0 MB/s
+[q11 match-v4] 500 files 88.6 MB: 1T comp 1.51 MB/s, decomp 1297.6 MB/s
+[q11 match-v4] 8T comp 11.97 MB/s, decomp 10914.9 MB/s
+[q11 match-v4] 16T comp 15.28 MB/s, decomp 16720.2 MB/s
+[q11 match-v5] 240 files 154.5 MB: 1T comp 1.37 MB/s, decomp 1993.1 MB/s
+[q11 match-v5] 8T comp 10.73 MB/s, decomp 15739.2 MB/s
+[q11 match-v5] 16T comp 13.59 MB/s, decomp 22228.6 MB/s
+[q11 silesia] 12 files 211.9 MB: 1T comp 1.11 MB/s, decomp 657.8 MB/s
+[q11 silesia] 8T comp 3.55 MB/s, decomp 1888.8 MB/s
+[q11 silesia] 16T comp 3.31 MB/s, decomp 1850.8 MB/s
+[q11 web] 145 files 38.8 MB: 1T comp 1.61 MB/s, decomp 1060.3 MB/s
+[q11 web] 8T comp 12.53 MB/s, decomp 6495.6 MB/s
+[q11 web] 16T comp 10.50 MB/s, decomp 5646.1 MB/s
+[q11 json-batch] 546 files 196.0 MB: 1T comp 1.42 MB/s, decomp 1679.9 MB/s
+[q11 json-batch] 8T comp 11.11 MB/s, decomp 13764.0 MB/s
+[q11 json-batch] 16T comp 14.10 MB/s, decomp 20877.5 MB/s
+done: compressed-size mismatches vs local 0, decode verify failures 0
+tuned-rc=0
+Wed Dec  9 01:23:44 AM PST 2026
