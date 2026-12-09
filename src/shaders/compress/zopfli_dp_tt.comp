@@ -16,6 +16,14 @@
 // reads / writes A[j] / B[j]; values other lanes need are passed by subgroupShuffle (no
 // cross-lane memory traffic, so no memory barriers). Out-edges of a node are split by target
 // owner; the 16 ring probes and 32 short-copy candidates by index.
+// TT_SKIP (M7 Phase D stage C, opt-in, NOT bit-exact): libbrotli-style long-match interior
+// skipping. After a fully evaluated node j whose longest candidate / ring probe match has length
+// L >= pc.skip_len, nodes j + 1 .. j + L - 1 are only resolved (cost, ring, info; they stay
+// reachable by the literal path and by every edge into them) and relax no out-edges of their own:
+// no short copies, ring probes, dictionary or candidate segments. Node j + L is evaluated fully.
+// pc.skip_mode 1 ("light"): interior nodes still relax ONE edge per backward candidate (its full
+// length, as above max_zopfli_len); only probes, short copies, dictionary and per-length segments
+// are skipped.
 // Cost tables: command + distance tables (16 bits per entry) in shared memory for up to TT_NREG
 // cost regions per workgroup (else read from pc.costs); literal costs per tile from scratch
 // (pass 1: window histogram, computed by the workgroup at the start) or pc.costs (pass 2).
@@ -46,6 +54,22 @@
 // ~16 more VGPRs, fewer waves per SIMD); default off.
 #ifndef TT_CPF
 #define TT_CPF 0
+#endif
+#ifndef TT_SKIP
+#define TT_SKIP 0
+#endif
+// TT_NOKEY (stage C, opt-in, NOT bit-exact): relaxations compare the cost only (ties keep the
+// first edge found; the key still carries len / cand for the resolve), reading 4 instead of 8
+// bytes of the target record.
+#ifndef TT_NOKEY
+#define TT_NOKEY 0
+#endif
+#if TT_SKIP
+#define MAXW maxw  // node work bound: 0 inside a skipped long-match interior
+#define MAXC maxc  // ... of the candidate edges (light mode: maxl)
+#else
+#define MAXW maxl
+#define MAXC maxl
 #endif
 #define TT_NREG 1u  // shared memory limits occupancy (<= 2 KiB per wave32 workgroup for 16 waves
                     // per SIMD); tiles of another region read pc.costs
@@ -89,6 +113,10 @@ layout(push_constant, std430) uniform Push {
   uint back_base;
   uint short_mask;
   uint64_t scratch;  // ZopfliParser::tt_scratch_bytes(tile_end - tile_begin, variant)
+#if TT_SKIP
+  uint skip_len;     // interior skipping from this match length (0 = off)
+  uint skip_mode;    // 0 full, 1 light (interior nodes keep their candidates' longest edges)
+#endif
 } pc;
 
 shared uint s_cd[TT_NREG][TT_CD_WORDS];
@@ -132,8 +160,12 @@ uint g_ti;
 
 void relax(uint tgt, uint c, uint key, uint dist) {
   const uint i = tgt * TPW + g_ti;
+#if TT_NOKEY
+  if (c < g_A.v[i].x) g_A.v[i].xyz = uvec3(c, key, dist);
+#else
   const uvec2 cur = g_A.v[i].xy;
   if (c < cur.x || (c == cur.x && key < cur.y)) g_A.v[i].xyz = uvec3(c, key, dist);
+#endif
 }
 
 uint seg_cost(uint l, uint ic, uint iext, uint sc, uint dpart) {
@@ -162,20 +194,36 @@ void relax_seg(uint j, uint lo, uint hi, uint cost, uint ic, uint iext, uint sc,
 #endif
   for (; l <= hi; l += TT_RB * LPT) {
     uint c[TT_RB];
+#if TT_NOKEY
+    uint cur[TT_RB];
+#else
     uvec2 cur[TT_RB];
+#endif
     for (uint u = 0u; u < TT_RB; ++u) {
       const uint ll = l + u * LPT;
       c[u] = VBR_ZP_INF;
+#if TT_NOKEY
+      cur[u] = 0u;
+      if (ll <= hi) {
+        c[u] = cost + seg_cost(ll, ic, iext, sc, dpart);
+        cur[u] = g_A.v[(j + ll) * TPW + g_ti].x;
+      }
+#else
       cur[u] = uvec2(0u);
       if (ll <= hi) {
         c[u] = cost + seg_cost(ll, ic, iext, sc, dpart);
         cur[u] = g_A.v[(j + ll) * TPW + g_ti].xy;
       }
+#endif
     }
     for (uint u = 0u; u < TT_RB; ++u) {
       const uint ll = l + u * LPT;
       const uint key = (ll << 4u) | cand;
+#if TT_NOKEY
+      if (ll <= hi && c[u] < cur[u]) {
+#else
       if (ll <= hi && (c[u] < cur[u].x || (c[u] == cur[u].x && key < cur[u].y))) {
+#endif
         g_A.v[(j + ll) * TPW + g_ti].xyz = uvec3(c[u], key, dist);
       }
     }
@@ -295,6 +343,9 @@ void main() {
   uvec2 cJ[8];                                 // candidates of node j
   uvec2 dJ = uvec2(0u);
   const bool hasc = pc.dcands != 0ul;
+#if TT_SKIP
+  uint skipto = 0u;  // nodes < skipto are long-match interior (tile-uniform)
+#endif
   TtU2RO cv = TtU2RO(pc.cands);
   for (uint s = 0u; s < 8u; ++s) cJ[s] = uvec2(0x10000u, 0u);
 #if TT_CPF
@@ -336,6 +387,11 @@ void main() {
     pins = ins;
     pring = ring;
     const uint maxl = act ? D - j : 0u;
+#if TT_SKIP
+    const bool inner = j < skipto;
+    const uint maxw = inner ? 0u : maxl;
+    const uint maxc = (inner && pc.skip_mode == 0u) ? 0u : maxl;
+#endif
     // -- prefetch node j + 1
     const uint j1 = j + 1u;
     const bool act1 = maxl >= 1u;  // node j + 1 exists
@@ -357,7 +413,7 @@ void main() {
     // candidates of node j, loaded now (no register double buffer: occupancy)
     for (uint s = 0u; s < 8u; ++s) cJ[s] = uvec2(0x10000u, 0u);
     dJ = uvec2(0u);
-    if (maxl >= VBR_ZP_MIN_LEN) {
+    if (MAXC >= VBR_ZP_MIN_LEN) {
       if (pos >= pc.cand_base && pos < pc.cand_end) {
         for (uint s = 0u; s < 8u && s < pc.K; ++s) cJ[s] = cv.v[(pos - pc.cand_base) * pc.K + s];
       }
@@ -369,7 +425,7 @@ void main() {
     // -- short copies (2 / 3 bytes): the cheapest of the allowed short candidates per length
     if (pc.short_mask != 0u) {
       uint best2 = VBR_ZP_INF, best3 = VBR_ZP_INF;
-      if (maxl >= 2u) {
+      if (MAXW >= 2u) {
         uint sd[(VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT], sz[(VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT];
         for (uint i = 0u; i < (VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT; ++i) {
           const uint idx = lane + LPT * i;
@@ -410,7 +466,7 @@ void main() {
 
     // -- ring probes (short codes 0..15): match length at each ring distance (first words of
     // all probes loaded before any extension loop)
-    const uint cap = min(maxl, pc.max_zopfli_len);
+    const uint cap = min(MAXW, pc.max_zopfli_len);
     const bool probes = cap >= VBR_ZP_MIN_LEN && ring.x != 0u;
     uint plen[(VBR_ZP_RING_PROBES + LPT - 1u) / LPT], pw[(VBR_ZP_RING_PROBES + LPT - 1u) / LPT];
     for (uint i = 0u; i < (VBR_ZP_RING_PROBES + LPT - 1u) / LPT; ++i) {
@@ -447,13 +503,24 @@ void main() {
     uvec4 rsN = uvec4(0u);
     if (copyN && OWNS(srcN)) rsN = g_B.v[srcN * TPW + ti];
 
-    if (maxl >= VBR_ZP_MIN_LEN) {
+#if TT_SKIP
+    // long match at a fully evaluated node: skip the interior (cJ / pl are tile-uniform)
+    if (maxw >= VBR_ZP_MIN_LEN && pc.skip_len != 0u) {
+      uint lm = 0u;
+      for (uint s = 0u; s < 8u; ++s) {
+        if ((cJ[s].x & 0x10000u) == 0u) lm = max(lm, min(cJ[s].x & 0xFFFFu, maxl));
+      }
+      for (uint rp = 0u; rp < VBR_ZP_RING_PROBES; ++rp) lm = max(lm, pl[rp]);
+      if (lm >= pc.skip_len) skipto = j + lm;
+    }
+#endif
+    if (MAXC >= VBR_ZP_MIN_LEN) {
       const uint ic = vbr_ce_insert_code(ins);
       const uint iext = VBR_ZP_ONE * vbr_zp_ins_extra(ic);
       // -- dictionary
       {
         const uint dl = dJ.x & 0xFFFFu;
-        if ((dJ.x & 0x10000u) != 0u && dl >= VBR_ZP_MIN_LEN && dl <= maxl && OWNS(j + dl)) {
+        if ((dJ.x & 0x10000u) != 0u && dl >= VBR_ZP_MIN_LEN && dl <= MAXW && OWNS(j + dl)) {
           const uint tok = vbr_zp_dict_token(dJ.x, dJ.y);
           const uint d = vbr_zp_dict_distance(tok, posA, pc.window);
           const uint dcode = vbr_zp_dist_code(d);
@@ -481,6 +548,9 @@ void main() {
           d = ring_dist(ring, k - 8u);
           cand = VBR_ZP_CAND_RING;
         }
+#if TT_SKIP
+        if (inner && k >= 8u) break;  // light mode interior: no ring-probe segments
+#endif
         if (L <= prev) continue;
         sc = vbr_zp_short_code(d, ring.x, ring.y, ring.z, ring.w);
         if (sc == 0u) {
@@ -493,7 +563,11 @@ void main() {
         } else {
           dpart = TDIST(0u);  // (ring edges always have a short code)
         }
+#if TT_SKIP
+        const uint lo = (k < 8u && (L > pc.max_zopfli_len || inner)) ? L : prev + 1u;
+#else
         const uint lo = (k < 8u && L > pc.max_zopfli_len) ? L : prev + 1u;
+#endif
         prev = L;
         relax_seg(j, lo, L, cost, ic, iext, sc, dpart, cand, d, lane);
       }

@@ -122,6 +122,19 @@ foreach(_geo "2048;128" "4096;128" "8192;128" "16384;128")
     vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/zopfli_dp_tt.comp
                            NAME zopfli_dp_tt_l${_l}${_gs} ${_reg}
                            DEFINES ${_defs} -DTT_LPT=${_l} -DTT_TPW=${_tpw})
+    if(_l EQUAL 8)
+      # M7 Phase D stage C (opt-in, not bit-exact): long-match interior skipping (ZopfliVariant::skip)
+      vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/zopfli_dp_tt.comp
+                             NAME zopfli_dp_tt_l${_l}_sk${_gs}
+                             DEFINES ${_defs} -DTT_LPT=${_l} -DTT_TPW=${_tpw} -DTT_SKIP=1)
+      # ... and cost-only relaxations (ZopfliVariant::nokey), alone and with the skipping
+      vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/zopfli_dp_tt.comp
+                             NAME zopfli_dp_tt_l${_l}_nk${_gs}
+                             DEFINES ${_defs} -DTT_LPT=${_l} -DTT_TPW=${_tpw} -DTT_NOKEY=1)
+      vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/zopfli_dp_tt.comp
+                             NAME zopfli_dp_tt_l${_l}_sk_nk${_gs}
+                             DEFINES ${_defs} -DTT_LPT=${_l} -DTT_TPW=${_tpw} -DTT_SKIP=1 -DTT_NOKEY=1)
+    endif()
   endforeach()
 endforeach()
 foreach(_s zp_ctxlit zp_ctxcost)

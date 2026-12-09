@@ -58,6 +58,7 @@ struct Options {
   uint32_t fast = 0;         // ZopfliVariant::fast (M7 Phase D Track 1 kernels)
 };
 uint32_t g_tt = 0;
+uint32_t g_tt_skip = 0;  // --tt-skip L: zopfli_dp_tt_l8_sk (stage C, not bit-exact: use with --no-check)
 
 struct Result {
   std::vector<BrotliToken> tokens;
@@ -86,6 +87,8 @@ class Runner {
     if (g_tt != 0) {  // the tile-per-subgroup DP replaces zopfli_dp (fast / prof do not apply)
       var = ZopfliVariant{};
       var.tt = g_tt;
+      var.skip = g_tt == 8 ? g_tt_skip : 0;
+      var.nokey = g_tt == 8 && getenv("TT_NOKEY") != nullptr;  // shader-stats probe only
     }
     zp.prepare_variant(var);
     data = c.create_device_buffer(VkDeviceSize(max_n) + 16);
@@ -564,6 +567,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-silesia") o.silesia = false;
     else if (a == "--dir") o.dir = next();
     else if (a == "--tt") o.tt = g_tt = uint32_t(std::atoi(next()));
+    else if (a == "--tt-skip") g_tt_skip = uint32_t(std::atoi(next()));
     else if (a == "--prof" || a == "--profc") {
       o.prof = a == "--prof" ? 1 : 2;
       setenv("VBR_SHADER_CLOCK", "1", 1);  // shaderDeviceClock for the DP clocks
