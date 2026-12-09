@@ -175,6 +175,8 @@ class ZopfliParser {
   uint32_t max_n() const { return max_n_; }
   // True if the DP uses the 64-bit shared-atomics shader (zopfli_dp_i64.comp).
   bool dp_int64() const { return dp_int64_; }
+  // The device runs the subgroup fast variants (kZpFastSgProbe / kZpFastUni): subgroup sizes 8..128.
+  bool fast_subgroup_ok() const;
 
   void record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a) const { record_dp(cmd, a, ws_); }
   void record_finish(VkCommandBuffer cmd, const ZopfliFinishArgs& a) const {

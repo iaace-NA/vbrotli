@@ -75,8 +75,14 @@ foreach(_dp zopfli_dp zopfli_dp_i64)
       list(APPEND _defs -DVBR_ZP_UNI)
     endif()
     if(NOT _f EQUAL 0)
+      # f9 (NOSHORT + UNI) is the default DP kernel (Compressor::Options::zopfli_dp_fast auto),
+      # f8 its short_mask != 0 fallback: production shaders, installed / embedded.
+      set(_reg)
+      if(_f EQUAL 8 OR _f EQUAL 9)
+        set(_reg REGISTER)
+      endif()
       vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_dp}.comp
-                             NAME ${_dp}_f${_f} DEFINES ${_defs})
+                             NAME ${_dp}_f${_f} ${_reg} DEFINES ${_defs})
       set(_pn ${_dp}_f${_f}_prof)
     else()
       set(_pn ${_dp}_prof)
@@ -91,6 +97,7 @@ foreach(_s zp_ctxlit zp_ctxcost)
   vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_s}.comp NAME ${_s} DEFINES)
 endforeach()
 add_custom_target(zopfli_variant_shaders ALL DEPENDS ${_zp_variant_spvs})
+set_property(GLOBAL APPEND PROPERTY VBR_SHADER_TARGETS zopfli_variant_shaders)
 
 add_library(vbr_zopfli STATIC zopfli_parser.cpp)
 target_include_directories(vbr_zopfli PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

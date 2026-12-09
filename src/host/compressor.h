@@ -144,11 +144,14 @@ class Compressor {
     uint32_t zopfli_warm = 0;
     uint32_t zopfli_ncache = 0;
     bool zopfli_counters = false;
-    // M7 Phase D (diagnostic / opt-in, default off = the production DP): zopfli_dp_fast =
-    // vbr::ZopfliFast mask of the barrier-reduced bit-exact DP kernels (1 fused X when
-    // short_mask == 0, 2 no s_dist / phase C, 4 per-subgroup ring probes); zopfli_prof = the DP's
-    // per-phase realtime clocks (BatchStats::zp_prof; needs VBR_SHADER_CLOCK=1).
-    uint32_t zopfli_dp_fast = 0;
+    // M7 Phase D: zopfli_dp_fast = vbr::ZopfliFast mask of the bit-exact DP kernels (1 fused X
+    // when short_mask == 0, 2 no s_dist / phase C, 4 per-subgroup ring probes, 8 wave-uniform
+    // reads); kZopfliDpFastAuto (the default) = 9 (NOSHORT + UNI) when the DP runs the default
+    // geometry / NCACHE without counters or zopfli_litctx on a device with subgroup sizes 8..128,
+    // else 0 (the Phase B DP kernel). Every mask gives the same bytes. zopfli_prof = the DP's
+    // per-phase clocks (BatchStats::zp_prof; needs VBR_SHADER_CLOCK=1).
+    static constexpr uint32_t kZopfliDpFastAuto = 0xFFFFFFFFu;
+    uint32_t zopfli_dp_fast = kZopfliDpFastAuto;
     uint32_t zopfli_prof = 0;  // 1 realtime clock, 2 subgroup cycle clock
     // Literal-cost ORACLE (diagnostic, q10 / q11 with >= 2 passes): DP passes >= 2 cost every
     // literal edge per position from context statistics of the previous pass's literals

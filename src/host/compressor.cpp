@@ -494,14 +494,23 @@ uint32_t blocks_of(uint32_t n, const Compressor::Options& o) {
   return (n + o.block_size - 1) / o.block_size;
 }
 
-// Ablation knobs (Options, 0 = quality default).
-ZopfliVariant zp_variant(const Compressor::Options& o) {
+// Ablation knobs (Options, 0 = quality default). fast_ok = the device runs the subgroup fast
+// kernels (ZopfliParser::fast_subgroup_ok); without it the auto DP kernel is the Phase B one.
+// Geometry-only callers may leave it false: the fast mask never changes tile / warm.
+constexpr uint32_t kZpFastDefault = kZpFastNoShort | kZpFastUni;  // M7 Phase D Track 1 (f9)
+ZopfliVariant zp_variant(const Compressor::Options& o, bool fast_ok = false) {
   ZopfliVariant v;
   if (o.zopfli_tile != 0) v.tile = o.zopfli_tile;
   if (o.zopfli_warm != 0) v.warm = o.zopfli_warm;
   v.ncache = o.zopfli_ncache;
   v.counters = o.zopfli_counters;
-  v.fast = o.zopfli_dp_fast;
+  if (o.zopfli_dp_fast == Compressor::Options::kZopfliDpFastAuto) {
+    const bool eligible = fast_ok && v.same_geometry_as_default() && v.ncache == 0 && !v.counters &&
+                          o.zopfli_litctx == 0;
+    v.fast = eligible ? kZpFastDefault : 0;
+  } else {
+    v.fast = o.zopfli_dp_fast;
+  }
   v.prof = o.zopfli_prof;
   return v;
 }
@@ -736,7 +745,7 @@ struct Compressor::Impl {
   // Diagnostic ZopfliParser variant of the options: pipelines (zp + zp_tokhist geometry).
   void prepare_variant(const Options& o) {
     if (o.quality < 10) return;
-    const ZopfliVariant v = zp_variant(o);
+    const ZopfliVariant v = zp_variant(o, zp.fast_subgroup_ok());
     zp.prepare_variant(v);
     if (o.zopfli_litctx != 0) {
       if (o.zopfli_litctx > 5 || !v.same_geometry_as_default() || v.counters) {
@@ -1331,7 +1340,7 @@ struct Compressor::Impl {
     da.window = s.window;
     da.max_zopfli_len = o.max_zopfli_len != 0 ? o.max_zopfli_len : (o.quality >= 11 ? kMaxZQ11 : kMaxZQ10);
     da.region_tiles = region_tiles_of(o);
-    da.variant = zp_variant(o);
+    da.variant = zp_variant(o, zp.fast_subgroup_ok());
     da.abs_base = s.bs;
     da.back_base = sc ? 0u : s.bs;
     da.short_mask = q_short_mask(o);
@@ -1345,7 +1354,7 @@ struct Compressor::Impl {
     ZopfliFinishArgs fa;
     fa.n = s.len;
     fa.region_tiles = region_tiles_of(o);
-    fa.variant = zp_variant(o);
+    fa.variant = zp_variant(o, zp.fast_subgroup_ok());
     fa.window = s.window;
     fa.abs_base = s.bs;
     fa.data = s.input.address + s.bs;

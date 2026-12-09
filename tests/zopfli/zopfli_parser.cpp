@@ -59,6 +59,11 @@ uint32_t ZopfliVariant::region_tiles(uint32_t default_tiles) const {
   return uint32_t(std::max<uint64_t>(r, 1));
 }
 
+bool ZopfliParser::fast_subgroup_ok() const {
+  const auto& i = ctx_->info();
+  return i.subgroup_size >= 8 && i.subgroup_size <= 128 && i.min_subgroup_size >= 8 && i.max_subgroup_size <= 128;
+}
+
 const ZopfliParser::VariantPipes* ZopfliParser::find_variant(const ZopfliVariant& v) const {
   for (const VariantPipes& p : variants_) {
     if (p.v == v) return &p;
@@ -80,9 +85,7 @@ void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
       (v.prof == 2 && !ctx_->info().shader_subgroup_clock)) {
     throw std::invalid_argument("ZopfliParser: prof variant needs the shader clock (VBR_SHADER_CLOCK=1)");
   }
-  if ((v.fast & (kZpFastSgProbe | kZpFastUni)) != 0 &&
-      (ctx_->info().subgroup_size < 8 || ctx_->info().subgroup_size > 128 ||
-       ctx_->info().min_subgroup_size < 8 || ctx_->info().max_subgroup_size > 128)) {
+  if ((v.fast & (kZpFastSgProbe | kZpFastUni)) != 0 && !fast_subgroup_ok()) {
     throw std::invalid_argument("ZopfliParser: fast sgprobe variant needs subgroup sizes 8..128");
   }
   VariantPipes p;
