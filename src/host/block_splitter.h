@@ -26,6 +26,13 @@
 //     Pair deltas are evaluated in parallel (one subgroup per pair); the selection loop runs
 //     on one workgroup per group with incrementally maintained per-row best partners (one
 //     dispatch pair "row update + select" per greedy step).
+//     Host steps (Tier 2 round-trip reduction): a level records its whole bound of greedy
+//     steps (S per group; a group is done within S, later ones are GPU-side no-ops) followed
+//     by its compaction and, after the final level, stage 4, in one submission; the host reads
+//     the group states and uses the compaction / stage-4 results only if every group is done
+//     (otherwise the next step records more greedy steps, single-group levels of more than
+//     512 clusters only). Histogram clustering (cluster()) records its start in the same
+//     step, so <= 1024 histograms take ONE host round trip.
 //  4. Adjacent blocks of the same cluster are coalesced into one block; type ids are assigned
 //     in order of first appearance. If the resulting estimate exceeds the single-block
 //     estimate H(whole stream), a single block of type 0 is emitted instead.

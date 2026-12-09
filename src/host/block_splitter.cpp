@@ -35,7 +35,11 @@ namespace {
 
 constexpr uint32_t kRoundsFirstSubmit = 8;
 constexpr uint32_t kRoundsPerSubmit = 32;
-constexpr uint32_t kClusterItersFirstSubmit = 32;
+// Greedy steps ("selects") recorded per submission of a single-group clustering level. A group
+// of c clusters finishes within c selects (each one merges or ends the group), so a level of
+// c <= kClusterItersMaxSubmit clusters always converges in its first submission; selects after
+// convergence are GPU-side no-ops (cselect exits on gstate.done, the indirect cpairs ROW
+// dispatch has 0 groups).
 constexpr uint32_t kClusterItersMaxSubmit = 512;
 
 // Compute -> compute (+ indirect-argument read) dependency; narrower than Context::cmd_barrier.
@@ -138,13 +142,17 @@ struct BlockSplitJob::Impl {
   VkDeviceSize rb_gstate = 0, rb_blocks = 0, rb_types = 0, rb_hist = 0, rb_bytes = 0;
 
   // State machine.
-  enum Phase { kIdle, kStart, kRounds, kLevel, kCompact, kFinal, kDp, kDpMore, kDone } phase = kIdle;
+  // kLevel steps end with the level's compaction (and, for the final single-group level, the
+  // final stage), recorded speculatively: the host only uses their results once the readback
+  // shows that every group of the level is done.
+  enum Phase { kIdle, kStart, kRounds, kLevel, kFinal, kDp, kDpMore, kDone } phase = kIdle;
   // DP splitter run (phase kDp: everything in one step; kDpMore: re-read an overflowing block list).
   bool dp = false;
   uint32_t dp_pre = 0, dp_post = 0, rb_cap = 0;
   VkDeviceSize dp_hist_bytes = 0;
   uint32_t dp_samples = 0, dp_stride = 0, dp_nchunks = 0, dp_ntiles = 0;
   bool labels_init_pending = false;
+  bool start_pending = false;  // cluster mode: the kStart commands open the first stage-3 step
   uint32_t recorded = 0;
   uint32_t k = 0, bsel = 0, c = 0, csel = 0;
   bool forced = false;
@@ -225,33 +233,47 @@ struct BlockSplitJob::Impl {
     S = s_;
     G = (c + S - 1) / S;
     p2 = S | (target << 16);
-    // A single group drives its ROW dispatch indirectly (0 groups once done), so trailing
-    // recorded iterations are nearly free and chunks can grow; multi-group levels need at
-    // most S selects, recorded in one chunk.
+    // Every group finishes within S selects, all recorded at once (one step): multi-group
+    // levels always; a single group (its ROW dispatch indirect, 0 groups once done, so trailing
+    // selects are nearly free) up to kClusterItersMaxSubmit per step.
     single = G == 1;
     selects = 0;
-    chunk = single ? kClusterItersFirstSubmit : S;
+    chunk = single ? std::min(S, kClusterItersMaxSubmit) : S;
     first = true;
     level_final = fin;
     level_before = c;
     phase = kLevel;
   }
-  // After the adjacent stage or a finished level: the next level, or the final stage.
-  void next_after_clusters(bool came_from_final) {
-    if (!came_from_final && c > VBR_BS_FINAL_MAX) {
+  // After the adjacent stage or a finished multi-group level: the next level, or the final
+  // stage (as its own step only when fewer than 2 clusters skip the final level).
+  void next_after_clusters() {
+    if (c > VBR_BS_FINAL_MAX) {
       begin_level(VBR_BS_GROUP, forced ? VBR_BS_GROUP_FORCED_TARGET : VBR_BS_GROUP, false);
       return;
     }
-    if (!came_from_final) {
-      res.stats.clusters_before_final = c;
-      if (c >= 2) {
-        begin_level(c, VBR_BS_MAX_TYPES, true);
-        return;
-      }
+    res.stats.clusters_before_final = c;
+    if (c >= 2) {
+      begin_level(c, VBR_BS_MAX_TYPES, true);
+      return;
     }
     t2 = std::chrono::steady_clock::now();
     phase = kFinal;
   }
+  // Stage-3 entry once the block list is known (k blocks in blist[bsel]).
+  void begin_clustering(uint32_t rounds) {
+    t1 = std::chrono::steady_clock::now();
+    res.stats.merge_rounds = rounds;
+    res.stats.blocks_after_merge = k;
+    c = k;
+    csel = 0;
+    forced = false;
+    labels_init_pending = true;
+    next_after_clusters();
+  }
+  void record_start(VkCommandBuffer cmd);
+  // Stage 4 on clist[cl_sel] with c_push clusters (VBR_BS_NONE: BsState::num_clusters).
+  void record_final(VkCommandBuffer cmd, uint32_t cl_sel, uint32_t c_push);
+  void finish_final();
 };
 
 void BlockSplitJob::Impl::start(VkDeviceAddress sym_addr, uint32_t nsym,
@@ -274,6 +296,7 @@ void BlockSplitJob::Impl::start(VkDeviceAddress sym_addr, uint32_t nsym,
   hists = h != nullptr ? *h : Buffer{};
   index.assign(idx.begin(), idx.end());
   labels_init_pending = false;
+  start_pending = false;
   recorded = 0;
   dp = false;
   if (n == 0) {
@@ -350,12 +373,77 @@ void BlockSplitJob::Impl::start(VkDeviceAddress sym_addr, uint32_t nsym,
     ctx.destroy_buffer(rb_h);
     rb_h = ctx.create_host_buffer(rb_bytes, true);
   }
-  phase = kStart;
   t0 = std::chrono::steady_clock::now();
+  if (cluster_mode) {
+    // Nothing to read back after the start (no adjacent merging: k = m blocks in blist0).
+    start_pending = true;
+    k = m;
+    bsel = 0;
+    begin_clustering(0);
+    return;
+  }
+  phase = kStart;
+}
+
+void BlockSplitJob::Impl::record_start(VkCommandBuffer cmd) {
+  const VkBufferCopy rd{up_h.offset, desc_buf.offset, sizeof(BsDesc)};
+  Context::cmd_copy(cmd, up_h.buffer, desc_buf.buffer, {&rd, 1});
+  const VkBufferCopy rs{up_h.offset + align16(sizeof(BsDesc)), state_buf.offset, sizeof(BsState)};
+  Context::cmd_copy(cmd, up_h.buffer, state_buf.buffer, {&rs, 1});
+  Context::cmd_barrier(cmd);
+  if (cluster_mode) {
+    std::vector<VkBufferCopy> regions(m);
+    for (uint32_t i = 0; i < m; ++i) {
+      regions[i].srcOffset = hists.offset + VkDeviceSize(index[i]) * A * 4;
+      regions[i].dstOffset = hist_b.buf.offset + VkDeviceSize(i) * A * 4;
+      regions[i].size = VkDeviceSize(A) * 4;
+    }
+    Context::cmd_copy(cmd, hists.buffer, hist_b.buf.buffer, regions);
+    Context::cmd_barrier(cmd);
+    const BsPush p = push(1);
+    Context::cmd_dispatch(cmd, sp.hist, &p, groups_for(m));
+    cs_barrier(cmd);
+  } else {
+    const BsPush p = push();
+    Context::cmd_dispatch(cmd, sp.hist, &p, groups_for(m));
+    cs_barrier(cmd);
+    if (m >= 2) record_rounds(cmd, kRoundsFirstSubmit);
+  }
+  Context::cmd_barrier(cmd);
+}
+
+void BlockSplitJob::Impl::record_final(VkCommandBuffer cmd, uint32_t cl_sel, uint32_t c_push) {
+  Context::cmd_fill(cmd, firstkey_b.buf.buffer, firstkey_b.buf.offset, VkDeviceSize(m) * 4, 0);
+  Context::cmd_barrier(cmd);
+  const BsPush pr = push(VBR_BS_FINAL_RUNS, bsel, k);
+  Context::cmd_dispatch(cmd, sp.final, &pr, 1);
+  Context::cmd_barrier(cmd);
+  const BsPush pt = push(VBR_BS_FINAL_TYPES, cl_sel, c_push);
+  Context::cmd_dispatch(cmd, sp.final, &pt, 1);
+  Context::cmd_barrier(cmd);
+  const BsPush pe = push(VBR_BS_FINAL_EMIT);
+  Context::cmd_dispatch(cmd, sp.final, &pe, groups_for((uint64_t(k) + VBR_BS_WG - 1) / VBR_BS_WG));
+  Context::cmd_barrier(cmd);
+  Context::cmd_barrier(cmd);
+  copy_state(cmd);
+  VkBufferCopy r{outblocks_b.buf.offset, rb_h.offset + rb_blocks, VkDeviceSize(m) * 8};
+  Context::cmd_copy(cmd, outblocks_b.buf.buffer, rb_h.buffer, {&r, 1});
+  r = VkBufferCopy{outtypes_b.buf.offset, rb_h.offset + rb_types, VkDeviceSize(m) * 4};
+  Context::cmd_copy(cmd, outtypes_b.buf.buffer, rb_h.buffer, {&r, 1});
+  if (want_hist) {
+    r = VkBufferCopy{outhist_b.buf.offset, rb_h.offset + rb_hist, VkDeviceSize(VBR_BS_MAX_TYPES) * A * 4};
+    Context::cmd_copy(cmd, outhist_b.buf.buffer, rb_h.buffer, {&r, 1});
+  }
 }
 
 void BlockSplitJob::Impl::record_step(VkCommandBuffer cmd) {
   ++res.stats.submits;
+  if (start_pending) {
+    // Cluster mode: the start has nothing to report (no adjacent merging), so it opens the
+    // first stage-3 step instead of taking a host round trip of its own.
+    record_start(cmd);
+    start_pending = false;
+  }
   if (labels_init_pending && (phase == kLevel || phase == kFinal)) {
     // Stage 3 start (the single-job run used its own submission for it).
     const BsPush p = push(VBR_BS_LABELS_INIT, bsel, k);
@@ -364,34 +452,10 @@ void BlockSplitJob::Impl::record_step(VkCommandBuffer cmd) {
     labels_init_pending = false;
   }
   switch (phase) {
-    case kStart: {
-      const VkBufferCopy rd{up_h.offset, desc_buf.offset, sizeof(BsDesc)};
-      Context::cmd_copy(cmd, up_h.buffer, desc_buf.buffer, {&rd, 1});
-      const VkBufferCopy rs{up_h.offset + align16(sizeof(BsDesc)), state_buf.offset, sizeof(BsState)};
-      Context::cmd_copy(cmd, up_h.buffer, state_buf.buffer, {&rs, 1});
-      Context::cmd_barrier(cmd);
-      if (cluster_mode) {
-        std::vector<VkBufferCopy> regions(m);
-        for (uint32_t i = 0; i < m; ++i) {
-          regions[i].srcOffset = hists.offset + VkDeviceSize(index[i]) * A * 4;
-          regions[i].dstOffset = hist_b.buf.offset + VkDeviceSize(i) * A * 4;
-          regions[i].size = VkDeviceSize(A) * 4;
-        }
-        Context::cmd_copy(cmd, hists.buffer, hist_b.buf.buffer, regions);
-        Context::cmd_barrier(cmd);
-        const BsPush p = push(1);
-        Context::cmd_dispatch(cmd, sp.hist, &p, groups_for(m));
-        cs_barrier(cmd);
-      } else {
-        const BsPush p = push();
-        Context::cmd_dispatch(cmd, sp.hist, &p, groups_for(m));
-        cs_barrier(cmd);
-        if (m >= 2) record_rounds(cmd, kRoundsFirstSubmit);
-      }
-      Context::cmd_barrier(cmd);
+    case kStart:  // (split mode)
+      record_start(cmd);
       copy_state(cmd);
       break;
-    }
     case kRounds:
       if (recorded > m + kRoundsPerSubmit) throw std::runtime_error("block split: merge rounds did not converge");
       record_rounds(cmd, kRoundsPerSubmit);
@@ -423,11 +487,10 @@ void BlockSplitJob::Impl::record_step(VkCommandBuffer cmd) {
         cs_barrier(cmd);
       }
       Context::cmd_barrier(cmd);
-      const VkBufferCopy r{gstate_b.buf.offset, rb_h.offset + rb_gstate, VkDeviceSize(G) * sizeof(BsGroupState)};
-      Context::cmd_copy(cmd, gstate_b.buf.buffer, rb_h.buffer, {&r, 1});
-      break;
-    }
-    case kCompact: {
+      // The level's compaction (labels -> roots, alive clusters -> clist[csel ^ 1], their count
+      // -> BsState::num_clusters), recorded whether or not the level converges in this step:
+      // until it has, the host ignores it and the next step re-runs it; it writes nothing the
+      // level reads (clist[csel], alive, cmat, row bests, hist, cost, parent, gstate).
       const BsPush pl = push(VBR_BS_LABELS_RESOLVE, 0, k, S + 1);
       Context::cmd_dispatch(cmd, sp.labels, &pl, groups_for((uint64_t(k) + VBR_BS_WG - 1) / VBR_BS_WG));
       Context::cmd_barrier(cmd);
@@ -435,7 +498,15 @@ void BlockSplitJob::Impl::record_step(VkCommandBuffer cmd) {
       Context::cmd_dispatch(cmd, sp.ccompact, &pc, 1);
       Context::cmd_barrier(cmd);
       Context::cmd_barrier(cmd);
-      copy_state(cmd);
+      // The final level is followed by stage 4 (cluster count from the state, same caveat); a
+      // multi-group level's successor depends on the compacted count, read back here.
+      if (level_final) {
+        record_final(cmd, csel ^ 1u, VBR_BS_NONE);
+      } else {
+        copy_state(cmd);
+      }
+      const VkBufferCopy r{gstate_b.buf.offset, rb_h.offset + rb_gstate, VkDeviceSize(G) * sizeof(BsGroupState)};
+      Context::cmd_copy(cmd, gstate_b.buf.buffer, rb_h.buffer, {&r, 1});
       break;
     }
     case kDp:
@@ -444,30 +515,9 @@ void BlockSplitJob::Impl::record_step(VkCommandBuffer cmd) {
     case kDpMore:
       record_dp_readback(cmd, rb_cap);  // rb_cap = num_runs
       break;
-    case kFinal: {
-      Context::cmd_fill(cmd, firstkey_b.buf.buffer, firstkey_b.buf.offset, VkDeviceSize(m) * 4, 0);
-      Context::cmd_barrier(cmd);
-      const BsPush pr = push(VBR_BS_FINAL_RUNS, bsel, k);
-      Context::cmd_dispatch(cmd, sp.final, &pr, 1);
-      Context::cmd_barrier(cmd);
-      const BsPush pt = push(VBR_BS_FINAL_TYPES, csel, c);
-      Context::cmd_dispatch(cmd, sp.final, &pt, 1);
-      Context::cmd_barrier(cmd);
-      const BsPush pe = push(VBR_BS_FINAL_EMIT);
-      Context::cmd_dispatch(cmd, sp.final, &pe, groups_for((uint64_t(k) + VBR_BS_WG - 1) / VBR_BS_WG));
-      Context::cmd_barrier(cmd);
-      Context::cmd_barrier(cmd);
-      copy_state(cmd);
-      VkBufferCopy r{outblocks_b.buf.offset, rb_h.offset + rb_blocks, VkDeviceSize(m) * 8};
-      Context::cmd_copy(cmd, outblocks_b.buf.buffer, rb_h.buffer, {&r, 1});
-      r = VkBufferCopy{outtypes_b.buf.offset, rb_h.offset + rb_types, VkDeviceSize(m) * 4};
-      Context::cmd_copy(cmd, outtypes_b.buf.buffer, rb_h.buffer, {&r, 1});
-      if (want_hist) {
-        r = VkBufferCopy{outhist_b.buf.offset, rb_h.offset + rb_hist, VkDeviceSize(VBR_BS_MAX_TYPES) * A * 4};
-        Context::cmd_copy(cmd, outhist_b.buf.buffer, rb_h.buffer, {&r, 1});
-      }
+    case kFinal:  // (fewer than 2 clusters: no final level)
+      record_final(cmd, csel, c);
       break;
-    }
     default:
       throw std::logic_error("BlockSplitJob::record_step: job is not running");
   }
@@ -490,14 +540,7 @@ void BlockSplitJob::Impl::finish_step() {
       }
       k = st.num_blocks;
       bsel = st.list_sel;
-      t1 = std::chrono::steady_clock::now();
-      res.stats.merge_rounds = st.rounds;
-      res.stats.blocks_after_merge = k;
-      c = k;
-      csel = 0;
-      forced = false;
-      labels_init_pending = true;
-      next_after_clusters(false);
+      begin_clustering(st.rounds);
       return;
     }
     case kLevel: {
@@ -506,59 +549,67 @@ void BlockSplitJob::Impl::finish_step() {
       const auto* gs = reinterpret_cast<const BsGroupState*>(static_cast<const uint8_t*>(rb_h.mapped) + rb_gstate);
       bool all_done = true;
       for (uint32_t g = 0; g < G; ++g) all_done = all_done && gs[g].done != 0;
-      if (all_done) {
-        phase = kCompact;
+      if (!all_done) {
+        // Only a single-group level can get here (a multi-group level records its bound S at
+        // once); the next step records up to the rest of the bound.
+        if (!single || selects >= S) throw std::runtime_error("block split: clustering did not converge");
+        chunk = std::min(S - selects, kClusterItersMaxSubmit);
         return;
       }
-      if (selects > S + 1) throw std::runtime_error("block split: clustering did not converge");
-      chunk = std::min(chunk * 2, kClusterItersMaxSubmit);
-      return;
-    }
-    case kCompact: {
+      // Converged in this step: its compaction (and final stage) results are valid.
+      uint64_t alive = 0;
+      for (uint32_t g = 0; g < G; ++g) alive += gs[g].alive_count;
       csel ^= 1u;
       c = rb_state().num_clusters;
+      if (c != alive) throw std::runtime_error("block split: inconsistent cluster count");
       if (!level_final) {
         ++res.stats.cluster_levels;
         forced = uint64_t(c) * 4 > uint64_t(level_before) * 3;
+        next_after_clusters();
+        return;
       }
-      next_after_clusters(level_final);
+      t2 = std::chrono::steady_clock::now();
+      finish_final();
       return;
     }
-    case kFinal: {
-      const BsState& st = rb_state();
-      const uint32_t runs = st.num_runs;
-      if (runs > m || st.num_types > VBR_BS_MAX_TYPES) throw std::runtime_error("block split: bad final state");
-      const uint8_t* base = static_cast<const uint8_t*>(rb_h.mapped);
-      const uint32_t* blocks = reinterpret_cast<const uint32_t*>(base + rb_blocks);
-      const uint32_t* types = reinterpret_cast<const uint32_t*>(base + rb_types);
-      res.block_type.assign(types, types + runs);
-      if (want_hist) {
-        const uint32_t* hh = reinterpret_cast<const uint32_t*>(base + rb_hist);
-        res.type_hist.assign(hh, hh + size_t(st.num_types) * A);
-      }
-      const auto t3 = std::chrono::steady_clock::now();
-      using ms = std::chrono::duration<double, std::milli>;
-      res.stats.gpu_ms = ms(t3 - t0).count();
-      res.stats.merge_ms = ms(t1 - t0).count();
-      res.stats.cluster_ms = ms(t2 - t1).count();
-      res.stats.final_ms = ms(t3 - t2).count();
-      res.block_start.resize(runs);
-      res.block_len.resize(runs);
-      for (uint32_t r = 0; r < runs; ++r) {
-        res.block_start[r] = blocks[2 * r];
-        res.block_len[r] = blocks[2 * r + 1];
-      }
-      res.num_types = st.num_types;
-      res.total_bits_q16 = st.total_bits;
-      res.single_block_bits_q16 = st.single_bits;
-      res.types_bits_q16 = st.types_bits;
-      res.fell_back_to_single = st.fallback != 0;
-      phase = kDone;
+    case kFinal:
+      finish_final();
       return;
-    }
     default:
       throw std::logic_error("BlockSplitJob::finish_step: job is not running");
   }
+}
+
+void BlockSplitJob::Impl::finish_final() {
+  const BsState& st = rb_state();
+  const uint32_t runs = st.num_runs;
+  if (runs > m || st.num_types > VBR_BS_MAX_TYPES) throw std::runtime_error("block split: bad final state");
+  const uint8_t* base = static_cast<const uint8_t*>(rb_h.mapped);
+  const uint32_t* blocks = reinterpret_cast<const uint32_t*>(base + rb_blocks);
+  const uint32_t* types = reinterpret_cast<const uint32_t*>(base + rb_types);
+  res.block_type.assign(types, types + runs);
+  if (want_hist) {
+    const uint32_t* hh = reinterpret_cast<const uint32_t*>(base + rb_hist);
+    res.type_hist.assign(hh, hh + size_t(st.num_types) * A);
+  }
+  const auto t3 = std::chrono::steady_clock::now();
+  using ms = std::chrono::duration<double, std::milli>;
+  res.stats.gpu_ms = ms(t3 - t0).count();
+  res.stats.merge_ms = ms(t1 - t0).count();
+  res.stats.cluster_ms = ms(t2 - t1).count();
+  res.stats.final_ms = ms(t3 - t2).count();
+  res.block_start.resize(runs);
+  res.block_len.resize(runs);
+  for (uint32_t r = 0; r < runs; ++r) {
+    res.block_start[r] = blocks[2 * r];
+    res.block_len[r] = blocks[2 * r + 1];
+  }
+  res.num_types = st.num_types;
+  res.total_bits_q16 = st.total_bits;
+  res.single_block_bits_q16 = st.single_bits;
+  res.types_bits_q16 = st.types_bits;
+  res.fell_back_to_single = st.fallback != 0;
+  phase = kDone;
 }
 
 // ---- DP splitter ---------------------------------------------------------------------------

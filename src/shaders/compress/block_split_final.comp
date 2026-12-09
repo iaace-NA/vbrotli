@@ -3,7 +3,8 @@
 //   mode VBR_BS_FINAL_RUNS  (single WG; p0 = blist selector, p1 = k blocks):
 //     coalesces adjacent blocks with the same cluster root into runs, writes run starts and
 //     root slots, and firstkey[root] = max(k - first run index) (firstkey pre-zeroed).
-//   mode VBR_BS_FINAL_TYPES (single WG; p0 = clist selector, p1 = c clusters <= 256):
+//   mode VBR_BS_FINAL_TYPES (single WG; p0 = clist selector, p1 = c clusters <= 256, or
+//                            VBR_BS_NONE: c = BsState::num_clusters of block_split_ccompact):
 //     type id = rank of first appearance; copies type histograms; computes the estimate
 //       total = sum_types H(type) + (runs - 1) * C_switch
 //     and falls back to a single block when total > H(whole stream).
@@ -59,7 +60,9 @@ void main() {
   } else if (pc.mode == VBR_BS_FINAL_TYPES) {
     if (gl_WorkGroupID.x != 0u) return;
     U32Ref clist = U32Ref(pc.p0 == 0u ? BS_D.clist0 : BS_D.clist1);
-    const uint c = min(pc.p1, VBR_BS_MAX_TYPES);
+    // (The host records this speculatively after a clustering level that may not have
+    // converged yet; it discards the results then, but every access stays in range.)
+    const uint c = min(pc.p1 == VBR_BS_NONE ? st.s.num_clusters : pc.p1, VBR_BS_MAX_TYPES);
     if (lid < c) {
       // Slots are clamped to the micro-block range: lavapipe's LLVM may load the NEXT list entry
       // speculatively and dereference it, so an index read past c must still be in range.
@@ -78,7 +81,7 @@ void main() {
     barrier();
     for (uint x = lid; x < alphabet; x += VBR_BS_WG) {
       uint v = 0u;
-      for (uint t = 0u; t < c; ++t) v += hist.v[sh_slot_by_rank[t] * alphabet + x];
+      for (uint t = 0u; t < c; ++t) v += hist.v[min(sh_slot_by_rank[t], BS_D.num_micro - 1u) * alphabet + x];
       sh_tot[x] = v;
     }
     barrier();
@@ -93,7 +96,7 @@ void main() {
       for (uint x = lid; x < alphabet; x += VBR_BS_WG) out_hist.v[x] = sh_tot[x];
     } else {
       for (uint t = 0u; t < c; ++t) {
-        const uint s = sh_slot_by_rank[t];
+        const uint s = min(sh_slot_by_rank[t], BS_D.num_micro - 1u);
         for (uint x = lid; x < alphabet; x += VBR_BS_WG) {
           out_hist.v[t * alphabet + x] = hist.v[s * alphabet + x];
         }
