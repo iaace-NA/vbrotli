@@ -122,8 +122,11 @@ class Compressor {
     float calibrate_mix = 0.5f;  // weight of the static model in the calibrated command /
                                  // distance costs
     float pass2_mix = 0.0f;      // q11 pass 2: same mixture (0 = libbrotli SetCost)
-    // compress_batch: streams per wave (0 = default 8); always reduced to what fits the device
-    // memory budget at the wave's largest stream (down to 1).
+    // compress_batch: streams per wave; always reduced to what fits the device memory budget at
+    // the wave's largest stream (down to 1). 0 = automatic: at q10 / q11 when the tiles-in-flight
+    // DP kernel is selectable (zopfli_tt auto), as many size-sorted streams (<= kMaxAutoWave) as
+    // reach kTtTilesInFlight DP tiles per meta-block round (~8 streams of 1 MiB, ~24 of 350 KiB);
+    // else kDefaultWave (8).
     uint32_t wave_size = 0;
     // ---- Tuning / diagnostic knobs (Milestone 7 Phase B). 0 / false / unset = the quality
     // default (PLAN.md "Phase B defaults"). ----
@@ -144,6 +147,20 @@ class Compressor {
     uint32_t zopfli_warm = 0;
     uint32_t zopfli_ncache = 0;
     bool zopfli_counters = false;
+    // M7 Phase D track 2: the tile-per-subgroup DP kernel zopfli_dp_tt (vbr::ZopfliVariant::tt;
+    // bit-exact with zopfli_dp, no barriers / atomics, fast only with thousands of tiles in
+    // flight). zopfli_tt = kZopfliTtAuto (the default): per DP submission, zopfli_dp_tt with
+    // kTtAutoLanes lanes per tile when the submission's tiles (all streams of the wave, one
+    // meta-block round) reach zopfli_tt_min_tiles and the device / tt scratch budget allow it,
+    // else zopfli_dp (zopfli_dp_fast); only for the default geometry / NCACHE without counters,
+    // zopfli_prof, zopfli_litctx or an explicit zopfli_dp_fast. 0 = never (zopfli_dp only);
+    // 1 / 4 / 8 = always zopfli_dp_tt with that many lanes per tile. zopfli_tt_wave = DP tiles per
+    // zopfli_dp_tt submission over all streams of a wave (0 = kTtTilesPerSubmit); zopfli_tt_min_tiles
+    // = the auto threshold (0 = kTtMinTilesQ10 / kTtMinTilesQ11).
+    static constexpr uint32_t kZopfliTtAuto = 0xFFFFFFFFu;
+    uint32_t zopfli_tt = kZopfliTtAuto;
+    uint32_t zopfli_tt_wave = 0;
+    uint32_t zopfli_tt_min_tiles = 0;
     // M7 Phase D: zopfli_dp_fast = vbr::ZopfliFast mask of the bit-exact DP kernels (1 fused X
     // when short_mask == 0, 2 no s_dist / phase C, 4 per-subgroup ring probes, 8 wave-uniform
     // reads); kZopfliDpFastAuto (the default) = 9 (NOSHORT + UNI) when the DP runs the default
@@ -239,13 +256,31 @@ class Compressor {
       uint32_t submissions = 0;
       double wall_ms = 0.0;
       double max_submit_ms = 0.0;
+      uint32_t dp_tiles = 0;  // largest meta-block round's DP tiles (tiles in flight)
+      uint32_t dp_tt = 0;     // zopfli_dp_tt lanes of that round (0 = zopfli_dp)
     };
+    // DP kernel selection (q10 / q11): DP submissions and their tiles (one meta-block round of
+    // a wave = all its submissions' tiles) on zopfli_dp_tt, and in total.
+    uint32_t dp_submissions = 0;
+    uint32_t dp_tt_submissions = 0;
+    uint64_t dp_tiles = 0;
+    uint64_t dp_tt_tiles = 0;
     std::vector<Wave> wave;
     std::vector<Stats> stream;  // per input, input order (wave-level timings: see Stats)
   };
 
   static constexpr uint32_t kMaxInput = (1u << 28) - (1u << 20);
   static constexpr uint32_t kDefaultWave = 8;
+  // Automatic DP kernel / wave size (Options::zopfli_tt auto, Options::wave_size 0).
+  static constexpr uint32_t kMaxAutoWave = 64;
+  static constexpr uint32_t kTtAutoLanes = 8;
+  static constexpr uint32_t kTtTilesInFlight = 4096;   // auto-W target
+  static constexpr uint32_t kTtTilesPerSubmit = 4096;  // zopfli_dp_tt tiles per submission
+  // auto: zopfli_dp_tt from this many tiles per submission. Measured crossover vs zopfli_dp f9:
+  // RX 9060 XT (32 CUs, GDDR6) ~1,070 at q10 / ~1,310 at q11; Radeon 8060S (40 CUs, LPDDR5X)
+  // ~1,610 / ~2,060 (its tt cost per tile is ~2x: bandwidth, not CU count); the larger + ~10 %.
+  static constexpr uint32_t kTtMinTilesQ10 = 1792;
+  static constexpr uint32_t kTtMinTilesQ11 = 2304;
 
   // Builds the static tables (dictionary hash ~0.5 s) and all pipelines. The Context must
   // outlive the compressor.
@@ -264,8 +299,8 @@ class Compressor {
 
   // Batch API (Milestone 7 Phase A-lite): compresses every input with the same options and
   // returns the streams in INPUT order, each bit-identical to compress(input, opts). Internally
-  // the inputs are sorted by size and run in waves of W streams (Options::wave_size, default 8,
-  // reduced per wave so that W x the per-stream working set at the wave's largest input fits the
+  // the inputs are sorted by size and run in waves of W streams (Options::wave_size; default
+  // automatic: ~kTtTilesInFlight DP tiles per wave at q10 / q11, else 8; reduced per wave so that W x the per-stream working set at the wave's largest input fits the
   // device memory budget, VBR_MAX_VRAM_MB / device memory); single-meta-block streams and
   // multi-meta-block streams (n > block_size) form separate waves. Per wave: one upload (all
   // inputs packed into one DEVICE_LOCAL buffer), every stage recorded stage-major for all W

@@ -48,6 +48,7 @@ struct Options {
   std::vector<uint32_t> bench_mib = {16, 64};
   int iters = 3;
   bool check = true;         // --no-check: benchmark only (no synthetic / per-file checks)
+  uint32_t tt = 0;           // --tt L: the tile-per-subgroup DP prototype (zopfli_dp_tt_l<L>)
   uint32_t prof = 0;         // DP phase clocks (ZopfliVariant::prof: 1 realtime, 2 cycles)
   // DP configuration (defaults: the original test setup; production q10 = --K 4 --maxz10 64
   // --smask10 0, q11 = --R 512 --maxz11 150 --smask11 0xFFFFFFFF)
@@ -56,6 +57,7 @@ struct Options {
   uint32_t smask[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
   uint32_t fast = 0;         // ZopfliVariant::fast (M7 Phase D Track 1 kernels)
 };
+uint32_t g_tt = 0;
 
 struct Result {
   std::vector<BrotliToken> tokens;
@@ -81,6 +83,10 @@ class Runner {
     smask[1] = o.smask[1];
     var.fast = o.fast;
     var.prof = o.prof;
+    if (g_tt != 0) {  // the tile-per-subgroup DP replaces zopfli_dp (fast / prof do not apply)
+      var = ZopfliVariant{};
+      var.tt = g_tt;
+    }
     zp.prepare_variant(var);
     data = c.create_device_buffer(VkDeviceSize(max_n) + 16);
     c.fill_zero(data);
@@ -557,6 +563,7 @@ int main(int argc, char** argv) {
     else if (a == "--silesia-cap") o.silesia_cap = std::strtoull(next(), nullptr, 0);
     else if (a == "--no-silesia") o.silesia = false;
     else if (a == "--dir") o.dir = next();
+    else if (a == "--tt") o.tt = g_tt = uint32_t(std::atoi(next()));
     else if (a == "--prof" || a == "--profc") {
       o.prof = a == "--prof" ? 1 : 2;
       setenv("VBR_SHADER_CLOCK", "1", 1);  // shaderDeviceClock for the DP clocks
@@ -599,8 +606,10 @@ int main(int argc, char** argv) {
   bool ok = unit_checks();
   {
     const ZopfliParser probe(*ctx);
-    std::printf("zopfli_dp variant: %s\n", probe.dp_int64() ? "int64 shared atomics (zopfli_dp_i64)"
-                                                               : "portable 32-bit (zopfli_dp)");
+    std::printf("zopfli_dp variant: %s\n", g_tt != 0 ? "tile-per-subgroup prototype (zopfli_dp_tt)"
+                                         : probe.dp_int64() ? "int64 shared atomics (zopfli_dp_i64)"
+                                                            : "portable 32-bit (zopfli_dp)");
+    if (g_tt != 0) std::printf("zopfli_dp_tt lanes per tile: %u\n", g_tt);
   }
   try {
     std::vector<std::filesystem::path> files;

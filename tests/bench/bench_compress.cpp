@@ -51,10 +51,13 @@
 //            --no-match; --only json-batch runs match-v4 / match-v5 in full as its source
 //          --match-sample-v4 N / --match-sample-v5 N: per-version override of --match-sample
 //          --validation (enable the Vulkan validation layer; off by default for timing)
+//          --wave-log: per compress_batch wave (batch mode) one stderr line "[wave corpus qN #w] W=.. dp_tiles=..
+//            kernel=tt<L>|dp: files..." (the DP kernel of its largest meta-block round, Options::zopfli_tt)
 //          --sync-stats (default) / --no-sync-stats: a second, timed compress() per stream with
 //            Context::set_submission_timing(true) -> GPU execution / sync overhead / host split and
 //            round trips (vbr::SyncStats); every MB/s figure comes from the first, untimed pass
-//          --batch W (default 8): GPU through vbr::Compressor::compress_batch in size-sorted waves of
+//          --batch W (default 0 = auto: Compressor::Options::wave_size 0, ~4,096 DP tiles per wave at
+//            q10 / q11, else 8): GPU through vbr::Compressor::compress_batch in size-sorted waves of
 //            up to W streams per corpus chunk (every corpus; json-batch is re-run as one batch);
 //            buffers pre-sized + one untimed warm-up batch before timing; no --iters; --sync-stats
 //            runs a second, timed compress_batch per chunk whose totals are attributed to the
@@ -67,6 +70,7 @@
 //            (ablation / diagnostic knobs: match_r, match_k, long_match_r, long_matches, long_match_min_bytes,
 //            max_zopfli_len,
 //            zopfli_passes, zopfli_region_tiles, zopfli_tile, zopfli_warm, zopfli_ncache, zopfli_counters,
+//            zopfli_tt (0 off, 1 / 4 / 8 forced lanes; default auto), zopfli_tt_wave, zopfli_tt_min_tiles,
 //            zopfli_dp_fast (M7 Phase D ZopfliFast mask), zopfli_prof (DP clocks, VBR_SHADER_CLOCK=1;
 //            "[zpprof ...]" line),
 //            zopfli_litctx, zopfli_litctx_alpha,
@@ -819,8 +823,10 @@ struct Total {
   // --threads runs, one per N of Opts::threads: wall (sum over chunks), sum of stream latencies.
   std::vector<double> mt_ms, mt_lat_ms;
   bool batch = false;
-  // --batch W > 1: GPU through Compressor::compress_batch (sums over the corpus chunks).
-  uint32_t wave = 0;
+  // --batch W != 1: GPU through Compressor::compress_batch (sums over the corpus chunks).
+  bool batched = false;
+  uint32_t wave = 0;          // --batch W (0 = auto)
+  uint64_t peak_bytes = 0;    // largest device-memory high-water mark of a chunk (reserve + batch)
   C::BatchStats bst{};
   std::vector<double> stages;
   bool profiled = false;
@@ -860,11 +866,12 @@ struct Opts {
   bool profile = false, tier2 = true, validation = false;
   std::vector<int> threads = {8, 16};  // parallel libbrotli baselines (--threads 8,16)
   bool batch = true;                   // json-batch corpus
-  uint32_t wave = 8;                   // --batch W: compress_batch waves of W (1 = compress() per stream)
+  uint32_t wave = 0;                   // --batch W: compress_batch waves of W (0 = auto, 1 = compress() per stream)
   uint64_t batch_lo = 150 * 1024, batch_hi = 800 * 1024;
   uint64_t chunk_bytes = 256ull << 20;
   std::string cpu_cache, csv;
   bool sync_stats = true;  // separate timed pass per stream (set_submission_timing)
+  bool wave_log = false;   // --wave-log: per compress_batch wave its DP kernel and streams (stderr)
   std::string golden_write, golden_check;
   bool golden_any() const { return !golden_write.empty() || !golden_check.empty(); }
   // Ablation (Milestone 7 Phase B): Compressor::Options overrides (--copt key=value, repeatable)
@@ -897,6 +904,9 @@ void apply_copts(const Opts& o, vbr::Compressor::Options& co) {
     else if (k == "zopfli_warm") co.zopfli_warm = u;
     else if (k == "zopfli_ncache") co.zopfli_ncache = u;
     else if (k == "zopfli_counters") co.zopfli_counters = u != 0;
+    else if (k == "zopfli_tt") co.zopfli_tt = u;
+    else if (k == "zopfli_tt_wave") co.zopfli_tt_wave = u;
+    else if (k == "zopfli_tt_min_tiles") co.zopfli_tt_min_tiles = u;
     else if (k == "zopfli_dp_fast") co.zopfli_dp_fast = u;
     else if (k == "zopfli_prof") co.zopfli_prof = u;
     else if (k == "zopfli_litctx") co.zopfli_litctx = u;
@@ -978,6 +988,11 @@ class Bench {
     if (b.streams == 0) return;
     std::fprintf(stderr, "[raw %s q%d] streams %u MB %.3f wall_ms %.1f max_submit_ms %.1f |", t.corpus.c_str(),
                  t.quality, b.streams, double(b.input_bytes) / 1e6, b.total_ms, b.max_submit_ms);
+    if (b.waves > 0) {
+      std::fprintf(stderr, " waves=%u max_W=%u peak_MiB=%.0f dp_sub=%u dp_tt_sub=%u dp_tiles=%llu dp_tt_tiles=%llu |",
+                   b.waves, b.max_wave, double(t.peak_bytes) / 1048576.0, b.dp_submissions, b.dp_tt_submissions,
+                   (unsigned long long)b.dp_tiles, (unsigned long long)b.dp_tt_tiles);
+    }
     for (uint32_t k = 0; k < C::kNumStages; ++k) {
       if (b.stage_ms[k] > 0.0) std::fprintf(stderr, " %s=%.1f", C::stage_name(k), b.stage_ms[k]);
     }
@@ -1102,7 +1117,7 @@ class Bench {
         ents.push_back(&e);
       }
     }
-    const bool waves = o_.wave > 1 && t.gpu_files > 0;
+    const bool waves = o_.wave != 1 && t.gpu_files > 0;
     std::fprintf(stderr, "[json-batch q%d] %zu streams from match-v4 / match-v5 (%sCPU %s)\n", q,
                  sub.size(), waves ? "GPU compress_batch re-run, " : "",
                  o_.threads.empty() ? "nothing" : "parallel baselines");
@@ -1150,6 +1165,8 @@ class Bench {
         rows.resize(base);
         t.gpu_ms += tmp.bst.total_ms;
         t.wave = tmp.wave;
+        t.batched = tmp.batched;
+        t.peak_bytes = std::max(t.peak_bytes, tmp.peak_bytes);
         C::BatchStats& a = t.bst;
         const C::BatchStats& b = tmp.bst;
         a.streams += b.streams;
@@ -1159,6 +1176,10 @@ class Bench {
         a.input_bytes += b.input_bytes;
         a.output_bytes += b.output_bytes;
         a.total_ms += b.total_ms;
+        a.dp_submissions += b.dp_submissions;
+        a.dp_tt_submissions += b.dp_tt_submissions;
+        a.dp_tiles += b.dp_tiles;
+        a.dp_tt_tiles += b.dp_tt_tiles;
         a.upload_ms += b.upload_ms;
         a.download_ms += b.download_ms;
         a.upload_bytes += b.upload_bytes;
@@ -1494,10 +1515,16 @@ class Bench {
       return false;
     }
     t.wave = o_.wave;
+    t.batched = true;
+    t.peak_bytes = std::max(t.peak_bytes, peak);
     C::BatchStats& a = t.bst;
     a.streams += bs.streams;
     a.waves += bs.waves;
     a.max_wave = std::max(a.max_wave, bs.max_wave);
+    a.dp_submissions += bs.dp_submissions;
+    a.dp_tt_submissions += bs.dp_tt_submissions;
+    a.dp_tiles += bs.dp_tiles;
+    a.dp_tt_tiles += bs.dp_tt_tiles;
     a.multi_block_streams += bs.multi_block_streams;
     a.input_bytes += bs.input_bytes;
     a.output_bytes += bs.output_bytes;
@@ -1525,13 +1552,15 @@ class Bench {
     // W wave slots (+ wave-shared scratch), all sized for the chunk's largest stream; divided by W
     // and attributed to each stream by bytes (x n / largest n).
     const uint64_t slots = peak > comp_base_ ? peak - comp_base_ : 0;
-    const double per_slot = W ? double(slots) / double(W) : 0.0;
+    const uint32_t Wmax = std::max(W, bs.max_wave);  // auto W: smaller streams run in larger waves
+    const double per_slot = Wmax ? double(slots) / double(Wmax) : 0.0;
     for (size_t k = 0; k < data.size(); ++k) {
       Row& r = rows[begin + k];
       r.ws_bytes = data[big].empty() ? 0 : uint64_t(per_slot * double(data[k].size()) / double(data[big].size()));
       r.delta_bytes = 0;
     }
     if (o_.sync_stats) attribute_batch(data, co, tbs, tss, twall, begin);
+    if (o_.wave_log) log_waves(data, co, bs, begin, q);
     for (size_t k = 0; k < data.size(); ++k) {
       Row& r = rows[begin + k];
       r.gpu_ms = bytes ? wall * double(data[k].size()) / double(bytes) : 0.0;
@@ -1558,6 +1587,32 @@ class Bench {
   // MB moved: by bytes over the chunk. Round trips: the wave's host waits (its submissions + its
   // share of the downloads) divided by its streams; waits by kind likewise. If the waves cannot
   // be matched (should not happen), the whole chunk is treated as one wave (pure byte share).
+  // --wave-log: compress_batch's waves (same order reconstruction as attribute_batch).
+  void log_waves(std::span<const std::span<const uint8_t>> data, const C::Options& co,
+                 const C::BatchStats& bs, size_t begin, int q) const {
+    const size_t n = data.size();
+    std::vector<uint32_t> order(n);
+    for (uint32_t i = 0; i < n; ++i) order[i] = i;
+    auto multi = [&](uint32_t i) { return data[i].size() > co.block_size; };
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+      const bool ma = multi(a), mb = multi(b);
+      if (ma != mb) return !ma;
+      return data[a].size() < data[b].size();
+    });
+    size_t i = 0;
+    for (size_t w = 0; w < bs.wave.size(); ++w) {
+      const C::BatchStats::Wave& bw = bs.wave[w];
+      std::string f;
+      for (size_t k = 0; k < bw.streams && i < n; ++k, ++i) {
+        const Row& r = rows[begin + order[i]];
+        f += " " + r.file + "(" + std::to_string(data[order[i]].size()) + ")";
+      }
+      std::fprintf(stderr, "[wave %s q%d #%zu] W=%u max_n=%u blocks=%u dp_tiles=%u kernel=%s max_submit_ms=%.1f:%s\n",
+                   rows[begin].corpus.c_str(), q, w, bw.streams, bw.max_n, bw.blocks, bw.dp_tiles,
+                   bw.dp_tt != 0 ? ("tt" + std::to_string(bw.dp_tt)).c_str() : "dp", bw.max_submit_ms, f.c_str());
+    }
+  }
+
   void attribute_batch(std::span<const std::span<const uint8_t>> data, const C::Options& co,
                        const C::BatchStats& bs, const vbr::SyncStats& ss, double twall, size_t begin) {
     const size_t n = data.size();
@@ -1740,7 +1795,7 @@ class Bench {
       }
       const size_t begin = rows.size();
       uint64_t chunk_bytes = 0;
-      const bool waves = o_.wave > 1;
+      const bool waves = o_.wave != 1;
       uint64_t chunk_total = 0;
       for (const auto& d : data) chunk_total += d.size();
       const std::string where = "[" + c.name + " q" + std::to_string(q) + "] streams " + std::to_string(i) + ".." +
@@ -1946,7 +2001,9 @@ void print_distribution(const Opts& o, const std::vector<Row>& rows, const Total
     std::printf("**Batch throughput** (%zu streams, %.1f MB, whole batch, wall clock): GPU %s MB/s "
                 "(%s)", t.files, double(t.in) / 1e6,
                 t.gpu_files ? fmt_mbps(mbps(t.gpu_in, t.gpu_ms)).c_str() : "n/a",
-                t.wave > 1 ? fmt("Compressor::compress_batch, W <= %.0f, incl. upload + readback", double(t.wave)).c_str()
+                t.batched ? fmt(t.wave != 0 ? "Compressor::compress_batch, W <= %.0f, incl. upload + readback"
+                                            : "Compressor::compress_batch, auto W <= %.0f, incl. upload + readback",
+                                double(t.wave != 0 ? t.wave : t.bst.max_wave)).c_str()
                            : "sequential compress() calls");
     for (size_t k = 0; k < o.threads.size(); ++k) {
       std::printf(", CPU %dT %s MB/s", o.threads[k], fmt_mbps(t.mt_mbps(k)).c_str());
@@ -2012,16 +2069,17 @@ void print_distribution(const Opts& o, const std::vector<Row>& rows, const Total
 // --batch W > 1: Compressor::BatchStats per (corpus, quality).
 void print_waves(const Opts& o, const std::vector<Total>& totals) {
   bool any = false;
-  for (const Total& t : totals) any |= t.wave > 1 && t.bst.waves > 0;
+  for (const Total& t : totals) any |= t.batched && t.bst.waves > 0;
   if (!any) return;
-  std::printf("\n### GPU batch waves (Compressor::compress_batch, --batch %u; timed runs only)\n\n", o.wave);
+  std::printf("\n### GPU batch waves (Compressor::compress_batch, --batch %s; timed runs only)\n\n",
+              o.wave != 0 ? std::to_string(o.wave).c_str() : "auto");
   std::printf("| quality | corpus | streams | waves | max W | multi-block streams | MB | wall ms | MB/s | "
               "upload ms | upload MB | download ms | download MB | submissions / wave | round trips / wave | "
               "split steps / wave | cluster steps / wave | max submission ms |\n");
   std::printf("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
   for (int q : o.qualities) {
     for (const Total& t : totals) {
-      if (t.quality != q || t.wave <= 1 || t.bst.waves == 0) continue;
+      if (t.quality != q || !t.batched || t.bst.waves == 0) continue;
       const C::BatchStats& b = t.bst;
       const double w = double(b.waves);
       std::printf("| %d | %s | %u | %u | %u | %u | %.1f | %.1f | %s | %.1f | %.1f | %.1f | %.2f | %.1f | %.1f | "
@@ -2150,7 +2208,7 @@ void print_time_breakdown(const Opts& o, const std::vector<Row>& rows, const std
   if (untimed) std::printf("; %zu stream(s) without timestamps", untimed);
   std::printf(").\n");
   if (battr) {
-    std::printf("\nBatch mode (--batch %u, %zu stream(s)): a second, timed compress_batch run per corpus chunk "
+    std::printf("\nBatch mode (--batch %s, %zu stream(s)): a second, timed compress_batch run per corpus chunk "
                 "(timestamps on; output checked identical); its chunk totals (wall clock, SyncStats) are "
                 "ATTRIBUTED to the streams: to each wave in proportion to its wall clock "
                 "(BatchStats::Wave::wall_ms), within the wave by bytes; MB moved by bytes over the chunk. So "
@@ -2162,7 +2220,7 @@ void print_time_breakdown(const Opts& o, const std::vector<Row>& rows, const std
                 "submission; sync overhead = blocked time - download - GPU compute; host = the rest. Round "
                 "trips = the wave's host waits (its submissions + its output download) divided by the wave's "
                 "streams; submit = compute submissions, download = output downloads.\n",
-                o.wave, battr);
+                o.wave != 0 ? std::to_string(o.wave).c_str() : "auto", battr);
   }
 }
 
@@ -2206,13 +2264,13 @@ void print_sizing(const Opts& o, const std::vector<Row>& rows, const std::vector
               "constructor allocates (tables etc.); bench-only Tier-2 tables (%.1f MiB) excluded. Streams in "
               "4 GiB = floor((4096 MiB - fixed) / p95 MiB/stream).\n",
               totals.empty() ? 0.0 : double(totals.front().bench_bytes) / mib);
-  if (o.wave > 1) {
-    std::printf("\nBatch mode (--batch %u): per corpus chunk the peak in-use during reserve + warm-up + "
+  if (o.wave != 1) {
+    std::printf("\nBatch mode (--batch %s): per corpus chunk the peak in-use during reserve + warm-up + "
                 "compress_batch minus the in-use bytes after the Compressor constructor = the W wave slots "
                 "(and wave-shared scratch) sized for the chunk's largest stream; divided by W (Compressor::reserve) "
                 "and ATTRIBUTED to each stream by bytes (x stream bytes / largest stream bytes), so the max "
                 "column is the real per-slot footprint and smaller streams get a linear share.\n",
-                o.wave);
+                o.wave != 0 ? std::to_string(o.wave).c_str() : "auto");
   }
 }
 
@@ -2610,7 +2668,10 @@ int run(int argc, char** argv) {
         }
       }
       else if (a == "--no-batch") o.batch = false;
-      else if (a == "--batch" && has) o.wave = uint32_t(std::stoul(argv[++i]));
+      else if (a == "--batch" && has) {
+        const std::string w = argv[++i];
+        o.wave = w == "auto" ? 0u : uint32_t(std::stoul(w));
+      }
       else if (a == "--batch-range" && has) {
         const std::string r = argv[++i];
         const size_t dash = r.find('-');
@@ -2624,6 +2685,7 @@ int run(int argc, char** argv) {
       else if (a == "--validation") o.validation = true;
       else if (a == "--sync-stats") o.sync_stats = true;
       else if (a == "--no-sync-stats") o.sync_stats = false;
+      else if (a == "--wave-log") o.wave_log = true;
       else if (a == "--golden-write" && has) o.golden_write = argv[++i];
       else if (a == "--golden-check" && has) o.golden_check = argv[++i];
       else if (a == "--copt" && has) {
@@ -2827,12 +2889,13 @@ int run(int argc, char** argv) {
   std::printf("# vbrotli compression benchmark\n\n");
   std::printf("- device: %s; validation %s\n", ctx.info().name.c_str(),
               ctx.validation_enabled() ? "ENABLED (timings not representative)" : "off");
-  if (o.wave > 1) {
-    std::printf("- lgwin %u; GPU time = vbr::Compressor::compress_batch() wall clock (waves of W <= %u "
+  if (o.wave != 1) {
+    std::printf("- lgwin %u; GPU time = vbr::Compressor::compress_batch() wall clock (waves of W <= %s "
                 "size-sorted streams; upload + GPU + readback) per corpus chunk, buffers pre-sized "
                 "(Compressor::reserve) and one untimed warm-up batch first; per-stream GPU ms = the "
                 "chunk's wall clock shared in proportion to size%s\n",
-                o.lgwin, o.wave, o.profile ? ", with --profile timestamps" : "");
+                o.lgwin, o.wave != 0 ? std::to_string(o.wave).c_str() : "auto",
+                o.profile ? ", with --profile timestamps" : "");
   } else {
     std::printf("- lgwin %u; GPU time = vbr::Compressor::compress() wall clock (upload + GPU + "
                 "download), best of %d after an untimed warm-up%s\n",

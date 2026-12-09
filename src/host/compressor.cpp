@@ -504,9 +504,11 @@ ZopfliVariant zp_variant(const Compressor::Options& o, bool fast_ok = false) {
   if (o.zopfli_warm != 0) v.warm = o.zopfli_warm;
   v.ncache = o.zopfli_ncache;
   v.counters = o.zopfli_counters;
+  // a forced zopfli_dp_tt (the automatic one is chosen per DP round: Impl::dp_plan)
+  v.tt = o.zopfli_tt != Compressor::Options::kZopfliTtAuto ? o.zopfli_tt : 0;
   if (o.zopfli_dp_fast == Compressor::Options::kZopfliDpFastAuto) {
     const bool eligible = fast_ok && v.same_geometry_as_default() && v.ncache == 0 && !v.counters &&
-                          o.zopfli_litctx == 0;
+                          o.zopfli_litctx == 0 && v.tt == 0;
     v.fast = eligible ? kZpFastDefault : 0;
   } else {
     v.fast = o.zopfli_dp_fast;
@@ -643,6 +645,7 @@ struct Compressor::Impl {
       p_emit, p_emitlit, p_rleopt, p_lkeys, p_lmatch, p_zmerge, p_tokhist, p_calcosts;
   std::vector<std::pair<std::string, Pipeline>> p_tokhist_v;  // ZopfliVariant geometries
   Pipeline p_ctxlit, p_ctxcost;  // Options::zopfli_litctx oracle (created on first use)
+  Buffer tt_scr;                 // Options::zopfli_tt DP scratch (grow-only, first use)
   Buffer ctx_lut, blen_tab;  // shared constant tables
 
   std::vector<std::unique_ptr<Slot>> slots;
@@ -668,6 +671,10 @@ struct Compressor::Impl {
     double abort_ms = 0.0;
     double log_ms = 0.0;  // VBR_LOG_SUBMIT_MS: report slower submissions on stderr
     uint32_t last_stage = ~0u;
+    // DP kernel selection (BatchStats::dp_*, Wave::dp_tiles / dp_tt)
+    uint32_t dp_submissions = 0, dp_tt_submissions = 0;
+    uint64_t dp_tiles = 0, dp_tt_tiles = 0;
+    uint32_t round_tiles = 0, round_tt = 0;
   } wr;
   std::vector<CmdTape> tapes;
   std::vector<Slot*> rb_slots;  // slots whose readback must be invalidated after a submission
@@ -740,6 +747,7 @@ struct Compressor::Impl {
     for (auto& [name, p] : p_tokhist_v) ctx.destroy_pipeline(p);
     ctx.destroy_pipeline(p_ctxlit);
     ctx.destroy_pipeline(p_ctxcost);
+    ctx.destroy_buffer(tt_scr);
   }
 
   // Diagnostic ZopfliParser variant of the options: pipelines (zp + zp_tokhist geometry).
@@ -773,6 +781,115 @@ struct Compressor::Impl {
       if (name == g) return p;
     }
     return p_tokhist;
+  }
+
+  // ---- automatic DP kernel (zopfli_dp_tt) and wave size ----------------------------------------
+
+  // Lanes of the automatic zopfli_dp_tt for o (0 = not selectable: zopfli_dp only).
+  uint32_t tt_auto_lanes(const Options& o) const {
+    if (o.quality < 10 || o.zopfli_tt != Options::kZopfliTtAuto) return 0;
+    if (o.zopfli_dp_fast != Options::kZopfliDpFastAuto || o.zopfli_prof != 0 || o.zopfli_litctx != 0 ||
+        o.zopfli_counters) {
+      return 0;
+    }
+    const ZopfliVariant v = zp_variant(o);
+    if (!v.same_geometry_as_default() || v.ncache != 0) return 0;
+    return zp.tt_subgroup_ok(kTtAutoLanes) ? kTtAutoLanes : 0;
+  }
+  // zopfli_dp_tt lanes the DP of o may use (forced or automatic; 0 = none).
+  uint32_t tt_lanes(const Options& o) const {
+    if (o.quality < 10) return 0;
+    const uint32_t f = zp_variant(o).tt;
+    return f != 0 ? f : tt_auto_lanes(o);
+  }
+  static ZopfliVariant tt_variant(const Options& o, uint32_t lanes) {
+    ZopfliVariant v = zp_variant(o);
+    v.fast = 0;
+    v.prof = 0;
+    v.tt = lanes;
+    return v;
+  }
+  static uint32_t tt_min_tiles(const Options& o) {
+    if (o.zopfli_tt_min_tiles != 0) return o.zopfli_tt_min_tiles;
+    return o.quality >= 11 ? kTtMinTilesQ11 : kTtMinTilesQ10;
+  }
+  static uint32_t tt_wave_tiles(const Options& o) {
+    return o.zopfli_tt_wave != 0 ? o.zopfli_tt_wave : kTtTilesPerSubmit;
+  }
+  // DP tiles of one meta-block round of a stream of n bytes (its largest meta-block).
+  static uint32_t round_tiles_of(uint32_t n, const Options& o) {
+    return ZopfliParser::tiles(std::min(n, o.block_size), zp_variant(o).tile);
+  }
+  // Auto wave size (Options::wave_size 0): with zopfli_dp_tt selectable, the streams per wave
+  // that reach kTtTilesInFlight DP tiles per round (see compress_batch); else kDefaultWave.
+  bool auto_wave(const Options& o) const { return o.wave_size == 0 && tt_lanes(o) != 0; }
+  uint32_t auto_wave_for(uint32_t n, const Options& o) const {
+    const uint32_t t = std::max(round_tiles_of(n, o), 1u);
+    return std::clamp<uint32_t>(kTtTilesInFlight / t, 1, kMaxAutoWave);
+  }
+  // Grows the zopfli_dp_tt scratch to `bytes` if the device memory budget allows (forced: always
+  // tries). False = it does not fit (the caller runs zopfli_dp).
+  bool ensure_tt_scratch(VkDeviceSize bytes, bool forced) {
+    if (tt_scr.size >= bytes) return true;
+    if (!forced) {
+      const uint64_t budget = budget_bytes();
+      const uint64_t headroom = std::max<uint64_t>(64ull << 20, budget / 16);
+      const uint64_t in_use = ctx.memory_in_use_bytes();
+      const uint64_t after = (in_use > tt_scr.size ? in_use - tt_scr.size : 0) + bytes;
+      if (after + headroom > budget) return false;
+    }
+    ctx.destroy_buffer(tt_scr);
+    tt_scr = ctx.create_device_buffer(bytes);
+    return true;
+  }
+  // DP plan of one meta-block round over streams of tiles[i] DP tiles: zopfli_dp_tt lanes (0 =
+  // zopfli_dp) and the per-stream tile chunk of each submission. zopfli_dp_tt: the largest chunk
+  // whose submission holds <= tt_wave_tiles tiles over all streams, evened out over the
+  // submissions it needs; used when the mean tiles per submission reach tt_min_tiles (forced:
+  // always) and its scratch (per stream the groups of its chunk) fits the memory budget.
+  struct DpPlan {
+    uint32_t tt = 0;
+    uint32_t chunk = 0;
+  };
+  DpPlan dp_plan(const std::vector<uint32_t>& tiles, const Options& o) {
+    DpPlan p;
+    uint32_t max_nt = 0;
+    uint64_t total = 0;
+    for (uint32_t t : tiles) {
+      max_nt = std::max(max_nt, t);
+      total += t;
+    }
+    const uint32_t A = std::max<uint32_t>(uint32_t(tiles.size()), 1);
+    p.chunk = std::max<uint32_t>(1, std::min<uint32_t>(kDpTilesPerSubmit, kDpTilesPerWave / A));
+    const uint32_t forced = zp_variant(o).tt;
+    const uint32_t lanes = forced != 0 ? forced : tt_auto_lanes(o);
+    if (lanes == 0 || max_nt == 0) return p;
+    const uint64_t cap = tt_wave_tiles(o);
+    auto fill = [&](uint32_t c) {
+      uint64_t f = 0;
+      for (uint32_t t : tiles) f += std::min(t, c);
+      return f;
+    };
+    uint32_t lo = 1, hi = max_nt;  // the largest c with fill(c) <= cap (at least 1)
+    while (lo < hi) {
+      const uint32_t mid = lo + (hi - lo + 1) / 2;
+      if (fill(mid) <= cap) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const uint32_t k = (max_nt + lo - 1) / lo;  // submissions per pass
+    const uint32_t c = (max_nt + k - 1) / k;
+    if (forced == 0 && total / k < tt_min_tiles(o)) return p;
+    const ZopfliVariant v = tt_variant(o, lanes);
+    VkDeviceSize scr = 0;
+    for (uint32_t t : tiles) scr += ZopfliParser::tt_scratch_bytes(std::min(t, c), v);
+    if (!ensure_tt_scratch(scr, forced != 0)) return p;
+    zp.prepare_variant(v);
+    p.tt = lanes;
+    p.chunk = c;
+    return p;
   }
 
   static void dispatch(VkCommandBuffer cmd, const Pipeline& p, const void* pc, uint64_t items) {
@@ -976,7 +1093,13 @@ struct Compressor::Impl {
     uint64_t budget = ctx.memory_budget_bytes();
     if (budget == 0) budget = ctx.info().device_local_bytes;
     const uint64_t in_use = ctx.memory_in_use_bytes();
-    const uint64_t held = held_bytes(0) + wave_in.size + wave_out.size + up_h.size + dl_h.size;
+    // zopfli_dp_tt scratch (when the DP may select it): its share of one stream's round tiles
+    // counts per slot like the slot buffers (kTtTilesInFlight tiles: ~70 KiB per tile)
+    const uint32_t ttl = tt_lanes(o);
+    const uint64_t tt_fp =
+        ttl != 0 ? ZopfliParser::tt_scratch_bytes(round_tiles_of(z.blk, o), tt_variant(o, ttl)) : 0;
+    const uint64_t held = held_bytes(0) + wave_in.size + wave_out.size + up_h.size + dl_h.size +
+                          (ttl != 0 ? tt_scr.size : 0);
     const uint64_t fixed = in_use > held ? in_use - held : 0;
     uint64_t parser_extra = 0;
     if ((o.quality < 10 || o.calibrate_costs) && z.blk > parser_n) {
@@ -984,7 +1107,8 @@ struct Compressor::Impl {
       if (parser) parser_extra = parser_extra > uint64_t(parser_n) * 36 ? parser_extra - uint64_t(parser_n) * 36 : 0;
     }
     const uint64_t headroom = std::max<uint64_t>(64ull << 20, budget / 16);
-    const uint64_t fp = slot_footprint(z, q_block_refine(o)) + al(VkDeviceSize(z.n) + 64);  // + staging of its input
+    const uint64_t fp = slot_footprint(z, q_block_refine(o)) + al(VkDeviceSize(z.n) + 64) +  // + staging of its input
+                        tt_fp;
     const uint64_t used = fixed + parser_extra + headroom;
     const uint64_t avail = budget > used ? budget - used : 0;
     const uint64_t w = fp != 0 ? avail / fp : want;
@@ -1758,15 +1882,42 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
       }
       const int passes = int(dp_passes(o));
       const uint32_t T = zp_variant(o).tile;
-      const uint32_t chunk = std::max<uint32_t>(
-          1, std::min<uint32_t>(kDpTilesPerSubmit, kDpTilesPerWave / uint32_t(A.size())));
-      uint32_t max_nt = 0;
-      for (Slot* s : A) max_nt = std::max(max_nt, ZopfliParser::tiles(s->len, T));
+      // DP kernel of this round (Options::zopfli_tt): zopfli_dp_tt with enough tiles in flight
+      std::vector<uint32_t> nt;
+      uint32_t max_nt = 0, sum_nt = 0;
+      for (Slot* s : A) {
+        nt.push_back(ZopfliParser::tiles(s->len, T));
+        max_nt = std::max(max_nt, nt.back());
+        sum_nt += nt.back();
+      }
+      const DpPlan plan = dp_plan(nt, o);
+      const uint32_t chunk = plan.chunk;
+      const ZopfliVariant tv = tt_variant(o, plan.tt);
+      if (sum_nt >= wr.round_tiles) {
+        wr.round_tiles = sum_nt;
+        wr.round_tt = plan.tt;
+      }
       for (int pass = 1; pass <= passes; ++pass) {
         for (uint32_t t0 = 0; t0 < max_nt; t0 += chunk) {
           std::vector<Slot*> D;
+          std::vector<VkDeviceSize> scr;  // zopfli_dp_tt scratch offset per stream of D
+          VkDeviceSize off = 0;
+          uint32_t sub_tiles = 0;
           for (Slot* s : A) {
-            if (t0 < ZopfliParser::tiles(s->len, T)) D.push_back(s);
+            const uint32_t t = ZopfliParser::tiles(s->len, T);
+            if (t0 >= t) continue;
+            D.push_back(s);
+            scr.push_back(off);
+            const uint32_t n = std::min(t, t0 + chunk) - t0;
+            sub_tiles += n;
+            if (plan.tt != 0) off += ZopfliParser::tt_scratch_bytes(n, tv);
+          }
+          if (off > tt_scr.size) throw std::logic_error("Compressor: zopfli_dp_tt scratch too small");
+          ++wr.dp_submissions;
+          wr.dp_tiles += sub_tiles;
+          if (plan.tt != 0) {
+            ++wr.dp_tt_submissions;
+            wr.dp_tt_tiles += sub_tiles;
           }
           submit([&](VkCommandBuffer cmd) {
             run_stage(cmd, D, kStZopfliDp, [&](VkCommandBuffer c, Slot& s) {
@@ -1778,6 +1929,11 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
               }
               da.tile_begin = t0;
               da.tile_end = std::min(ZopfliParser::tiles(s.len, T), t0 + chunk);
+              if (plan.tt != 0) {
+                const size_t si = size_t(std::find(D.begin(), D.end(), &s) - D.begin());
+                da.variant = tv;
+                da.tt_scratch = tt_scr.address + scr[si];
+              }
               zp.record_dp(c, da, s.zws);
             });
           });
@@ -2228,7 +2384,13 @@ void Compressor::Impl::run_wave(const std::vector<Item>& items, const Options& o
     wv.submissions = wr.submissions;
     wv.wall_ms = ms_since(t_wave);
     wv.max_submit_ms = wr.max_submit_ms;
+    wv.dp_tiles = wr.round_tiles;
+    wv.dp_tt = wr.round_tt;
     bstats->wave.push_back(wv);
+    bstats->dp_submissions += wr.dp_submissions;
+    bstats->dp_tt_submissions += wr.dp_tt_submissions;
+    bstats->dp_tiles += wr.dp_tiles;
+    bstats->dp_tt_tiles += wr.dp_tt_tiles;
     ++bstats->waves;
     bstats->max_wave = std::max(bstats->max_wave, W);
     bstats->streams += W;
@@ -2284,13 +2446,26 @@ std::vector<std::vector<uint8_t>> Compressor::compress_batch(
     return inputs[a].size() < inputs[b].size();
   });
   const uint32_t want = o.wave_size != 0 ? o.wave_size : kDefaultWave;
+  // Auto W (wave_size 0 with zopfli_dp_tt selectable): size-sorted streams while their DP tiles
+  // per meta-block round stay within kTtTilesInFlight (<= kMaxAutoWave streams, at least one).
+  const bool autow = m.auto_wave(o);
   size_t i = 0;
   while (i < order.size()) {
     // W from the footprint of the largest stream the wave could contain (sorted ascending).
     size_t j = i;
-    while (j + 1 < order.size() && j + 1 < i + want && multi(order[j + 1]) == multi(order[i])) ++j;
+    if (autow) {
+      uint64_t tiles = Impl::round_tiles_of(uint32_t(inputs[order[i]].size()), o);
+      while (j + 1 < order.size() && j + 1 < i + kMaxAutoWave && multi(order[j + 1]) == multi(order[i])) {
+        const uint32_t t = Impl::round_tiles_of(uint32_t(inputs[order[j + 1]].size()), o);
+        if (tiles + t > kTtTilesInFlight) break;
+        tiles += t;
+        ++j;
+      }
+    } else {
+      while (j + 1 < order.size() && j + 1 < i + want && multi(order[j + 1]) == multi(order[i])) ++j;
+    }
     const SlotSize zmax = size_for(uint32_t(inputs[order[j]].size()), o);
-    const uint32_t W = std::min<uint32_t>(m.pick_wave(zmax, want, o), uint32_t(j - i + 1));
+    const uint32_t W = std::min<uint32_t>(m.pick_wave(zmax, uint32_t(j - i + 1), o), uint32_t(j - i + 1));
     std::vector<Impl::Item> items;
     for (size_t k = i; k < i + W; ++k) items.push_back(Impl::Item{order[k], inputs[order[k]]});
     m.run_wave(items, o, out, stats ? &stats->stream : nullptr, stats);
@@ -2319,10 +2494,18 @@ std::vector<std::vector<uint8_t>> Compressor::compress_batch(
 uint32_t Compressor::reserve(uint32_t max_n, const Options& o, uint32_t wave) {
   check_options(o);
   Impl& m = *impl_;
-  const uint32_t want = wave != 0 ? wave : (o.wave_size != 0 ? o.wave_size : kDefaultWave);
+  const uint32_t want = wave != 0 ? wave
+                       : o.wave_size != 0 ? o.wave_size
+                       : m.auto_wave(o) ? m.auto_wave_for(max_n, o)
+                                        : kDefaultWave;
   const SlotSize z = size_for(max_n, o);
   const uint32_t W = m.pick_wave(z, want, o);
   m.prepare(W, z, o);
+  if (m.tt_lanes(o) != 0) {
+    // the zopfli_dp_tt pipeline and scratch of a round of W streams of max_n (if selected)
+    m.prepare_variant(o);
+    (void)m.dp_plan(std::vector<uint32_t>(W, Impl::round_tiles_of(max_n, o)), o);
+  }
   return W;
 }
 

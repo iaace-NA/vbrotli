@@ -1,0 +1,539 @@
+// q10/q11 tiled optimal parse, "tile-per-thread" prototype (Milestone 7 Phase D track 2;
+// diagnostic, opt-in: vbr::ZopfliVariant::tt, never the production DP). Same tile geometry,
+// edge set, cost model and tie-breaks as zopfli_dp.glsl (bit-exact paths), but the DP of a tile
+// runs in LPT lanes (1, 4 or 8) of ONE subgroup, as the plain forward DP of the CPU reference
+// (node by node: resolve, then relax its out-edges): no workgroup barriers and no atomics in the
+// DP. Parallelism comes from the tiles: TPW tiles per workgroup of TPW * LPT threads.
+//
+// Per-tile node state lives in global scratch (pc.scratch, ZopfliParser::tt_scratch_bytes):
+//   A[j] = (copy-in cost, key, copy-in distance, final edge info)   uvec4 per node
+//   B[j] = distance ring (r0..r3) of the resolved node j              uvec4 per node
+// interleaved per workgroup as [j][tile] so lanes at the same node coalesce, plus a 256-entry
+// pass-1 literal cost table per tile. Key = len << 4 | cand: for a fixed target node this orders
+// exactly like vbr_zp_key (whose source tag is monotone in len), so (cost, key) minima, and the
+// paths, equal zopfli_dp's.
+// LPT > 1: node j (and every target j) is OWNED by lane j % LPT of its tile: only the owner
+// reads / writes A[j] / B[j]; values other lanes need are passed by subgroupShuffle (no
+// cross-lane memory traffic, so no memory barriers). Out-edges of a node are split by target
+// owner; the 16 ring probes and 32 short-copy candidates by index.
+// Cost tables: command + distance tables (16 bits per entry) in shared memory for up to TT_NREG
+// cost regions per workgroup (else read from pc.costs); literal costs per tile from scratch
+// (pass 1: window histogram, computed by the workgroup at the start) or pc.costs (pass 2).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "vbr_shared.h"
+#include "vbr_zopfli_abi.h"
+
+#ifndef TT_LPT
+#define TT_LPT 1  // plain integers (used in #if)
+#endif
+#ifndef TT_TPW
+#define TT_TPW 32
+#endif
+#define LPT uint(TT_LPT)
+#define TPW uint(TT_TPW)
+#define TT_WG (TT_LPT * TT_TPW)
+#define TT_NODES (VBR_ZP_DOMAIN + 1u)
+// TT_CPF: prefetch node j + 1's candidates while node j works (double-buffered in registers:
+// ~16 more VGPRs, fewer waves per SIMD); default off.
+#ifndef TT_CPF
+#define TT_CPF 0
+#endif
+#define TT_NREG 1u  // shared memory limits occupancy (<= 2 KiB per wave32 workgroup for 16 waves
+                    // per SIMD); tiles of another region read pc.costs
+#define TT_CD_WORDS 384u  // (704 command + 64 distance entries) / 2
+layout(local_size_x = TT_WG) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer TtU32RO {
+  uint v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer TtU2RO {
+  uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer TtU2WO {
+  uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TtRec {
+  uvec4 v[];
+};
+// literal tables: written by the whole workgroup, read by the tile's lanes
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer TtLit {
+  uint v[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t data;
+  uint64_t cands;
+  uint64_t dcands;
+  uint64_t costs;
+  uint64_t main_out;
+  uint64_t warm_out;
+  uint n;
+  uint K;
+  uint cand_base;
+  uint cand_end;
+  uint tile_begin;
+  uint tile_end;
+  uint window;
+  uint max_zopfli_len;
+  uint region_tiles;
+  uint abs_base;
+  uint back_base;
+  uint short_mask;
+  uint64_t scratch;  // ZopfliParser::tt_scratch_bytes(tile_end - tile_begin, variant)
+} pc;
+
+shared uint s_cd[TT_NREG][TT_CD_WORDS];
+#define s_hist s_cd[0]  // pass-1 window histogram (before the static table is written)
+
+// Lane-group helpers: lanes [base, base + LPT) of the subgroup hold one tile.
+#if TT_LPT > 1
+#define BCAST(x, owner) subgroupShuffle((x), lbase + (owner))
+#define CMIN(x) subgroupClusteredMin((x), LPT)
+#define OWNS(j) (((j) & (LPT - 1u)) == lane)
+#else
+#define BCAST(x, owner) (x)
+#define CMIN(x) (x)
+#define OWNS(j) true
+#endif
+
+uint g_rlds;   // shared-memory region slot of the tile's command / distance table, or ~0u
+uint g_rglob;  // pc.costs word offset of the tile's region table (when g_rlds == ~0u)
+
+uint tcd(uint e) {  // command (e < 704) / distance (704 + sym) cost
+  if (g_rlds != 0xFFFFFFFFu) return (s_cd[g_rlds][e >> 1u] >> (16u * (e & 1u))) & 0xFFFFu;
+  return min(TtU32RO(pc.costs).v[g_rglob + VBR_ZP_TAB_CMD + e], 0xFFFFu);
+}
+#define TDIST(s) tcd(VBR_ZP_NUM_CMD + (s))
+
+uint load4(uint o) {
+  TtU32RO d32 = TtU32RO(pc.data);
+  const uint w0 = d32.v[o >> 2u];
+  const uint sh = 8u * (o & 3u);
+  if (sh == 0u) return w0;
+  return (w0 >> sh) | (d32.v[(o >> 2u) + 1u] << (32u - sh));
+}
+
+uint ring_dist(uvec4 rg, uint r) {
+  const uint base = rg[vbr_zp_ring_idx(r)];
+  return base == 0u ? 0u : uint(int(base) + vbr_zp_ring_off(r));
+}
+
+TtRec g_A, g_B;  // this workgroup's node records (index j * TPW + tile)
+uint g_ti;
+
+void relax(uint tgt, uint c, uint key, uint dist) {
+  const uint i = tgt * TPW + g_ti;
+  const uvec2 cur = g_A.v[i].xy;
+  if (c < cur.x || (c == cur.x && key < cur.y)) g_A.v[i].xyz = uvec3(c, key, dist);
+}
+
+uint seg_cost(uint l, uint ic, uint iext, uint sc, uint dpart) {
+  const uint cc = vbr_ce_copy_code(l);
+  const uint cext = VBR_ZP_ONE * vbr_zp_copy_extra(cc);
+  if (sc == 0u) {
+    const uint cmd = vbr_ce_combine(ic, cc, true);
+    return tcd(cmd) + iext + cext + (cmd < 128u ? 0u : TDIST(0u));
+  }
+  return tcd(vbr_ce_combine(ic, cc, false)) + iext + cext + dpart;
+}
+
+// Copy edges of lengths l = lo..hi (owned targets) from node j with fixed distance part:
+// sc = short code of the distance (0: "last distance" command), dpart = distance cost
+// (sc != 0). cost = node cost; ic / iext = insert code / its extra-bit cost. The targets of a
+// segment are distinct, so TT_RB of them are loaded before any is stored (memory parallelism).
+#ifndef TT_RB
+#define TT_RB 4u
+#endif
+void relax_seg(uint j, uint lo, uint hi, uint cost, uint ic, uint iext, uint sc, uint dpart,
+               uint cand, uint dist, uint lane) {
+#if TT_LPT > 1
+  uint l = lo + ((lane - j - lo) & (LPT - 1u));
+#else
+  uint l = lo;
+#endif
+  for (; l <= hi; l += TT_RB * LPT) {
+    uint c[TT_RB];
+    uvec2 cur[TT_RB];
+    for (uint u = 0u; u < TT_RB; ++u) {
+      const uint ll = l + u * LPT;
+      c[u] = VBR_ZP_INF;
+      cur[u] = uvec2(0u);
+      if (ll <= hi) {
+        c[u] = cost + seg_cost(ll, ic, iext, sc, dpart);
+        cur[u] = g_A.v[(j + ll) * TPW + g_ti].xy;
+      }
+    }
+    for (uint u = 0u; u < TT_RB; ++u) {
+      const uint ll = l + u * LPT;
+      const uint key = (ll << 4u) | cand;
+      if (ll <= hi && (c[u] < cur[u].x || (c[u] == cur[u].x && key < cur[u].y))) {
+        g_A.v[(j + ll) * TPW + g_ti].xyz = uvec3(c[u], key, dist);
+      }
+    }
+  }
+}
+
+void main() {
+  const uint lid = gl_LocalInvocationID.x;
+  const uint ti = lid / LPT;
+  const uint lane = lid % LPT;
+#if TT_LPT > 1
+  const uint lbase = gl_SubgroupInvocationID - lane;
+#endif
+  const uint g = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  const uint tw = pc.tile_begin + g * TPW;  // first tile of the workgroup
+  if (tw >= pc.tile_end) return;               // uniform per workgroup
+  const uint t = tw + ti;
+  const bool valid = t < pc.tile_end && t * VBR_ZP_TILE < pc.n;
+  g_ti = ti;
+  const uint64_t rec_bytes = uint64_t(TT_NODES * TPW) * 16ul;  // one of A / B
+  const uint64_t wg_bytes = 2ul * rec_bytes + uint64_t(TPW) * 1024ul;
+  const uint64_t wbase = pc.scratch + uint64_t(g) * wg_bytes;
+  g_A = TtRec(wbase);
+  g_B = TtRec(wbase + rec_bytes);
+  const uint64_t lit_base = wbase + 2ul * rec_bytes;
+  TtU32RO data32 = TtU32RO(pc.data);
+  const uint A0 = pc.abs_base;
+
+  // ---- cost tables (shared memory: command + distance; scratch: pass-1 literals) -------------
+  const uint tlast = min(pc.tile_end, tw + TPW) - 1u;
+  const uint RT = pc.region_tiles;
+  const uint r0 = tw / RT;
+  if (pc.costs == 0ul) {
+    // literal tables of the workgroup's tiles, one tile at a time (window histogram)
+    for (uint i = lid; i < 256u; i += TT_WG) s_hist[i] = 0u;
+    barrier();
+    for (uint k = 0u; k < TPW; ++k) {
+      const uint tk = tw + k;
+      if (tk >= pc.tile_end || tk * VBR_ZP_TILE >= pc.n) break;  // uniform
+      const uint T0k = tk * VBR_ZP_TILE;
+      const uint ws = (T0k >= VBR_ZP_LIT_MARGIN) ? T0k - VBR_ZP_LIT_MARGIN : 0u;
+      const uint we = min(pc.n, T0k + VBR_ZP_TILE + VBR_ZP_LIT_MARGIN);
+      for (uint w = (ws >> 2u) + lid; w < (we + 3u) >> 2u; w += TT_WG) {
+        const uint v = data32.v[(A0 >> 2u) + w];
+        for (uint b = 0u; b < 4u; ++b) {
+          if (4u * w + b < we) atomicAdd(s_hist[(v >> (8u * b)) & 0xFFu], 1u);
+        }
+      }
+      barrier();
+      TtLit lt = TtLit(lit_base + uint64_t(k) * 1024ul);
+      for (uint i = lid; i < 256u; i += TT_WG) {
+        lt.v[i] = min(vbr_zp_static_lit_cost(we - ws, s_hist[i]), 0xFFFFu);
+        s_hist[i] = 0u;
+      }
+      barrier();
+    }
+    memoryBarrierBuffer();
+    // static command / distance table (after the literals: s_hist aliases this slot)
+    for (uint w = lid; w < TT_CD_WORDS; w += TT_WG) {
+      uint v2[2];
+      for (uint h = 0u; h < 2u; ++h) {
+        const uint e = 2u * w + h;
+        v2[h] = min(e < VBR_ZP_NUM_CMD ? vbr_zp_static_cmd_cost(e)
+                                       : vbr_zp_static_dist_cost(e - VBR_ZP_NUM_CMD), 0xFFFFu);
+      }
+      s_cd[0][w] = v2[0] | (v2[1] << 16u);
+    }
+  } else {
+    const uint nreg = min(tlast / RT - r0 + 1u, TT_NREG);
+    TtU32RO ct = TtU32RO(pc.costs);
+    for (uint w = lid; w < nreg * TT_CD_WORDS; w += TT_WG) {
+      const uint rr = w / TT_CD_WORDS, ww = w - rr * TT_CD_WORDS;
+      const uint o = (r0 + rr) * VBR_ZP_TAB_SIZE + VBR_ZP_TAB_CMD + 2u * ww;
+      s_cd[rr][ww] = min(ct.v[o], 0xFFFFu) | (min(ct.v[o + 1u], 0xFFFFu) << 16u);
+    }
+  }
+  barrier();
+
+  // ---- per-tile state ----------------------------------------------------------------------
+  uint T0 = 0u, a = 0u, D = 0u;
+  if (valid) {
+    T0 = t * VBR_ZP_TILE;
+    a = (T0 >= VBR_ZP_WARM) ? T0 - VBR_ZP_WARM : 0u;
+    D = min(pc.n, T0 + VBR_ZP_TILE) - a;
+  }
+  const uint aA = A0 + a;  // absolute domain start
+  TtLit litt;
+  if (pc.costs == 0ul) {
+    g_rlds = 0u;
+    g_rglob = 0u;
+    litt = TtLit(lit_base + uint64_t(ti) * 1024ul);
+  } else {
+    const uint reg = t / RT;
+    g_rglob = reg * VBR_ZP_TAB_SIZE;
+    g_rlds = (reg - r0 < TT_NREG) ? reg - r0 : 0xFFFFFFFFu;
+    litt = TtLit(pc.costs + uint64_t(g_rglob) * 4ul);
+  }
+  for (uint j = lane; valid && j <= D; j += LPT) g_A.v[j * TPW + ti] = uvec4(VBR_ZP_INF, VBR_ZP_INF, 0u, 0u);
+  TtU2WO mo = TtU2WO(pc.main_out);
+  TtU2WO wo = TtU2WO(pc.warm_out);
+
+  // ---- forward DP --------------------------------------------------------------------------
+  // Node j + 1 is final once node j - 1 has relaxed its edges (every edge has >= 2 bytes), so
+  // its record A[j + 1], the ring B[src] of its copy-in source, its candidates and input word
+  // are loaded while node j works (software pipelining of the serial chain).
+#if TT_LPT > 1
+  const uint Dloop = subgroupMax(valid ? D : 0u);
+#else
+  const uint Dloop = D;
+#endif
+  uint pcost = 0u, pins = 0u;
+  uvec4 pring = uvec4(0u);
+  uvec4 rJ = uvec4(VBR_ZP_INF, 0u, 0u, 0u);  // A[j] (j > 0), all lanes
+  uvec4 rsJ = uvec4(0u);                     // B[src of j] if node j is a copy-in
+  uint litJ = 0u;                            // literal cost of edge j - 1 -> j
+  uint cur4 = (valid && D >= 1u) ? load4(aA) : 0u;  // input bytes at node j
+  uvec2 cJ[8];                                 // candidates of node j
+  uvec2 dJ = uvec2(0u);
+  const bool hasc = pc.dcands != 0ul;
+  TtU2RO cv = TtU2RO(pc.cands);
+  for (uint s = 0u; s < 8u; ++s) cJ[s] = uvec2(0x10000u, 0u);
+#if TT_CPF
+  if (valid && D >= VBR_ZP_MIN_LEN) {
+    if (a >= pc.cand_base && a < pc.cand_end) {
+      for (uint s = 0u; s < 8u && s < pc.K; ++s) cJ[s] = cv.v[(a - pc.cand_base) * pc.K + s];
+    }
+    if (hasc) dJ = TtU2RO(pc.dcands).v[a];
+  }
+#endif
+  const bool run = LPT > 1u || valid;  // LPT > 1: subgroup-uniform loop (shuffles)
+  for (uint j = 0u; run && j <= Dloop; ++j) {
+    const bool act = valid && j <= D;
+    // -- resolve node j
+    uint cost = 0u, ins = 0u, info = 0u;
+    uvec4 ring = pring;
+    const bool copy = act && j > 0u && rJ.x <= pcost + litJ;
+    const uint len = (rJ.y >> 4u) & 0xFFFFu;
+    if (copy) {
+      cost = rJ.x;
+      ring = ((rJ.z & 0x80000000u) != 0u || rJ.z == rsJ.x) ? rsJ : uvec4(rJ.z, rsJ.xyz);
+      info = VBR_ZP_NODE | ((rJ.y & 0xFu) << 16u) | len;
+    } else if (j > 0u) {
+      cost = pcost + litJ;
+      ins = min(pins + 1u, VBR_ZP_MAX_INS);
+      info = VBR_ZP_LIT_INFO;
+    }
+    const uint pos = a + j;  // frame
+    const uint posA = A0 + pos;
+    if (act && OWNS(j)) {
+      g_A.v[j * TPW + ti].w = info;
+      g_B.v[j * TPW + ti] = ring;
+      if (j < D) {  // output slot of node j (path marks overwrite it in the backtrack)
+        if (pos >= T0) mo.v[pos] = uvec2(0u);
+        else wo.v[t * VBR_ZP_WARM + (pos - (T0 - VBR_ZP_WARM))] = uvec2(0u);
+      }
+    }
+    pcost = cost;
+    pins = ins;
+    pring = ring;
+    const uint maxl = act ? D - j : 0u;
+    // -- prefetch node j + 1
+    const uint j1 = j + 1u;
+    const bool act1 = maxl >= 1u;  // node j + 1 exists
+    uvec4 rN = uvec4(VBR_ZP_INF, 0u, 0u, 0u);
+    if (act1 && OWNS(j1)) rN = g_A.v[j1 * TPW + ti];
+    const uint cur4N = act1 ? load4(posA + 1u) : 0u;
+#if TT_CPF
+    uvec2 cN[8];
+    uvec2 dN = uvec2(0u);
+    for (uint s = 0u; s < 8u; ++s) cN[s] = uvec2(0x10000u, 0u);
+    if (maxl >= VBR_ZP_MIN_LEN + 1u) {
+      const uint p1 = pos + 1u;
+      if (p1 >= pc.cand_base && p1 < pc.cand_end) {
+        for (uint s = 0u; s < 8u && s < pc.K; ++s) cN[s] = cv.v[(p1 - pc.cand_base) * pc.K + s];
+      }
+      if (hasc) dN = TtU2RO(pc.dcands).v[p1];
+    }
+#else
+    // candidates of node j, loaded now (no register double buffer: occupancy)
+    for (uint s = 0u; s < 8u; ++s) cJ[s] = uvec2(0x10000u, 0u);
+    dJ = uvec2(0u);
+    if (maxl >= VBR_ZP_MIN_LEN) {
+      if (pos >= pc.cand_base && pos < pc.cand_end) {
+        for (uint s = 0u; s < 8u && s < pc.K; ++s) cJ[s] = cv.v[(pos - pc.cand_base) * pc.K + s];
+      }
+      if (hasc) dJ = TtU2RO(pc.dcands).v[pos];
+    }
+#endif
+    const uint litN = act1 ? min(litt.v[cur4 & 0xFFu], 0xFFFFu) : 0u;
+
+    // -- short copies (2 / 3 bytes): the cheapest of the allowed short candidates per length
+    if (pc.short_mask != 0u) {
+      uint best2 = VBR_ZP_INF, best3 = VBR_ZP_INF;
+      if (maxl >= 2u) {
+        uint sd[(VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT], sz[(VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT];
+        for (uint i = 0u; i < (VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT; ++i) {
+          const uint idx = lane + LPT * i;
+          uint d = vbr_zp_short_cand_dist(idx, ring.x, ring.y, ring.z, ring.w);
+          if (((pc.short_mask >> idx) & 1u) == 0u || d == 0u || d > pos + pc.back_base ||
+              d > pc.window) {
+            d = 0u;
+          }
+          sd[i] = d;
+          sz[i] = d != 0u ? load4(posA - d) : ~cur4;
+        }
+        [[dont_unroll]] for (uint i = 0u; i < (VBR_ZP_SHORT_CANDS + LPT - 1u) / LPT; ++i) {
+          const uint idx = lane + LPT * i;
+          const uint d = sd[i];
+          const uint z = cur4 ^ sz[i];
+          if ((z & 0xFFFFu) != 0u) continue;  // (d == 0: z has all bits set)
+          for (uint l = 2u; l <= 3u; ++l) {
+            if (l > maxl || (z & (l == 2u ? 0xFFFFu : 0xFFFFFFu)) != 0u) continue;
+            const ZpCopySyms sy = vbr_zp_copy_syms(ins, l, d, ring.x, ring.y, ring.z, ring.w, false);
+            uint ec = tcd(sy.cmd) + vbr_zp_cmd_extra_cost(ins, l);
+            if (sy.has_dist != 0u) ec += TDIST(sy.dsym) + VBR_ZP_ONE * sy.dnbits;
+            if (l == 2u) best2 = min(best2, (ec << 8u) | idx);
+            else best3 = min(best3, (ec << 8u) | idx);
+          }
+        }
+      }
+      best2 = CMIN(best2);
+      best3 = CMIN(best3);
+      if (best2 != VBR_ZP_INF && OWNS(j + 2u)) {
+        relax(j + 2u, cost + (best2 >> 8u), (2u << 4u) | VBR_ZP_CAND_SHORT,
+              vbr_zp_short_cand_dist(best2 & 0xFFu, ring.x, ring.y, ring.z, ring.w));
+      }
+      if (best3 != VBR_ZP_INF && OWNS(j + 3u)) {
+        relax(j + 3u, cost + (best3 >> 8u), (3u << 4u) | VBR_ZP_CAND_SHORT,
+              vbr_zp_short_cand_dist(best3 & 0xFFu, ring.x, ring.y, ring.z, ring.w));
+      }
+    }
+
+    // -- ring probes (short codes 0..15): match length at each ring distance (first words of
+    // all probes loaded before any extension loop)
+    const uint cap = min(maxl, pc.max_zopfli_len);
+    const bool probes = cap >= VBR_ZP_MIN_LEN && ring.x != 0u;
+    uint plen[(VBR_ZP_RING_PROBES + LPT - 1u) / LPT], pw[(VBR_ZP_RING_PROBES + LPT - 1u) / LPT];
+    for (uint i = 0u; i < (VBR_ZP_RING_PROBES + LPT - 1u) / LPT; ++i) {
+      uint d = probes ? ring_dist(ring, lane + LPT * i) : 0u;
+      if (d > pos + pc.back_base || d > pc.window) d = 0u;
+      plen[i] = d;
+      pw[i] = d != 0u ? load4(posA - d) : ~cur4;
+    }
+    [[dont_unroll]] for (uint i = 0u; i < (VBR_ZP_RING_PROBES + LPT - 1u) / LPT; ++i) {
+      const uint d = plen[i];
+      uint L = 0u;
+      if (d != 0u && pw[i] == cur4) {
+        L = 4u;
+        while (L < cap) {
+          const uint z = load4(posA + L) ^ load4(posA - d + L);
+          if (z != 0u) {
+            L += uint(findLSB(z)) >> 3u;
+            break;
+          }
+          L += 4u;
+        }
+        L = min(L, cap);
+      }
+      plen[i] = L;
+    }
+    uint pl[VBR_ZP_RING_PROBES];  // every probe's length (owner lane rp % LPT)
+    for (uint rp = 0u; rp < VBR_ZP_RING_PROBES; ++rp) {
+      pl[rp] = BCAST(plen[rp / LPT], rp & (LPT - 1u));
+    }
+    // node j + 1's copy-in source is final now: fetch its ring
+    rN = BCAST(rN, j1 & (LPT - 1u));
+    const bool copyN = act1 && rN.x <= cost + litN;
+    const uint srcN = copyN ? j1 - ((rN.y >> 4u) & 0xFFFFu) : 0u;
+    uvec4 rsN = uvec4(0u);
+    if (copyN && OWNS(srcN)) rsN = g_B.v[srcN * TPW + ti];
+
+    if (maxl >= VBR_ZP_MIN_LEN) {
+      const uint ic = vbr_ce_insert_code(ins);
+      const uint iext = VBR_ZP_ONE * vbr_zp_ins_extra(ic);
+      // -- dictionary
+      {
+        const uint dl = dJ.x & 0xFFFFu;
+        if ((dJ.x & 0x10000u) != 0u && dl >= VBR_ZP_MIN_LEN && dl <= maxl && OWNS(j + dl)) {
+          const uint tok = vbr_zp_dict_token(dJ.x, dJ.y);
+          const uint d = vbr_zp_dict_distance(tok, posA, pc.window);
+          const uint dcode = vbr_zp_dist_code(d);
+          const uint lcode = (tok >> 16u) & 0x1Fu;
+          const uint c = tcd(vbr_ce_combine(ic, vbr_ce_copy_code(lcode), false)) +
+                         vbr_zp_cmd_extra_cost(ins, lcode) + TDIST(dcode & 0xFFu) +
+                         VBR_ZP_ONE * (dcode >> 8u);
+          relax(j + dl, cost + c, (dl << 4u) | VBR_ZP_CAND_DICT, tok);
+        }
+      }
+      // -- segments: backward candidates k < 8 (lengths prev + 1 .. L, or only L above
+      // max_zopfli_len), then ring probes (lengths prev + 1 .. L_r); prev = max earlier L per
+      // kind. One (not unrolled) loop keeps a single copy of relax_seg in the code.
+      uint prev = 3u;
+      [[dont_unroll]] for (uint k = 0u; k < 8u + VBR_ZP_RING_PROBES; ++k) {
+        if (k == 8u) prev = 3u;
+        uint L, d, cand, dpart, sc;
+        if (k < 8u) {
+          const uvec2 mc = cJ[k];
+          L = (mc.x & 0x10000u) != 0u ? 0u : min(mc.x & 0xFFFFu, maxl);
+          d = mc.y;
+          cand = k;
+        } else {
+          L = pl[k - 8u];
+          d = ring_dist(ring, k - 8u);
+          cand = VBR_ZP_CAND_RING;
+        }
+        if (L <= prev) continue;
+        sc = vbr_zp_short_code(d, ring.x, ring.y, ring.z, ring.w);
+        if (sc == 0u) {
+          dpart = 0u;
+        } else if (sc < 16u) {
+          dpart = TDIST(sc);
+        } else if (k < 8u) {
+          const uint dcode = vbr_zp_dist_code(d);
+          dpart = TDIST(dcode & 0xFFu) + VBR_ZP_ONE * (dcode >> 8u);
+        } else {
+          dpart = TDIST(0u);  // (ring edges always have a short code)
+        }
+        const uint lo = (k < 8u && L > pc.max_zopfli_len) ? L : prev + 1u;
+        prev = L;
+        relax_seg(j, lo, L, cost, ic, iext, sc, dpart, cand, d, lane);
+      }
+    }
+    // -- rotate the pipeline (node j + 1's record and source ring)
+    rJ = rN;
+    rsJ = BCAST(rsN, srcN & (LPT - 1u));
+    litJ = litN;
+    cur4 = cur4N;
+#if TT_CPF
+    for (uint s = 0u; s < 8u; ++s) cJ[s] = cN[s];
+    dJ = dN;
+#endif
+  }
+
+  // ---- backtrack: path node src gets (edge info, edge distance) of its out-edge ------------
+  uint jb = valid ? D : 0u;
+  for (uint guard = 0u; guard <= TT_NODES; ++guard) {
+#if TT_LPT > 1
+    if (!subgroupAny(jb > 0u)) break;
+#else
+    if (jb == 0u) break;
+#endif
+    uvec4 r = uvec4(0u);
+    if (jb > 0u && OWNS(jb)) r = g_A.v[jb * TPW + ti];
+    r = BCAST(r, jb & (LPT - 1u));
+    if (jb > 0u) {
+      const uint len = r.w & 0xFFFFu;
+      if (len == 0u || len > jb) {
+        jb = 0u;  // cannot happen (every node is reachable)
+      } else {
+        const uint src = jb - len;
+        if (OWNS(src)) {
+          const uvec2 v = uvec2(r.w, vbr_zp_is_copy(r.w) ? r.z : 0u);
+          const uint pos = a + src;
+          if (pos >= T0) mo.v[pos] = v;
+          else wo.v[t * VBR_ZP_WARM + (pos - (T0 - VBR_ZP_WARM))] = v;
+        }
+        jb = src;
+      }
+    }
+  }
+}

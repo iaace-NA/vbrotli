@@ -93,6 +93,37 @@ foreach(_dp zopfli_dp zopfli_dp_i64)
                            NAME ${_pn}c DEFINES ${_defs} -DVBR_ZP_PROF -DVBR_ZP_PROF_CYC)
   endforeach()
 endforeach()
+# M7 Phase D track 2: tile-per-subgroup DP prototype zopfli_dp_tt_l<L> (L lanes per tile, 32 / L
+# tiles per 32-thread workgroup), default geometry and the geometries above (W <= 2176 - T); big
+# tiles _t<T>_w128 (T = 4096 / 8192 / 16384, only possible without zopfli_dp's shared-memory
+# tile) with their seam / final / emit / litcopy / zp_tokhist.
+foreach(_geo "2048;128" "4096;128" "8192;128" "16384;128")
+  list(GET _geo 0 _t)
+  list(GET _geo 1 _w)
+  math(EXPR _d "${_t} + ${_w}")
+  set(_defs -DVBR_ZP_TILE=${_t}u -DVBR_ZP_WARM=${_w}u -DVBR_ZP_DOMAIN=${_d}u)
+  set(_gs "_t${_t}_w${_w}")
+  if(_t EQUAL 2048)
+    set(_gs "")
+  else()
+    foreach(_s zopfli_seam zopfli_final zopfli_emit zopfli_litcopy zp_tokhist)
+      vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_s}.comp
+                             NAME ${_s}${_gs} DEFINES ${_defs})
+    endforeach()
+  endif()
+  foreach(_l 1 4 8)
+    math(EXPR _tpw "32 / ${_l}")
+    # zopfli_dp_tt_l8 (default geometry) is the DP kernel of the automatic tiles-in-flight
+    # selector (Compressor::Options::zopfli_tt auto): a production shader, installed / embedded.
+    set(_reg)
+    if(_t EQUAL 2048 AND _l EQUAL 8)
+      set(_reg REGISTER)
+    endif()
+    vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/zopfli_dp_tt.comp
+                           NAME zopfli_dp_tt_l${_l}${_gs} ${_reg}
+                           DEFINES ${_defs} -DTT_LPT=${_l} -DTT_TPW=${_tpw})
+  endforeach()
+endforeach()
 foreach(_s zp_ctxlit zp_ctxcost)
   vbr_add_shader_variant(OUT_LIST _zp_variant_spvs SOURCE ${_cmp}/${_s}.comp NAME ${_s} DEFINES)
 endforeach()

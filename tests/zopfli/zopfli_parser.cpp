@@ -23,6 +23,12 @@ struct ZopfliDpLitPush {
   uint64_t litpos;
 };
 static_assert(sizeof(ZopfliDpLitPush) == 104);
+// ... of the "tt" variant (zopfli_dp_tt.comp).
+struct ZopfliDpTtPush {
+  ZopfliDpPush base;
+  uint64_t scratch;
+};
+static_assert(sizeof(ZopfliDpTtPush) == 104);
 // ... of the "prof" variant.
 struct ZopfliDpProfPush {
   ZopfliDpPush base;
@@ -46,6 +52,7 @@ std::string ZopfliVariant::geo_suffix() const {
 }
 
 std::string ZopfliVariant::dp_suffix() const {
+  if (tt != 0) return "_tt_l" + std::to_string(tt) + geo_suffix();
   std::string s = geo_suffix();
   if (ncache != 0) s += "_nc" + std::to_string(ncache);
   if (counters) s += "_dbg";
@@ -64,6 +71,22 @@ bool ZopfliParser::fast_subgroup_ok() const {
   return i.subgroup_size >= 8 && i.subgroup_size <= 128 && i.min_subgroup_size >= 8 && i.max_subgroup_size <= 128;
 }
 
+namespace {
+// requiredSubgroupSize of the zopfli_dp_tt pipelines: one wave32 per workgroup where the device
+// can run 32-wide subgroups among several sizes (RDNA wave32 / wave64); 0 = the device default.
+uint32_t tt_required_subgroup(const DeviceInfo& ci) {
+  return (ci.min_subgroup_size <= 32 && ci.max_subgroup_size >= 32 &&
+          ci.max_subgroup_size != ci.min_subgroup_size) ? 32u : 0u;
+}
+}  // namespace
+
+bool ZopfliParser::tt_subgroup_ok(uint32_t lanes) const {
+  const DeviceInfo& ci = ctx_->info();
+  const uint32_t req = tt_required_subgroup(ci);
+  const uint32_t sg = req != 0 ? req : ci.subgroup_size;
+  return lanes >= 1 && lanes <= sg && sg <= 32 && 32 % sg == 0;
+}
+
 const ZopfliParser::VariantPipes* ZopfliParser::find_variant(const ZopfliVariant& v) const {
   for (const VariantPipes& p : variants_) {
     if (p.v == v) return &p;
@@ -71,10 +94,21 @@ const ZopfliParser::VariantPipes* ZopfliParser::find_variant(const ZopfliVariant
   return nullptr;
 }
 
+VkDeviceSize ZopfliParser::tt_scratch_bytes(uint32_t tiles, const ZopfliVariant& v) {
+  const VkDeviceSize tpw = v.tt_tiles_per_group();
+  if (tpw == 0) return 0;
+  const VkDeviceSize groups = (tiles + tpw - 1) / tpw;
+  const VkDeviceSize nodes = VkDeviceSize(v.tile) + v.warm + 1;
+  return groups * (2 * nodes * tpw * 16 + tpw * 1024);  // zopfli_dp_tt.comp: A, B, literals
+}
+
 void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
   if (v.is_default() || find_variant(v) != nullptr) return;
-  if (v.warm > v.tile || v.tile + v.warm > VBR_ZP_DOMAIN || v.tile % 4 != 0 || v.warm % 4 != 0 ||
-      (v.counters && v.litpos)) {
+  const uint32_t max_domain = v.tt != 0 ? 16384 + 128 : VBR_ZP_DOMAIN;
+  if (v.warm > v.tile || v.tile + v.warm > max_domain || v.tile % 4 != 0 || v.warm % 4 != 0 ||
+      (v.counters && v.litpos) ||
+      (v.tt != 0 && ((v.tt != 1 && v.tt != 4 && v.tt != 8) || v.ncache != 0 || v.counters || v.litpos ||
+                     v.fast != 0 || v.prof != 0))) {
     throw std::invalid_argument("ZopfliParser: unsupported variant geometry");
   }
   if ((v.fast != 0 || v.prof) &&
@@ -94,12 +128,29 @@ void ZopfliParser::prepare_variant(const ZopfliVariant& v) {
   const std::string g = v.geo_suffix();
   // create_compute_pipeline throws when the SPIR-V of a variant was not compiled.
   // the DP variant of the same flavour as the production DP (zopfli_dp_i64* / zopfli_dp*)
-  const std::string dp = dp_int64_ ? "zopfli_dp_i64" : "zopfli_dp";
-  const uint32_t push = (v.counters || v.litpos || v.prof) ? sizeof(ZopfliDpDbgPush) : sizeof(ZopfliDpPush);
-  p.dp = ctx.create_compute_pipeline(shader_path(dp + v.dp_suffix() + ".spv"), push);
-  if ((v.fast & kZpFastNoShort) != 0) {
-    const uint32_t f = v.fast & ~uint32_t(kZpFastNoShort);
-    p.dp_short = ctx.create_compute_pipeline(shader_path(dp + fast_suffix(f, v.prof) + ".spv"), push);
+  const std::string dp = v.tt != 0 ? "zopfli_dp" : (dp_int64_ ? "zopfli_dp_i64" : "zopfli_dp");
+  if (v.tt != 0) {
+    const uint32_t req = tt_required_subgroup(ctx.info());
+    if (!tt_subgroup_ok(v.tt)) {
+      throw std::invalid_argument("ZopfliParser: tt lanes need a subgroup of lanes..32 threads");
+    }
+    p.dp = ctx.create_compute_pipeline(shader_path(dp + v.dp_suffix() + ".spv"),
+                                       sizeof(ZopfliDpTtPush), {}, req);
+    if (max_n_ > 0) {
+      // own scratch for dispatches of up to 4 MiB of tiles (test_zopfli segments)
+      const VkDeviceSize need = tt_scratch_bytes(tiles(std::min(max_n_, 4u << 20), v.tile), v);
+      if (tt_scratch_.size < need) {
+        ctx.destroy_buffer(tt_scratch_);
+        tt_scratch_ = ctx.create_device_buffer(need);
+      }
+    }
+  } else {
+    const uint32_t push = (v.counters || v.litpos || v.prof) ? sizeof(ZopfliDpDbgPush) : sizeof(ZopfliDpPush);
+    p.dp = ctx.create_compute_pipeline(shader_path(dp + v.dp_suffix() + ".spv"), push);
+    if ((v.fast & kZpFastNoShort) != 0) {
+      const uint32_t f = v.fast & ~uint32_t(kZpFastNoShort);
+      p.dp_short = ctx.create_compute_pipeline(shader_path(dp + fast_suffix(f, v.prof) + ".spv"), push);
+    }
   }
   p.seam = ctx.create_compute_pipeline(shader_path("zopfli_seam" + g + ".spv"), sizeof(ZopfliSeamPush));
   p.final = ctx.create_compute_pipeline(shader_path("zopfli_final" + g + ".spv"), sizeof(ZopfliFinalPush));
@@ -224,6 +275,7 @@ ZopfliParser::~ZopfliParser() {
     }
   }
   ctx_->destroy_buffer(counters_);
+  ctx_->destroy_buffer(tt_scratch_);
   ctx_->destroy_buffer(prof_);
   for (Buffer* b : {&main_, &warm_, &join_, &fin_, &mark_, &litf_, &tokpos_b_, &hist_, &costs_}) {
     ctx_->destroy_buffer(*b);
@@ -281,6 +333,21 @@ void ZopfliParser::record_dp(VkCommandBuffer cmd, const ZopfliDpArgs& a,
   pc.back_base = a.back_base;
   pc.short_mask = a.short_mask;
   uint32_t gx = 0, gy = 0;
+  if (vp != nullptr && a.variant.tt != 0) {
+    const uint32_t tpw = a.variant.tt_tiles_per_group();
+    VkDeviceAddress scr = a.tt_scratch;
+    if (scr == 0) {
+      if (tt_scratch_.size < tt_scratch_bytes(tend - a.tile_begin, a.variant)) {
+        throw std::invalid_argument("ZopfliParser::record_dp: tt variant without scratch");
+      }
+      scr = tt_scratch_.address;
+    }
+    grid((tend - a.tile_begin + tpw - 1) / tpw, gx, gy);
+    const ZopfliDpTtPush tp{pc, scr};
+    Context::cmd_dispatch(cmd, vp->dp, &tp, gx, gy);
+    Context::cmd_barrier(cmd);
+    return;
+  }
   grid(tend - a.tile_begin, gx, gy);
   if (vp != nullptr && (a.variant.fast != 0 || a.variant.prof)) {
     // fast & kZpFastNoShort is the short_mask == 0 kernel: else the same variant without it
