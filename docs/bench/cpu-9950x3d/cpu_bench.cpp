@@ -5,6 +5,7 @@
 // are sums of its members' per-file times, N-thread numbers are real parallel runs over exactly the subset.
 // Outputs: <prefix>_files.tsv, <prefix>_summary.tsv, <prefix>_cpu_cache.txt (bench_compress --cpu-cache format,
 // 1T keys sha256:q:lgwin[:text]). MB/s = 10^6 uncompressed bytes per second, wall clock.
+// --corpora a,b,c: summary rows only for the listed corpora (json-batch members of the others still get their 1T pass).
 #include <brotli/decode.h>
 #include <brotli/encode.h>
 
@@ -120,7 +121,7 @@ double parallel_procs(const std::vector<size_t>& idx, const std::vector<File>& f
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string manifest, data_dir, prefix = "cpu_bench", jb_list;
+  std::string manifest, data_dir, prefix = "cpu_bench", jb_list, corpora_only;
   std::vector<int> qs = {9, 10, 11}, threads = {8, 16, 32};
   int lgwin = 22;
   bool procs = false;
@@ -130,6 +131,7 @@ int main(int argc, char** argv) {
     else if (a == "--data") data_dir = v;
     else if (a == "--out-prefix") prefix = v;
     else if (a == "--json-batch") jb_list = v;
+    else if (a == "--corpora") corpora_only = "," + v + ",";
     else if (a == "--q") qs = ints(v);
     else if (a == "--threads") threads = ints(v);
     else if (a == "--lgwin") lgwin = std::stoi(v);
@@ -183,7 +185,7 @@ int main(int argc, char** argv) {
   for (int q : qs) {
     std::vector<Rec> rec(files.size());
     auto mode_of = [&](size_t i) { return files[i].mode == "text" ? BROTLI_MODE_TEXT : BROTLI_MODE_GENERIC; };
-    auto run_set = [&](const std::string& name, const std::vector<size_t>& idx, bool do_1t) {
+    auto run_set = [&](const std::string& name, const std::vector<size_t>& idx, bool do_1t, bool summary = true) {
       uint64_t in_b = 0, c_b = 0;
       double c1 = 0, d1 = 0;
       for (size_t i : idx) {
@@ -214,6 +216,7 @@ int main(int argc, char** argv) {
         c1 += rec[i].c_ms;
         d1 += rec[i].d_ms;
       }
+      if (!summary) return;  // 1T only (json-batch members of a corpus left out by --corpora)
       const char* md = files[idx[0]].mode.c_str();
       auto row = [&](int n, double cms, double dms, const char* note) {
         std::fprintf(fs, "%s\t%d\t%s\t%d\t%zu\t%llu\t%llu\t%.3f\t%.3f\t%.3f\t%.3f\t%s\n", name.c_str(), q, md, n, idx.size(),
@@ -241,7 +244,12 @@ int main(int argc, char** argv) {
                      in_b / (dms * 1e3));
       }
     };
-    for (const auto& c : corpora) run_set(c, by[c], true);
+    for (const auto& c : corpora) {
+      if (corpora_only.empty() || corpora_only.find("," + c + ",") != std::string::npos) { run_set(c, by[c], true); continue; }
+      std::vector<size_t> sub;  // --corpora leaves c out: only its json-batch members, 1T, no summary rows
+      for (size_t i : by[c]) if (jb.count(files[i].name)) sub.push_back(i);
+      if (!sub.empty()) run_set(c, sub, true, false);
+    }
     if (!jb_idx.empty()) run_set("json-batch", jb_idx, false);
     std::fflush(ff);
   }

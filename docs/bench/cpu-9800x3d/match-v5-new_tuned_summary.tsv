@@ -1,0 +1,10 @@
+corpus	quality	mode	threads	files	input_bytes	comp_bytes	comp_wall_ms	comp_MBps	decomp_wall_ms	decomp_MBps	note
+match-v5-new	9	text	1	1000	1008938914	56454670	8764.380	115.118	440.877	2288.479	sum of per-file 1T times
+match-v5-new	9	text	8	1000	1008938914	56454670	1134.853	889.048	54.678	18452.520	threads (one process, like bench_compress)
+match-v5-new	9	text	16	1000	1008938914	56454670	961.459	1049.383	37.831	26669.503	threads (one process, like bench_compress)
+match-v5-new	10	text	1	1000	1008938914	46504434	164838.856	6.121	457.763	2204.064	sum of per-file 1T times
+match-v5-new	10	text	8	1000	1008938914	46504434	21238.608	47.505	55.917	18043.426	threads (one process, like bench_compress)
+match-v5-new	10	text	16	1000	1008938914	46504434	15729.821	64.142	37.115	27184.213	threads (one process, like bench_compress)
+match-v5-new	11	text	1	1000	1008938914	42996870	601205.518	1.678	433.452	2327.683	sum of per-file 1T times
+match-v5-new	11	text	8	1000	1008938914	42996870	77593.210	13.003	51.864	19453.458	threads (one process, like bench_compress)
+match-v5-new	11	text	16	1000	1008938914	42996870	61316.887	16.455	38.126	26463.563	threads (one process, like bench_compress)
